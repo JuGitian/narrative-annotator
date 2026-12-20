@@ -2,7 +2,10 @@
 
 ## ライセンス
 - 本リポジトリは AGPL-3.0（Ultralytics YOLO に依存するため）
-- LT（2026/09/02）まで private、当日 public に切り替える
+- 開発用のこのリポジトリは private のまま。公開は別リポジトリ
+  `JuGitian/narrative-annotator` に、中身だけを `scripts/publish_public.sh` で出す
+  （開発用の履歴に個人のメールとプロジェクト ID が残るため。履歴は書き換えない）
+- main を更新したら公開側も追従させる。頒布先が API を使う間は AGPL §13 で公開が必要
 - **API キー・スプレッドシートID・Cloud Run URL を絶対にコミットしない**
   - GAS 側 → Script Properties / API 側 → 環境変数
 - 漫画画像・モデル重み・アノテーションデータをリポジトリに含めない
