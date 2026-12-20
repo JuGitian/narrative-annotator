@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: sans-serif; font-size: 13px; margin: 0; padding: 16px;
+      color: #202124;
+    }
+    .row { margin-bottom: 14px; }
+    label { display: block; font-weight: bold; margin-bottom: 4px; }
+    .hint { font-weight: normal; color: #5f6368; font-size: 12px; margin-top: 3px; }
+    input[type="text"], input[type="number"], textarea {
+      width: 100%; padding: 6px 8px; border: 1px solid #dadce0; border-radius: 4px;
+      font-size: 13px;
+    }
+    textarea { font-family: monospace; resize: vertical; line-height: 1.5; }
+    select {
+      width: 100%; padding: 6px 8px; border: 1px solid #dadce0; border-radius: 4px;
+      font-size: 13px; background: #fff;
+    }
+    .pdflist {
+      border: 1px solid #dadce0; border-radius: 4px; max-height: 190px;
+      overflow-y: auto; padding: 4px;
+    }
+    .pdflist .empty { color: #5f6368; padding: 8px; font-size: 12px; }
+    .pdfrow {
+      display: flex; align-items: center; gap: 8px; padding: 4px 6px;
+    }
+    .pdfrow + .pdfrow { border-top: 1px solid #f1f3f4; }
+    .pdfrow input[type="checkbox"] { width: auto; flex: 0 0 auto; }
+    .pdfrow .name {
+      flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; font-family: monospace; font-size: 12px;
+    }
+    .pdfrow input[type="text"] { flex: 0 0 92px; padding: 3px 6px; font-size: 12px; }
+    input:focus, textarea:focus { outline: 2px solid #1a73e8; border-color: transparent; }
+    .range { display: flex; align-items: center; gap: 8px; }
+    .range input { width: 90px; }
+    label.check { font-weight: bold; display: flex; align-items: center; gap: 6px; }
+    label.check input { width: auto; }
+    .actions {
+      display: flex; justify-content: flex-end; gap: 8px;
+      margin-top: 20px; padding-top: 14px; border-top: 1px solid #e0e0e0;
+    }
+    button {
+      padding: 8px 18px; border-radius: 4px; font-size: 13px; cursor: pointer;
+      border: 1px solid #dadce0; background: #fff; color: #1a73e8;
+    }
+    button.primary { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    #error {
+      color: #c5221f; background: #fce8e6; border-radius: 4px;
+      padding: 8px 10px; margin-bottom: 12px; font-size: 12px;
+    }
+    #resumeNotice {
+      color: #7f4a00; background: #fef7e0; border-radius: 4px;
+      padding: 8px 10px; margin-bottom: 12px; font-size: 12px; white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div id="resumeNotice" hidden></div>
+  <div id="error" hidden></div>
+
+  <div class="row">
+    <label for="work">分析対象の作品</label>
+    <select id="work"></select>
+    <div class="hint" id="workHint">読み込み中…</div>
+  </div>
+
+  <div class="row">
+    <label>フォルダにある PDF</label>
+    <div id="pdfList" class="pdflist">読み込み中…</div>
+    <div class="hint">
+      作品の「01_元データ」フォルダに入れた PDF が並びます。<br>
+      検出したい巻にチェックを入れ、巻数を確認してください。
+    </div>
+  </div>
+
+  <div class="row">
+    <label for="volumes">Drive の URL で指定する（任意）</label>
+    <textarea id="volumes" rows="6"
+      placeholder="1巻, https://drive.google.com/file/d/.../view&#10;2巻, https://drive.google.com/file/d/.../view"></textarea>
+    <div class="hint">
+      フォルダに入れていない PDF を使う場合だけ、1行に1巻ずつ貼り付けてください。<br>
+      行頭の「1巻,」は省略できます（省略すると上から 1巻・2巻… と振ります）。<br>
+      コマ番号は巻の中で一意に振られるため、巻数は重複させないでください。
+    </div>
+  </div>
+
+  <div class="row">
+    <label class="check">
+      <input type="checkbox" id="replaceExisting">
+      同じ巻の既存のコマを置き換える
+    </label>
+    <div class="hint">
+      入れると、その巻の既存のコマ行を削除してから取り込みます。<br>
+      <strong>入力済みのアノテーションも消えます。</strong>やり直しで
+      きれいにしたいときだけ入れてください。<br>
+      入れない場合は未取込のページだけを追記します（既存の作業は残ります）。
+    </div>
+  </div>
+
+  <div class="row">
+    <label class="check">
+      <input type="checkbox" id="scanStructure" checked>
+      作品構造を読み取ってから検出する（推奨）
+    </label>
+    <div class="hint">
+      全ページを走査して各話のタイトルと範囲を求め、各コマに話タイトルを
+      自動で付けます。検出対象のページ範囲も自動で決まります。
+    </div>
+  </div>
+
+  <div class="row" id="rangeRow" hidden>
+    <label>ページ範囲</label>
+    <div class="range">
+      <input type="number" id="startPage" min="1" value="3">
+      <span>〜</span>
+      <input type="number" id="endPage" min="1" value="209">
+    </div>
+    <div class="hint">
+      表紙・目次は誤検出の元になるため、本編の開始ページから指定してください。<br>
+      巻ごとにページ構成が異なるため、手で指定する場合は1巻ずつ実行してください。
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="cancelBtn">キャンセル</button>
+    <button id="startBtn" class="primary">検出を開始</button>
+  </div>
+
+  <script>
+    'use strict';
+
+    var startBtn = document.getElementById('startBtn');
+
+    var workSelect = document.getElementById('work');
+
+    // 作品一覧を読み、選択中の作品の PDF を並べる
+    google.script.run.withSuccessHandler(function (info) {
+      var hint = document.getElementById('workHint');
+      if (!info.works.length) {
+        hint.textContent =
+          '登録された作品がありません。メニュー「分析対象を追加」から登録してください。';
+        document.getElementById('pdfList').innerHTML =
+          '<div class="empty">作品を登録すると、その PDF が並びます。</div>';
+        startBtn.disabled = true;
+        return;
+      }
+      info.works.forEach(function (name) {
+        var option = document.createElement('option');
+        option.value = name;
+        option.textContent = name;
+        workSelect.appendChild(option);
+      });
+      workSelect.value = info.activeWork || info.works[0];
+      hint.textContent = 'PDF は作品ごとの「01_元データ」フォルダから読み込みます。';
+      loadPdfs(workSelect.value);
+    }).withFailureHandler(function (failure) {
+      showError(failure.message);
+    }).getWorkChoices();
+
+    workSelect.onchange = function () { loadPdfs(workSelect.value); };
+
+    /**
+     * 作品の元データフォルダにある PDF を並べる。
+     * @param {string} work 作品名
+     */
+    function loadPdfs(work) {
+      var list = document.getElementById('pdfList');
+      list.textContent = '読み込み中…';
+      google.script.run.withSuccessHandler(function (files) {
+        if (!files.length) {
+          list.innerHTML = '<div class="empty">' +
+            'このフォルダに PDF がありません。Drive の「01_元データ」に入れてから開き直してください。' +
+            '</div>';
+          return;
+        }
+        list.innerHTML = '';
+        files.forEach(function (file, index) {
+          var row = document.createElement('div');
+          row.className = 'pdfrow';
+
+          var check = document.createElement('input');
+          check.type = 'checkbox';
+          check.id = 'pdf_' + file.id;
+          check.checked = true;
+          check.dataset.fileId = file.id;
+
+          var name = document.createElement('span');
+          name.className = 'name';
+          name.textContent = file.name;
+          name.title = file.name;
+
+          var volume = document.createElement('input');
+          volume.type = 'text';
+          volume.id = 'vol_' + file.id;
+          volume.value = (index + 1) + '巻';
+          volume.title = '巻数';
+
+          row.appendChild(check);
+          row.appendChild(name);
+          row.appendChild(volume);
+          list.appendChild(row);
+        });
+      }).withFailureHandler(function (failure) {
+        list.innerHTML = '<div class="empty">読み込みに失敗しました</div>';
+        showError(failure.message);
+      }).listSourcePdfs(work);
+    }
+
+    /**
+     * チェックした PDF を「巻数, ファイルID」の行に組み立てる。
+     * @return {string} startDetectionFromForm に渡す文字列
+     */
+    function selectedPdfLines() {
+      var rows = document.querySelectorAll('#pdfList .pdfrow');
+      var lines = [];
+      Array.prototype.forEach.call(rows, function (row) {
+        var check = row.querySelector('input[type="checkbox"]');
+        if (!check.checked) return;
+        var volume = row.querySelector('input[type="text"]').value.trim();
+        lines.push((volume || '') + ',' + check.dataset.fileId);
+      });
+      return lines.join('\n');
+    }
+
+    // 中断・進行中のバッチがあれば知らせる
+    google.script.run.withSuccessHandler(function (progress) {
+      if (!progress) return;
+      var notice = document.getElementById('resumeNotice');
+      notice.textContent =
+        '前回の続きがあります。\n' + progress.message +
+        '\n\nこのまま「検出を開始」すると新しい設定で最初からやり直します。' +
+        '\n続きから再開する場合は一度キャンセルし、メニューの' +
+        '「コマ検出を実行」をもう一度選んでください。';
+      notice.hidden = false;
+      // 入力の手間を省くため前回の指定を初期値にする
+      // 前回の指定を手入力欄に復元する。フォルダ側のチェックと二重に
+      // ならないよう、チェックは外しておく
+      document.getElementById('volumes').value = progress.volumes || '';
+      if (progress.work) workSelect.value = progress.work;
+      Array.prototype.forEach.call(
+        document.querySelectorAll('#pdfList input[type="checkbox"]'),
+        function (check) { check.checked = false; }
+      );
+      document.getElementById('startPage').value = progress.startPage;
+      document.getElementById('endPage').value = progress.endPage;
+    }).getDetectProgressForForm();
+
+    var scanStructure = document.getElementById('scanStructure');
+    scanStructure.onchange = function () {
+      document.getElementById('rangeRow').hidden = scanStructure.checked;
+    };
+
+    document.getElementById('cancelBtn').onclick = function () {
+      google.script.host.close();
+    };
+
+    startBtn.onclick = function () {
+      var manual = document.getElementById('volumes').value.trim();
+      var picked = selectedPdfLines();
+      var form = {
+        work: workSelect.value,
+        volumes: [picked, manual].filter(function (t) { return t; }).join('\n'),
+        scanStructure: document.getElementById('scanStructure').checked,
+        replaceExisting: document.getElementById('replaceExisting').checked,
+        startPage: Number(document.getElementById('startPage').value),
+        endPage: Number(document.getElementById('endPage').value)
+      };
+
+      var error = validate(form);
+      if (error) {
+        showError(error);
+        return;
+      }
+
+      startBtn.disabled = true;
+      startBtn.textContent = '開始しています…';
+      google.script.run
+        .withSuccessHandler(function () { google.script.host.close(); })
+        .withFailureHandler(function (failure) {
+          startBtn.disabled = false;
+          startBtn.textContent = '検出を開始';
+          showError(failure.message);
+        })
+        .startDetectionFromForm(form);
+    };
+
+    /**
+     * 入力内容を検証する。
+     * @param {Object} form 入力値
+     * @return {?string} エラー文。問題なければ null
+     */
+    function validate(form) {
+      if (!form.work) return '分析対象の作品を選んでください';
+      if (!form.volumes.trim()) {
+        return '検出する PDF にチェックを入れるか、URL を入力してください';
+      }
+      // 構造を読み取る場合、対象範囲はその結果から決まるので入力は不要
+      if (!form.scanStructure) {
+        if (!(form.startPage >= 1)) return '開始ページは1以上で指定してください';
+        if (!(form.endPage >= form.startPage)) {
+          return '終了ページは開始ページ以上で指定してください';
+        }
+      }
+      return null;
+    }
+
+    function showError(text) {
+      var box = document.getElementById('error');
+      box.textContent = text;
+      box.hidden = false;
+    }
+  </script>
+</body>
+</html>

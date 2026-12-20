@@ -1,0 +1,8 @@
+{
+  "version": "fixture-v1",
+  "categories": [
+    {"domain": "領域甲", "mid": "到来", "subs": ["初出", "再来"]},
+    {"domain": "領域乙", "mid": "離脱", "subs": ["消失", "分離"]},
+    {"domain": "領域丙", "mid": "衝突", "subs": ["口論", "非難"]}
+  ]
+}

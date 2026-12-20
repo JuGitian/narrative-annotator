@@ -1,0 +1,82 @@
+# テスト（GAS 純粋関数・GAS 結合・デプロイスクリプト・API）を 1 ジョブで回す。
+# GitHub Actions はジョブ単位で 1 分に切り上げて課金されるため、ジョブは分けない。
+# 定期実行（schedule）は付けない。
+#
+# アクションの版（調査日: 2026-11-09、GitHub Releases の latest で確認）
+#   actions/checkout      v7.0.1 → @v7
+#   actions/setup-python  v7.1.0 → @v7
+#
+# 課金を 1 回 1 分に収めるため、API のテストには torch・ultralytics を入れない
+# （api/requirements-test.txt。テストはそれらを import しないことを
+#  api/tests/test_light_imports.py で確かめている）。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# 同じブランチ（PR）で新しい実行が始まったら古い実行を取り消す
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # Node はランナーに入っているものを使う（setup-node の数秒を省く）。
+      # GAS のテストは Node 標準モジュールだけで動くため版に強く依存しない。版はログに残す
+      - name: GAS 純粋関数のテスト
+        run: |
+          node --version
+          node gas/tests/run_tests.js
+
+      - name: GAS 結合テスト（SpreadsheetApp スタブ）
+        run: node gas/tests/run_sheet_tests.js
+
+      # gcloud は PATH 上のスタブに差し替えて実行する（GCP には触れない）
+      - name: デプロイ・公開スクリプトのテストと shellcheck
+        run: |
+          bash scripts/tests/test_deploy_cloud_run.sh
+          bash scripts/tests/test_publish_public.sh
+          shellcheck scripts/deploy_cloud_run.sh scripts/tests/test_deploy_cloud_run.sh \
+            scripts/publish_public.sh scripts/tests/test_publish_public.sh
+
+      # Dockerfile と同じ Python 3.11。pip のキャッシュはテスト用の依存ファイルの内容をキーにする
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            api/requirements-base.txt
+            api/requirements-test.txt
+
+      - name: API の依存を入れる（テスト用。torch・ultralytics は入れない）
+        run: python -m pip install -r api/requirements-test.txt
+
+      # テストはモデル重み（MODEL_PATH）・Vertex AI・Drive を使わない（すべてスタブ）
+      - name: API のテスト
+        run: python -m pytest api/tests -q -p no:cacheprovider
+
+      # 依存の既知の脆弱性を調べる。見つかれば失敗する。
+      # pip-audit の版（調査日: 2026-12-13、PyPI の最新安定版で確認）: 2.10.1
+      # 1) テスト用に入れた環境（本番と共通の依存と、その依存先）をまるごと調べる
+      # 2) 本番だけで使う直接の依存（uvicorn・ultralytics）は、入れずに版で調べる。
+      #    入れると torch を引き込み、ジョブが 1 分を超えるため。torch など
+      #    その先の依存は、ここでは調べない（Docker のビルドで入る版に任せる）
+      - name: 依存の脆弱性検査（pip-audit）
+        run: |
+          python -m pip install pip-audit==2.10.1
+          python -m pip_audit --progress-spinner off
+          grep -E '^[A-Za-z].*==' api/requirements.txt > "$RUNNER_TEMP/prod-pins.txt"
+          cat "$RUNNER_TEMP/prod-pins.txt"
+          python -m pip_audit --progress-spinner off --no-deps --disable-pip \
+            -r "$RUNNER_TEMP/prod-pins.txt"

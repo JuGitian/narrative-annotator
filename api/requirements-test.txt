@@ -1,0 +1,5 @@
+# テスト（CI）用の依存。torch・ultralytics は入れない。
+# 版はローカルで動作確認済みのもの（2026-11-11 時点）を下限にする
+-r requirements-base.txt
+pytest>=9.1
+httpx>=0.28

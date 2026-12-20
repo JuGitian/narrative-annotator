@@ -1,0 +1,5 @@
+# clasp push の対象から除外するファイル
+# tests/ は Node 専用（require を使う）。GAS へ上げると全実行が
+# 読み込み時エラーで壊れ、onOpen も動かなくなる
+**/tests/**
+tests/**

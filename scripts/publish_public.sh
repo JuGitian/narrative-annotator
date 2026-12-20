@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# 開発用（非公開）のリポジトリの「今の中身」だけを、公開用のリポジトリへ1コミットで出す。
+#
+# なぜ履歴ごと公開しないか:
+#   開発用の履歴には、作者欄の個人のメールアドレスと、過去にコミットした
+#   GCP のプロジェクト ID が残っている。履歴の書き換えは規約で禁止なので、
+#   中身だけを別のリポジトリに出す（AGPL-3.0 のソース提供は中身で満たせる）。
+#
+# 動き:
+#   1. 公開用のリポジトリを一時ディレクトリに clone する（空でもよい）
+#   2. 開発用の main（無ければ HEAD）の中身を git archive で取り出す。
+#      内部向けの文書（EXCLUDES）は出さない
+#   3. 出してはいけない文字列と、個人のメールアドレスが無いかを調べる。
+#      見つかったら push せずに止める（値は画面に出さず、ファイル名だけ出す）
+#   4. 差分があれば、公開用の名前とメールで1コミット足して push する。
+#      force push はしない（公開側の履歴も書き換えない）
+#
+# 環境変数:
+#   PUBLIC_REMOTE            公開用のリポジトリ（既定: https://github.com/JuGitian/narrative-annotator.git）
+#   PUBLIC_AUTHOR_NAME       公開用のコミットの名前（既定: JuGitian）
+#   PUBLIC_AUTHOR_EMAIL      公開用のコミットのメール（必須。GitHub の noreply を使う）
+#                            例: PUBLIC_AUTHOR_EMAIL="$(gh api user -q '"\(.id)+\(.login)@users.noreply.github.com"')"
+#   PUBLIC_SOURCE_REF        出す元のコミット（既定: origin/main。無ければ HEAD）
+#   FORBIDDEN_PATTERNS_FILE  出してはいけない文字列（1行1つ。固定文字列）の一覧
+#                            （既定: scripts/.publish-forbidden。.gitignore 済み。
+#                            プロジェクト ID・URL・スプレッドシート ID などを書く）
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PUBLIC_REMOTE="${PUBLIC_REMOTE:-https://github.com/JuGitian/narrative-annotator.git}"
+PUBLIC_AUTHOR_NAME="${PUBLIC_AUTHOR_NAME:-JuGitian}"
+PUBLIC_AUTHOR_EMAIL="${PUBLIC_AUTHOR_EMAIL:-}"
+FORBIDDEN_PATTERNS_FILE="${FORBIDDEN_PATTERNS_FILE:-${SCRIPT_DIR}/.publish-forbidden}"
+
+# 公開しない内部向けのファイル（作業の経緯・手元の環境の話を含む）
+EXCLUDES=(
+  "docs/CATCHUP.md"
+)
+
+# 中身にあってよいメールアドレス（例示・GitHub の noreply・サービスアカウントの書式・
+# SSH の宛先 git@github.com）。行は「ファイル名<TAB>アドレス」
+ALLOWED_EMAIL_RE='(@(users\.noreply\.github\.com|example\.(com|org|net)|[a-z.-]*gserviceaccount\.com)|[[:space:]]git@github\.com)$'
+
+if [[ -z "$PUBLIC_AUTHOR_EMAIL" ]]; then
+  echo "ERROR: PUBLIC_AUTHOR_EMAIL を設定してください（開発用のメールで公開しないため）" >&2
+  # shellcheck disable=SC2016  # 例示のため展開させない
+  echo '例: PUBLIC_AUTHOR_EMAIL="$(gh api user -q '"'"'"\(.id)+\(.login)@users.noreply.github.com"'"'"')"' >&2
+  exit 1
+fi
+
+SRC_DIR="$(git rev-parse --show-toplevel)"
+if [[ -n "${PUBLIC_SOURCE_REF:-}" ]]; then
+  SRC_REF="$PUBLIC_SOURCE_REF"
+elif git -C "$SRC_DIR" rev-parse --verify -q origin/main >/dev/null; then
+  SRC_REF="origin/main"
+else
+  SRC_REF="HEAD"
+fi
+SRC_SHA="$(git -C "$SRC_DIR" rev-parse --short=12 "$SRC_REF")"
+echo "出す元: ${SRC_REF}（${SRC_SHA}）"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+STAGE="${WORK}/stage"
+PUB="${WORK}/pub"
+mkdir -p "$STAGE"
+
+# ---- 中身を取り出す ----
+git -C "$SRC_DIR" archive "$SRC_REF" | tar -x -C "$STAGE"
+for path in "${EXCLUDES[@]}"; do
+  rm -f "${STAGE:?}/${path}"
+done
+
+# ---- 出してはいけないものを調べる ----
+problems=0
+if [[ -s "$FORBIDDEN_PATTERNS_FILE" ]]; then
+  # 空行とコメント行を除いた固定文字列で探す
+  patterns="${WORK}/patterns"
+  grep -v -e '^[[:space:]]*$' -e '^#' "$FORBIDDEN_PATTERNS_FILE" > "$patterns" || true
+  if [[ -s "$patterns" ]]; then
+    hits="$(cd "$STAGE" && grep -rlF -f "$patterns" . || true)"
+    if [[ -n "$hits" ]]; then
+      echo "ERROR: 出してはいけない文字列が次のファイルにあります（値は表示しません）:" >&2
+      while IFS= read -r f; do echo "  ${f#./}" >&2; done <<< "$hits"
+      problems=1
+    fi
+  fi
+fi
+
+email_hits="$(cd "$STAGE" && grep -rnoE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' . \
+  | awk -F: '{ addr=$0; sub(/^[^:]*:[^:]*:/, "", addr); print $1 "\t" addr }' \
+  | grep -vE "${ALLOWED_EMAIL_RE}" | cut -f1 | sort -u || true)"
+if [[ -n "$email_hits" ]]; then
+  echo "ERROR: メールアドレスが次のファイルにあります（noreply・example 以外）:" >&2
+  while IFS= read -r f; do echo "  ${f#./}" >&2; done <<< "$email_hits"
+  problems=1
+fi
+
+if [[ "$problems" -ne 0 ]]; then
+  echo "公開を中止しました。開発用のリポジトリで直してから、もう一度実行してください" >&2
+  exit 1
+fi
+
+# ---- 公開用のリポジトリに反映する ----
+git clone -q "$PUBLIC_REMOTE" "$PUB" 2>/dev/null
+if git -C "$PUB" rev-parse --verify -q origin/main >/dev/null; then
+  git -C "$PUB" checkout -q -B main origin/main
+  git -C "$PUB" rm -rq --ignore-unmatch .
+else
+  git -C "$PUB" checkout -q -b main
+fi
+cp -R "${STAGE}/." "$PUB/"
+# 取り出した中身は元で追跡されていたものだけなので、.gitignore に当たっても足す
+git -C "$PUB" add -A --force
+
+if git -C "$PUB" rev-parse --verify -q HEAD >/dev/null && git -C "$PUB" diff --cached --quiet; then
+  echo "公開用のリポジトリはすでに最新です（コミットは足していません）"
+  exit 0
+fi
+
+git -C "$PUB" -c commit.gpgsign=false \
+  -c user.name="$PUBLIC_AUTHOR_NAME" -c user.email="$PUBLIC_AUTHOR_EMAIL" \
+  commit -q -m "開発版 ${SRC_SHA} の内容を公開する"
+git -C "$PUB" push -q origin main
+echo "公開しました: $(git -C "$PUB" rev-parse --short HEAD)（開発版 ${SRC_SHA}）"

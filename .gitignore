@@ -1,0 +1,47 @@
+# ===== 秘匿情報（絶対にコミットしない） =====
+.clasp.json
+.env
+credentials.json
+service-account*.json
+
+# ===== モデル重み（Releases か HuggingFace で配布） =====
+*.pt
+*.onnx
+
+# ===== データ（漫画画像・PDF はリポジトリに含めない） =====
+data/
+*.pdf
+pages/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# ===== Node =====
+node_modules/
+
+# ===== OS / エディタ =====
+.DS_Store
+.vscode/
+.idea/
+
+# ローカル検証の出力
+out/
+models/
+
+# 頒布先のスクリプト ID（秘匿情報）
+gas/.clasp-targets
+
+# push_gas.sh が一時的に作る宛先ごとの設定
+.clasp-push-*.json
+
+# デプロイ先の GCP プロジェクト ID（scripts/.deploy.env.example をコピーして作る）
+scripts/.deploy.env
+
+# 公開時に出してはいけない文字列の一覧（publish_public.sh が読む。中身が秘匿情報）
+scripts/.publish-forbidden

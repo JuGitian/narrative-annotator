@@ -1,0 +1,11 @@
+# 本番（Dockerfile）用の依存。共通部分は requirements-base.txt に書く。
+# 最新安定版の調査日: 2026-08-23（docs/IMPLEMENTATION_PLAN.md の調査ルールに基づく）
+-r requirements-base.txt
+uvicorn[standard]==0.52.3
+# 推論にだけ使う。torch を引き込むため重い（Dockerfile で CPU 版 torch を先に入れる）。
+# テストでは使わない（api/detector.py で遅延 import。api/tests/test_light_imports.py で確認）
+ultralytics==8.4.53
+# torch の依存。Dockerfile で torch を PyTorch の配布元（CPU 版）から入れると、そこに置かれた
+# filelock 4.2.4 が入る。4.2.4 には既知の脆弱性がある（CVE-2026-144388。pip-audit で
+# 2026-12-13 に確認）ので、PyPI の修正版以上に引き上げる（最新安定版は 4.5.3）
+filelock>=4.3.0

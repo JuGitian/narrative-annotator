@@ -1,0 +1,136 @@
+/**
+ * バッチ検出の進捗管理（純粋関数）。
+ *
+ * GAS のメニュー実行には6分の上限がある一方、1巻は200ページを超える。
+ * 1回の実行で処理できる分だけ進めて進捗を保存し、トリガーで再開する。
+ * gas/tests/run_tests.js（Node）でテストする。
+ *
+ * 進捗の形: {startPage, endPage, nextPage}
+ * nextPage は「次に処理すべきページ」。endPage を超えたら完了。
+ */
+
+/**
+ * 次に処理するページ範囲を返す。
+ *
+ * @param {{startPage: number, endPage: number, nextPage: number}} progress 進捗
+ * @param {number} chunkSize 1回の API 呼び出しで処理するページ数
+ * @return {?{from: number, to: number}} 次のチャンク。完了済みなら null
+ */
+function nextDetectChunk(progress, chunkSize) {
+  if (progress.nextPage > progress.endPage) return null;
+  return {
+    from: progress.nextPage,
+    to: Math.min(progress.nextPage + chunkSize - 1, progress.endPage)
+  };
+}
+
+/**
+ * 進捗率（0〜1）を返す。
+ *
+ * @param {{startPage: number, endPage: number, nextPage: number}} progress 進捗
+ * @return {number} 0〜1 の進捗率
+ */
+function detectProgressRatio(progress) {
+  var total = progress.endPage - progress.startPage + 1;
+  if (total <= 0) return 1;
+  var done = progress.nextPage - progress.startPage;
+  return Math.min(Math.max(done / total, 0), 1);
+}
+
+// 連続でこの回数失敗したら諦める（通信の一時的な不調では止めない）
+var MAX_CONSECUTIVE_FAILURES = 5;
+
+// 再試行の待ち時間の下限・上限（秒）
+var RETRY_BASE_SECONDS = 60;
+var RETRY_MAX_SECONDS = 600;
+
+/**
+ * 失敗回数に応じた再試行までの待ち時間を返す（指数バックオフ）。
+ *
+ * @param {number} failureCount 連続失敗回数
+ * @return {number} 待ち時間（秒）
+ */
+function retryDelaySeconds(failureCount) {
+  var delay = RETRY_BASE_SECONDS * Math.pow(2, failureCount);
+  return Math.min(delay, RETRY_MAX_SECONDS);
+}
+
+/**
+ * 失敗回数に応じて縮めたチャンク幅を返す。
+ *
+ * 1回の API 呼び出しが重すぎてタイムアウトしている可能性があるため、
+ * 失敗が続くほど少ないページ数で試す。
+ *
+ * @param {number} baseSize 通常のチャンク幅
+ * @param {number} failureCount 連続失敗回数
+ * @return {number} 実際に使うチャンク幅（1以上）
+ */
+function effectiveChunkSize(baseSize, failureCount) {
+  return Math.max(baseSize - failureCount, 1);
+}
+
+/**
+ * 連続失敗が続いて中断すべきか判定する。
+ *
+ * @param {number} failureCount 連続失敗回数
+ * @return {boolean} 中断すべきなら true
+ */
+function shouldAbortBatch(failureCount) {
+  return failureCount >= MAX_CONSECUTIVE_FAILURES;
+}
+
+/**
+ * "3-20" や "7" の形式の文字列をページ範囲に変換する。
+ *
+ * @param {string} text 入力文字列
+ * @return {?{startPage: number, endPage: number}} 範囲。不正なら null
+ */
+function parsePageRange(text) {
+  var value = String(text == null ? '' : text).trim();
+  var match = value.match(/^(\d+)\s*(?:-\s*(\d+))?$/);
+  if (!match) return null;
+
+  var startPage = Number(match[1]);
+  var endPage = match[2] === undefined ? startPage : Number(match[2]);
+  if (startPage < 1 || endPage < startPage) return null;
+  return { startPage: startPage, endPage: endPage };
+}
+
+/**
+ * 次の巻へ進む。
+ *
+ * 複数巻をまとめて指定したとき、1巻分（構造読み取り → コマ検出 →
+ * ページ画像）が終わるたびに呼ぶ。次の巻の初期状態へ書き換える。
+ * コマの総数だけは巻をまたいで積み上げる（完了報告に使う）。
+ *
+ * @param {Object} progress 進捗（次の巻があれば書き換える）
+ * @return {boolean} 次の巻へ進んだら true、最後の巻なら false
+ */
+function advanceToNextVolume(progress) {
+  var queue = progress.queue || [];
+  var nextIndex = (progress.queueIndex || 0) + 1;
+  if (nextIndex >= queue.length) return false;
+
+  var entry = queue[nextIndex];
+  progress.queueIndex = nextIndex;
+  progress.fileId = entry.fileId;
+  progress.volume = entry.volume;
+  if (entry.work) progress.work = entry.work;
+
+  // 巻ごとにページ構成が違うので、ページに関わる状態は全て捨てる
+  // （画像の取り込みだけを流しているときは構造読み取りへ戻さない）
+  progress.phase = progress.imagesOnly ? 'images' : 'structure';
+  progress.startPage = 1;
+  progress.endPage = 0;
+  progress.structureNextPage = 1;
+  progress.structureEndPage = 0;
+  progress.tocTitles = [];
+  progress.nextPage = 0;
+  progress.missingPages = [];
+  progress.imageIndex = 0;
+
+  // 前の巻で起きた失敗を次の巻に持ち越さない
+  progress.failureCount = 0;
+  progress.lastError = '';
+  return true;
+}

@@ -1,0 +1,14 @@
+# 本番（requirements.txt）とテスト（requirements-test.txt）で共通の依存。
+# 版はここだけに書き、両方から -r で読む（重複させない）。
+# 最新安定版の調査日: 2026-08-23（docs/IMPLEMENTATION_PLAN.md の調査ルールに基づく）
+# 注意: PyMuPDF は AGPL のため使用禁止。PDF 処理は pypdfium2（BSD/Apache）
+fastapi==0.136.3
+pypdfium2>=5.8.0,<6
+pillow>=11
+google-auth>=2
+google-api-python-client>=2
+google-genai>=2.23,<3
+# python:3.11 の土台（Docker イメージ・CI のランナー）に同梱の setuptools 79.0.1 には
+# 既知の脆弱性がある（PYSEC-2026-3447・GHSA-xmj3-9gf7-h52w。pip-audit で 2026-12-13 に確認）。
+# 修正版以上に引き上げる（最新安定版は 84.2.1、2026-10-20 公開）
+setuptools>=84.1.0

@@ -1,0 +1,126 @@
+/**
+ * カスタムメニューとダイアログ起動。
+ */
+
+// ビューワーの既定サイズ。実際の上限はブラウザのウィンドウサイズで、
+// これを超える指定は Google 側で切り詰められる
+var VIEWER_DEFAULT_WIDTH = 1600;
+var VIEWER_DEFAULT_HEIGHT = 1000;
+
+// ユーザーが変えたサイズの保存先（利用者ごとに覚える）
+var VIEWER_SIZE_PROPERTY_KEY = 'VIEWER_SIZE';
+
+/**
+ * スプレッドシートを開いたときにカスタムメニューを追加する。
+ */
+function onOpen() {
+  var ui = SpreadsheetApp.getUi();
+
+  // 分析対象の出し入れは、作品を増やすときにしか使わない
+  var works = ui.createMenu('分析対象')
+    .addItem('追加', 'addWork')
+    .addItem('切り替える', 'switchWork')
+    .addItem('削除', 'deleteWork');
+
+  // 取り消せない操作と、初回・頒布時にしか使わない操作をまとめる。
+  // 日々の分析で触る項目と混ざっていると誤操作を招く
+  var admin = ui.createMenu('管理')
+    .addItem('初期セットアップ', 'setupSheets')
+    .addItem('人手修正を破棄（AI検出値に戻す）', 'revertManualBboxes')
+    .addItem('データを全消去', 'resetAllData')
+    .addItem('頒布用に初期化', 'prepareForDistribution');
+
+  ui.createMenu('コマ注釈')
+    .addItem('ビューワーを開く', 'openViewer')
+    .addSeparator()
+    .addSubMenu(works)
+    .addSeparator()
+    .addItem('コマ検出を実行', 'runDetectionBatch')
+    .addItem('AIで物語構造を分析', 'runAnnotation')
+    .addItem('ページ画像を取り込む', 'importPageImages')
+    .addItem('実行中の処理を中止', 'cancelAllProcesses')
+    .addSeparator()
+    .addItem('処理の状況を確認', 'showDetectionStatus')
+    .addItem('データの状況を確認', 'showDataDiagnosis')
+    .addSeparator()
+    .addItem('シーン値を伝播', 'propagateSceneValues')
+    .addItem('データを整える', 'tidyData')
+    .addSeparator()
+    .addSubMenu(admin)
+    .addToUi();
+}
+
+/**
+ * コマビューワーをモードレスダイアログで開く。
+ * 前回ユーザーが変えたサイズがあればそれを使う。
+ * テンプレート評価で共有ロジック（editgeom / quality）を埋め込む。
+ */
+function openViewer() {
+  if (stopIfNotMigrated_()) return;
+  var size = getViewerSize();
+  var html = HtmlService.createTemplateFromFile('viewer')
+    .evaluate()
+    .setWidth(size.width)
+    .setHeight(size.height);
+  SpreadsheetApp.getUi().showModelessDialog(html, 'コマビューワー');
+}
+
+/**
+ * テンプレートから他の HTML ファイルの中身を埋め込む。
+ * viewer.html 内の <?!= include('editgeom'); ?> から使う。
+ * @param {string} filename 拡張子なしのファイル名
+ * @return {string} ファイルの中身
+ */
+function include(filename) {
+  return HtmlService.createHtmlOutputFromFile(filename).getContent();
+}
+
+/**
+ * ビューワーを指定サイズで開き直す。
+ *
+ * google.script.host.setWidth/setHeight はモードレスダイアログでは
+ * 効かないことがあるため、確実にサイズを変える手段として用意する。
+ *
+ * @param {number} width 幅 px
+ * @param {number} height 高さ px
+ */
+function reopenViewerAt(width, height) {
+  saveViewerSize(width, height);
+  openViewer();
+}
+
+/**
+ * 保存されたビューワーのサイズを返す。
+ * @return {{width: number, height: number}} サイズ
+ */
+function getViewerSize() {
+  var raw = PropertiesService.getUserProperties().getProperty(VIEWER_SIZE_PROPERTY_KEY);
+  if (raw) {
+    try {
+      var saved = JSON.parse(raw);
+      if (saved.width > 0 && saved.height > 0) return saved;
+    } catch (error) {
+      // 壊れた値は無視して既定サイズを使う
+    }
+  }
+  return { width: VIEWER_DEFAULT_WIDTH, height: VIEWER_DEFAULT_HEIGHT };
+}
+
+/**
+ * ビューワーのサイズを保存する（次回以降の既定になる）。
+ *
+ * ダイアログ自身のリサイズは google.script.host.setWidth/setHeight が
+ * 行うため、ここでは記憶だけを担う。
+ *
+ * @param {number} width 幅 px
+ * @param {number} height 高さ px
+ */
+function saveViewerSize(width, height) {
+  var size = {
+    width: Math.min(Math.max(Math.round(width), 600), 3000),
+    height: Math.min(Math.max(Math.round(height), 400), 2000)
+  };
+  PropertiesService.getUserProperties()
+    .setProperty(VIEWER_SIZE_PROPERTY_KEY, JSON.stringify(size));
+  return size;
+}

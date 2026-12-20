@@ -1,0 +1,224 @@
+<script>
+/**
+ * 編集モードのジオメトリ（クライアント共有ロジック）。
+ *
+ * viewer.html にテンプレートの include で埋め込まれ、
+ * gas/tests/run_tests.js（Node）でもタグを剥がして読み込まれる。
+ * 座標変換はここに閉じ込める（実装計画 §5-4 ③）。
+ */
+
+// コマの最小サイズ（正規化座標）。EditLogic.gs と同じ値を保つ
+var MIN_PANEL_SIZE_CLIENT = 0.02;
+
+/**
+ * ドラッグの始点・終点（正規化座標）から bbox を作る。
+ * 逆向きドラッグでも正の幅・高さに直し、0〜1 に切り詰める。
+ * @param {number} x1 始点 x（正規化）
+ * @param {number} y1 始点 y
+ * @param {number} x2 終点 x
+ * @param {number} y2 終点 y
+ * @return {number[]} [x, y, w, h]（正規化 0〜1）
+ */
+function normRectFromDrag(x1, y1, x2, y2) {
+  var clamp = function (v) { return Math.min(Math.max(v, 0), 1); };
+  // シートに載せる値と同じ4桁丸め（浮動小数点誤差も吸収する）
+  var round4 = function (v) { return Math.round(v * 10000) / 10000; };
+  var left = clamp(Math.min(x1, x2));
+  var top = clamp(Math.min(y1, y2));
+  var right = clamp(Math.max(x1, x2));
+  var bottom = clamp(Math.max(y1, y2));
+  return [round4(left), round4(top), round4(right - left), round4(bottom - top)];
+}
+
+/**
+ * bbox が最小サイズ以上か。
+ * @param {number[]} bbox [x, y, w, h]（正規化）
+ * @return {boolean} 幅・高さとも MIN_PANEL_SIZE_CLIENT 以上なら true
+ */
+function isBboxLargeEnough(bbox) {
+  return bbox[2] >= MIN_PANEL_SIZE_CLIENT && bbox[3] >= MIN_PANEL_SIZE_CLIENT;
+}
+
+/**
+ * クライアント座標を正規化座標に変換する。
+ * @param {number} clientX ポインタの clientX
+ * @param {number} clientY ポインタの clientY
+ * @param {{left: number, top: number, width: number, height: number}} rect
+ *     オーバーレイ要素の getBoundingClientRect 結果
+ * @return {{x: number, y: number}} 正規化座標（0〜1 に切り詰め済み）
+ */
+function clientToNorm(clientX, clientY, rect) {
+  var clamp = function (v) { return Math.min(Math.max(v, 0), 1); };
+  return {
+    x: clamp((clientX - rect.left) / rect.width),
+    y: clamp((clientY - rect.top) / rect.height)
+  };
+}
+
+// リサイズハンドルの定義。x/y は bbox 内の相対位置（0=始端, 0.5=中央, 1=終端）、
+// moveX/moveY はドラッグで動かす辺（左上を動かすか、幅・高さを変えるか）
+var RESIZE_HANDLES = [
+  { handle: 'nw', rx: 0, ry: 0, edgeX: 'start', edgeY: 'start' },
+  { handle: 'n', rx: 0.5, ry: 0, edgeX: null, edgeY: 'start' },
+  { handle: 'ne', rx: 1, ry: 0, edgeX: 'end', edgeY: 'start' },
+  { handle: 'e', rx: 1, ry: 0.5, edgeX: 'end', edgeY: null },
+  { handle: 'se', rx: 1, ry: 1, edgeX: 'end', edgeY: 'end' },
+  { handle: 's', rx: 0.5, ry: 1, edgeX: null, edgeY: 'end' },
+  { handle: 'sw', rx: 0, ry: 1, edgeX: 'start', edgeY: 'end' },
+  { handle: 'w', rx: 0, ry: 0.5, edgeX: 'start', edgeY: null }
+];
+
+/**
+ * bbox を大きさを保ったまま平行移動する。
+ *
+ * ページ枠（0〜1）からはみ出す分は端で止め、幅・高さは変えない
+ * （端で潰れると誤操作になるため）。
+ *
+ * @param {number[]} bbox [x, y, w, h]（正規化）
+ * @param {number} dx x 方向の移動量（正規化）
+ * @param {number} dy y 方向の移動量（正規化）
+ * @return {number[]} 移動後の bbox（4桁丸め）
+ */
+function moveBbox(bbox, dx, dy) {
+  var x = Math.min(Math.max(bbox[0] + dx, 0), 1 - bbox[2]);
+  var y = Math.min(Math.max(bbox[1] + dy, 0), 1 - bbox[3]);
+  return roundBbox_([x, y, bbox[2], bbox[3]]);
+}
+
+/**
+ * ハンドルのドラッグ先に合わせて bbox をリサイズする。
+ *
+ * 対辺は固定する。最小サイズ（MIN_PANEL_SIZE_CLIENT）を割る操作は
+ * 最小サイズで止め、反転はさせない。ページ枠外へは広げない。
+ *
+ * @param {number[]} bbox [x, y, w, h]（正規化）
+ * @param {string} handle ハンドル名（'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'）
+ * @param {number} x ドラッグ先の x（正規化）
+ * @param {number} y ドラッグ先の y（正規化）
+ * @return {number[]} リサイズ後の bbox（4桁丸め）。未知のハンドルなら元の bbox
+ */
+function resizeBbox(bbox, handle, x, y) {
+  var spec = null;
+  for (var i = 0; i < RESIZE_HANDLES.length; i++) {
+    if (RESIZE_HANDLES[i].handle === handle) spec = RESIZE_HANDLES[i];
+  }
+  if (!spec) return roundBbox_(bbox.slice());
+
+  var axisX = resizeAxis_(bbox[0], bbox[2], spec.edgeX, x);
+  var axisY = resizeAxis_(bbox[1], bbox[3], spec.edgeY, y);
+  return roundBbox_([axisX.start, axisY.start, axisX.size, axisY.size]);
+}
+
+/**
+ * 1軸分のリサイズを計算する。
+ * @param {number} start 現在の始端（x または y）
+ * @param {number} size 現在の大きさ（w または h）
+ * @param {?string} edge 動かす辺（'start' | 'end'）。null なら変更しない
+ * @param {number} pointer ドラッグ先の座標（正規化）
+ * @return {{start: number, size: number}} 計算後の始端と大きさ
+ * @private
+ */
+function resizeAxis_(start, size, edge, pointer) {
+  if (edge === null) return { start: start, size: size };
+
+  var clamped = Math.min(Math.max(pointer, 0), 1);
+  if (edge === 'end') {
+    // 始端を固定し、終端を動かす
+    var end = Math.max(clamped, start + MIN_PANEL_SIZE_CLIENT);
+    return { start: start, size: Math.min(end, 1) - start };
+  }
+  // 終端を固定し、始端を動かす
+  var fixedEnd = start + size;
+  var newStart = Math.min(clamped, fixedEnd - MIN_PANEL_SIZE_CLIENT);
+  return { start: Math.max(newStart, 0), size: fixedEnd - Math.max(newStart, 0) };
+}
+
+/**
+ * 8方向のリサイズハンドルの座標を返す（描画用）。
+ * @param {number[]} bbox [x, y, w, h]（正規化）
+ * @return {Array<{handle: string, x: number, y: number}>} ハンドルの中心座標
+ */
+function handlePositions(bbox) {
+  var round4 = function (value) { return Math.round(value * 10000) / 10000; };
+  return RESIZE_HANDLES.map(function (spec) {
+    return {
+      handle: spec.handle,
+      x: round4(bbox[0] + bbox[2] * spec.rx),
+      y: round4(bbox[1] + bbox[3] * spec.ry)
+    };
+  });
+}
+
+/**
+ * bbox の各値をシートと同じ4桁に丸める。
+ * @param {number[]} bbox [x, y, w, h]
+ * @return {number[]} 丸めた bbox
+ * @private
+ */
+function roundBbox_(bbox) {
+  return bbox.map(function (value) {
+    return Math.round(value * 10000) / 10000;
+  });
+}
+
+/**
+ * コマ削除のキー操作か判定する。
+ *
+ * OS 間で物理キーが違うため両方を受け付ける。
+ * - Windows: Delete キー → 'Delete'
+ * - Mac: delete キー → 'Backspace'（Mac には Delete キーが無い）
+ * 修飾キー併用時は OS 標準の編集操作（Cmd+delete で行頭まで削除など）
+ * と衝突するため対象外にする。
+ *
+ * @param {{key: (string|undefined), keyCode: (number|undefined),
+ *     metaKey: (boolean|undefined), ctrlKey: (boolean|undefined),
+ *     altKey: (boolean|undefined)}} event キーイベント
+ * @return {boolean} 削除操作なら true
+ */
+function isDeletePanelKey(event) {
+  if (event.metaKey || event.ctrlKey || event.altKey) return false;
+  if (event.key === 'Delete' || event.key === 'Backspace' || event.key === 'Del') {
+    return true;
+  }
+  // key 未対応環境のフォールバック（46 = Delete, 8 = Backspace）
+  return event.key === undefined && (event.keyCode === 46 || event.keyCode === 8);
+}
+
+/**
+ * Undo のキー操作か判定する（Mac は Cmd+Z、Windows は Ctrl+Z）。
+ *
+ * Shift 併用は Redo の慣習的な割り当てなので対象外にする。
+ *
+ * @param {{key: (string|undefined), keyCode: (number|undefined),
+ *     metaKey: (boolean|undefined), ctrlKey: (boolean|undefined),
+ *     shiftKey: (boolean|undefined)}} event キーイベント
+ * @return {boolean} Undo 操作なら true
+ */
+function isUndoKey(event) {
+  if (!event.metaKey && !event.ctrlKey) return false;
+  if (event.shiftKey) return false;
+  if (typeof event.key === 'string') return event.key.toLowerCase() === 'z';
+  return event.keyCode === 90; // Z
+}
+
+/**
+ * クライアント側で panel_id を発行する（新規コマ作成用）。
+ * GAS（PanelId.gs）/ Python（api/panel_id.py）と同一形式
+ * `p{page:03d}-{rand4}` を保つこと。
+ * @param {number} page ページ番号（1始まり）
+ * @param {function(): number=} random 0〜1 の乱数源（テスト用に注入可）
+ * @return {string} panel_id
+ */
+function newClientPanelId(page, random) {
+  var rng = random || Math.random;
+  var alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
+  var suffix = '';
+  for (var i = 0; i < 4; i++) {
+    var index = Math.min(Math.floor(rng() * alphabet.length), alphabet.length - 1);
+    suffix += alphabet.charAt(index);
+  }
+  var pageStr = String(page);
+  while (pageStr.length < 3) pageStr = '0' + pageStr;
+  return 'p' + pageStr + '-' + suffix;
+}
+</script>

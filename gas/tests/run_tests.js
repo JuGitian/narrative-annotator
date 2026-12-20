@@ -1,0 +1,1524 @@
+/**
+ * GAS の純粋関数のテストランナー（Node で実行）。
+ *
+ * .gs ファイルは素の JavaScript なので、SpreadsheetApp 等に触れない
+ * 純粋関数だけを vm で読み込んでテストする（CLAUDE.md の方針）。
+ *
+ * 実行: node gas/tests/run_tests.js
+ */
+
+'use strict';
+
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+// テスト対象の .gs ファイル（純粋関数を含むもののみ）
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs'];
+// クライアント共有ロジック（<script> タグを剥がして読み込む）
+const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html'];
+
+const context = vm.createContext({ console });
+
+// vm の別レルムで生成された配列・オブジェクトはプロトタイプが異なり
+// deepStrictEqual が落ちるため、JSON 経由で正規化して比較する
+const norm = (value) => JSON.parse(JSON.stringify(value));
+for (const file of GS_FILES) {
+  const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+  vm.runInContext(source, context, { filename: file });
+}
+for (const file of HTML_LOGIC_FILES) {
+  const html = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+  const source = html.replace(/<\/?script[^>]*>/g, '');
+  vm.runInContext(source, context, { filename: file });
+}
+
+const tests = [];
+function test(name, fn) {
+  tests.push({ name, fn });
+}
+
+// ---- computeScenePropagation ----
+// 入力: [{scene, subject, midCat, subCat, object}] の配列（行順）
+// 出力: {values: 同じ長さの配列（伝播後の4項目）, conflicts: [{scene, field}]}
+
+test('伝播: 同一シーンの空欄行に値が複製される', () => {
+  const rows = [
+    { scene: 1, subject: '斉藤', midCat: '葛藤', subCat: '', object: '' },
+    { scene: 1, subject: '', midCat: '', subCat: '', object: '' },
+    { scene: 1, subject: '', midCat: '', subCat: '', object: '' },
+  ];
+  const result = context.computeScenePropagation(rows);
+  for (const value of result.values) {
+    assert.strictEqual(value.subject, '斉藤');
+    assert.strictEqual(value.midCat, '葛藤');
+  }
+  assert.deepStrictEqual(norm(result.conflicts), []);
+});
+
+test('伝播: シーンが違う行には波及しない', () => {
+  const rows = [
+    { scene: 1, subject: '斉藤', midCat: '', subCat: '', object: '' },
+    { scene: 2, subject: '', midCat: '', subCat: '', object: '' },
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].subject, '');
+});
+
+test('伝播: シーン未設定（空）の行は対象外', () => {
+  const rows = [
+    { scene: '', subject: '斉藤', midCat: '', subCat: '', object: '' },
+    { scene: '', subject: '', midCat: '', subCat: '', object: '' },
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].subject, '');
+});
+
+test('伝播: 値の入った行が後方にあっても拾う', () => {
+  const rows = [
+    { scene: 3, subject: '', midCat: '', subCat: '', object: '' },
+    { scene: 3, subject: '出世畑', midCat: '', subCat: '', object: '患者' },
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[0].subject, '出世畑');
+  assert.strictEqual(result.values[0].object, '患者');
+});
+
+test('伝播: 同一シーン内で異なる非空値は競合として報告し、先勝ちで揃える', () => {
+  const rows = [
+    { scene: 1, subject: '斉藤', midCat: '', subCat: '', object: '' },
+    { scene: 1, subject: '出世畑', midCat: '', subCat: '', object: '' },
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[0].subject, '斉藤');
+  assert.strictEqual(result.values[1].subject, '斉藤');
+  assert.deepStrictEqual(norm(result.conflicts), [{ scene: 1, field: 'subject' }]);
+});
+
+test('伝播: シーン番号は文字列でも数値でも同一視する', () => {
+  const rows = [
+    { scene: '2', subject: '佐藤', midCat: '', subCat: '', object: '' },
+    { scene: 2, subject: '', midCat: '', subCat: '', object: '' },
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].subject, '佐藤');
+});
+
+// ---- computeKomaNumbers ----
+// 入力: [{page, order}] の配列（行順・同一話の非削除行）
+// 出力: 各行に対応する話内通し番号（ページ→ページ内読み順でソート）
+
+test('コマ採番: ページ→読み順の昇順で1始まりの通し番号', () => {
+  const rows = [
+    { page: 4, order: 2 },
+    { page: 3, order: 1 },
+    { page: 3, order: 2 },
+    { page: 4, order: 1 },
+  ];
+  const result = context.computeKomaNumbers(rows);
+  assert.deepStrictEqual(norm(result), [4, 1, 2, 3]);
+});
+
+test('コマ採番: 単一ページ', () => {
+  const rows = [
+    { page: 1, order: 3 },
+    { page: 1, order: 1 },
+    { page: 1, order: 2 },
+  ];
+  assert.deepStrictEqual(norm(context.computeKomaNumbers(rows)), [3, 1, 2]);
+});
+
+test('コマ採番: 空入力は空配列', () => {
+  assert.deepStrictEqual(norm(context.computeKomaNumbers([])), []);
+});
+
+// ---- 編集ジオメトリ（editgeom.html / クライアント共有） ----
+
+test('ドラッグ矩形: 逆向きドラッグでも正の幅高さに正規化', () => {
+  const rect = context.normRectFromDrag(0.8, 0.9, 0.2, 0.3);
+  assert.deepStrictEqual(norm(rect), [0.2, 0.3, 0.6, 0.6]);
+});
+
+test('ドラッグ矩形: ページ外は 0〜1 に切り詰める', () => {
+  const rect = context.normRectFromDrag(-0.5, 0.5, 1.5, 1.5);
+  assert.deepStrictEqual(norm(rect), [0, 0.5, 1, 0.5]);
+});
+
+test('最小サイズ: 幅か高さが 0.02 未満なら不可', () => {
+  assert.strictEqual(context.isBboxLargeEnough([0, 0, 0.02, 0.02]), true);
+  assert.strictEqual(context.isBboxLargeEnough([0, 0, 0.019, 0.5]), false);
+  assert.strictEqual(context.isBboxLargeEnough([0, 0, 0.5, 0.019]), false);
+});
+
+test('クライアント panel_id: GAS/Python と同一形式', () => {
+  const id = context.newClientPanelId(7, () => 0.5);
+  assert.match(id, /^p007-[0-9a-z]{4}$/);
+  assert.match(context.newClientPanelId(1234, () => 0.999), /^p1234-[0-9a-z]{4}$/);
+});
+
+// ---- キー判定（editgeom.html / OS 間の互換性） ----
+// Mac のキーボードには Delete キーが無く、delete キーは 'Backspace' を送る。
+// Windows の Delete キーは 'Delete'。両方を受け付ける必要がある。
+
+test('削除キー: Windows の Delete', () => {
+  assert.strictEqual(context.isDeletePanelKey({ key: 'Delete' }), true);
+});
+
+test('削除キー: Mac の delete（Backspace）', () => {
+  assert.strictEqual(context.isDeletePanelKey({ key: 'Backspace' }), true);
+});
+
+test('削除キー: 旧 IE/Edge の Del 表記', () => {
+  assert.strictEqual(context.isDeletePanelKey({ key: 'Del' }), true);
+});
+
+test('削除キー: key 未対応環境は keyCode で判定', () => {
+  assert.strictEqual(context.isDeletePanelKey({ keyCode: 46 }), true); // Delete
+  assert.strictEqual(context.isDeletePanelKey({ keyCode: 8 }), true);  // Backspace
+});
+
+test('削除キー: 無関係なキーは false', () => {
+  assert.strictEqual(context.isDeletePanelKey({ key: 'a' }), false);
+  assert.strictEqual(context.isDeletePanelKey({ key: 'Enter' }), false);
+  assert.strictEqual(context.isDeletePanelKey({}), false);
+});
+
+test('削除キー: 修飾キー併用は OS 側の操作なので false', () => {
+  // Mac の Cmd+delete は「行頭まで削除」、Windows の Ctrl+Delete は「単語削除」
+  assert.strictEqual(context.isDeletePanelKey({ key: 'Backspace', metaKey: true }), false);
+  assert.strictEqual(context.isDeletePanelKey({ key: 'Delete', ctrlKey: true }), false);
+  assert.strictEqual(context.isDeletePanelKey({ key: 'Backspace', altKey: true }), false);
+});
+
+test('Undo キー: Mac は Cmd+Z / Windows は Ctrl+Z', () => {
+  assert.strictEqual(context.isUndoKey({ key: 'z', metaKey: true }), true);
+  assert.strictEqual(context.isUndoKey({ key: 'z', ctrlKey: true }), true);
+  assert.strictEqual(context.isUndoKey({ key: 'Z', metaKey: true }), true);
+});
+
+test('Undo キー: 修飾キー無しや Shift 併用（Redo）は false', () => {
+  assert.strictEqual(context.isUndoKey({ key: 'z' }), false);
+  assert.strictEqual(context.isUndoKey({ key: 'z', metaKey: true, shiftKey: true }), false);
+  assert.strictEqual(context.isUndoKey({ key: 'y', ctrlKey: true }), false);
+});
+
+test('Undo キー: key 未対応環境は keyCode で判定', () => {
+  assert.strictEqual(context.isUndoKey({ keyCode: 90, ctrlKey: true }), true);
+  assert.strictEqual(context.isUndoKey({ keyCode: 90 }), false);
+});
+
+// ---- 移動・リサイズ（editgeom.html / Day 5b） ----
+// bbox は正規化 [x, y, w, h]。ページ枠（0〜1）を出ない・最小サイズを割らない。
+
+test('移動: 枠内なら大きさを保って平行移動する', () => {
+  assert.deepStrictEqual(
+    norm(context.moveBbox([0.1, 0.1, 0.2, 0.2], 0.1, 0.05)),
+    [0.2, 0.15, 0.2, 0.2]
+  );
+});
+
+test('移動: 左上にはみ出す分は端で止まり、大きさは変わらない', () => {
+  assert.deepStrictEqual(
+    norm(context.moveBbox([0.1, 0.1, 0.2, 0.3], -0.5, -0.5)),
+    [0, 0, 0.2, 0.3]
+  );
+});
+
+test('移動: 右下にはみ出す分も端で止まる', () => {
+  assert.deepStrictEqual(
+    norm(context.moveBbox([0.7, 0.6, 0.2, 0.3], 0.5, 0.5)),
+    [0.8, 0.7, 0.2, 0.3]
+  );
+});
+
+test('移動: 4桁に丸める', () => {
+  const moved = context.moveBbox([0.1, 0.1, 0.2, 0.2], 0.123456, 0);
+  assert.strictEqual(moved[0], 0.2235);
+});
+
+test('リサイズ: se ハンドルは右下だけを動かす', () => {
+  assert.deepStrictEqual(
+    norm(context.resizeBbox([0.1, 0.1, 0.2, 0.2], 'se', 0.5, 0.6)),
+    [0.1, 0.1, 0.4, 0.5]
+  );
+});
+
+test('リサイズ: nw ハンドルは左上を動かし、右下を固定する', () => {
+  assert.deepStrictEqual(
+    norm(context.resizeBbox([0.2, 0.2, 0.3, 0.3], 'nw', 0.05, 0.1)),
+    [0.05, 0.1, 0.45, 0.4]
+  );
+});
+
+test('リサイズ: n ハンドルは縦だけ変え、x と幅を保つ', () => {
+  assert.deepStrictEqual(
+    norm(context.resizeBbox([0.1, 0.2, 0.3, 0.3], 'n', 0.9, 0.05)),
+    [0.1, 0.05, 0.3, 0.45]
+  );
+});
+
+test('リサイズ: e ハンドルは横だけ変え、y と高さを保つ', () => {
+  assert.deepStrictEqual(
+    norm(context.resizeBbox([0.1, 0.2, 0.3, 0.3], 'e', 0.8, 0.9)),
+    [0.1, 0.2, 0.7, 0.3]
+  );
+});
+
+test('リサイズ: ページ外へのドラッグは 0〜1 に収める', () => {
+  assert.deepStrictEqual(
+    norm(context.resizeBbox([0.5, 0.5, 0.2, 0.2], 'se', 1.5, 1.5)),
+    [0.5, 0.5, 0.5, 0.5]
+  );
+});
+
+test('リサイズ: 最小サイズを割る操作は最小サイズで止まる', () => {
+  // se を左上へ大きく引いても幅・高さは MIN_PANEL_SIZE_CLIENT を下回らない
+  const resized = context.resizeBbox([0.1, 0.1, 0.3, 0.3], 'se', 0.0, 0.0);
+  assert.deepStrictEqual(norm(resized), [0.1, 0.1, 0.02, 0.02]);
+});
+
+test('リサイズ: nw で反転させようとしても最小サイズで止まる', () => {
+  // 右下 (0.4, 0.4) は固定。nw を右下より先に動かしても反転しない
+  const resized = context.resizeBbox([0.1, 0.1, 0.3, 0.3], 'nw', 0.9, 0.9);
+  assert.deepStrictEqual(norm(resized), [0.38, 0.38, 0.02, 0.02]);
+});
+
+test('リサイズ: 未知のハンドルは元の bbox を返す', () => {
+  assert.deepStrictEqual(
+    norm(context.resizeBbox([0.1, 0.1, 0.2, 0.2], 'xx', 0.5, 0.5)),
+    [0.1, 0.1, 0.2, 0.2]
+  );
+});
+
+test('ハンドル位置: 8方向が正しい座標に並ぶ', () => {
+  const handles = context.handlePositions([0.2, 0.4, 0.4, 0.2]);
+  const byName = {};
+  handles.forEach((h) => { byName[h.handle] = [h.x, h.y]; });
+  assert.strictEqual(handles.length, 8);
+  assert.deepStrictEqual(norm(byName.nw), [0.2, 0.4]);
+  assert.deepStrictEqual(norm(byName.n), [0.4, 0.4]);   // 上辺の中央
+  assert.deepStrictEqual(norm(byName.ne), [0.6, 0.4]);
+  assert.deepStrictEqual(norm(byName.e), [0.6, 0.5]);   // 右辺の中央
+  assert.deepStrictEqual(norm(byName.se), [0.6, 0.6]);
+  assert.deepStrictEqual(norm(byName.s), [0.4, 0.6]);
+  assert.deepStrictEqual(norm(byName.sw), [0.2, 0.6]);
+  assert.deepStrictEqual(norm(byName.w), [0.2, 0.5]);   // 左辺の中央
+});
+
+// ---- computeEditPlan（EditLogic.gs / 保存時のマージ計画） ----
+// existing: [{panelId, bbox, deleted}]（対象ページの全行）
+// edits:    [{panelId, bbox, deleted}]（クライアントの表示順 = 読み順）
+// 返り値:   {updates: [{panelId, deleted, order, bboxFinal}], appends: [{panelId, bbox, order}]}
+
+const EXISTING = [
+  { panelId: 'p003-aaaa', bbox: [0.5, 0.0, 0.5, 0.5], deleted: false },
+  { panelId: 'p003-bbbb', bbox: [0.0, 0.0, 0.5, 0.5], deleted: false },
+];
+
+test('編集計画: 変更なしなら bboxFinal は付かず order のみ振り直し', () => {
+  const plan = context.computeEditPlan(EXISTING, [
+    { panelId: 'p003-aaaa', bbox: [0.5, 0.0, 0.5, 0.5], deleted: false },
+    { panelId: 'p003-bbbb', bbox: [0.0, 0.0, 0.5, 0.5], deleted: false },
+  ]);
+  assert.deepStrictEqual(norm(plan.updates), [
+    { panelId: 'p003-aaaa', deleted: false, order: 1, bboxFinal: null },
+    { panelId: 'p003-bbbb', deleted: false, order: 2, bboxFinal: null },
+  ]);
+  assert.deepStrictEqual(norm(plan.appends), []);
+});
+
+test('編集計画: 削除行は deleted=true で order は据え置き（null）', () => {
+  const plan = context.computeEditPlan(EXISTING, [
+    { panelId: 'p003-aaaa', bbox: [0.5, 0.0, 0.5, 0.5], deleted: true },
+    { panelId: 'p003-bbbb', bbox: [0.0, 0.0, 0.5, 0.5], deleted: false },
+  ]);
+  assert.strictEqual(plan.updates[0].deleted, true);
+  assert.strictEqual(plan.updates[0].order, null);
+  // 生き残りは 1 から振り直す
+  assert.strictEqual(plan.updates[1].order, 1);
+});
+
+test('編集計画: 新規コマは appends に入り末尾の order を得る', () => {
+  const plan = context.computeEditPlan(EXISTING, [
+    { panelId: 'p003-aaaa', bbox: [0.5, 0.0, 0.5, 0.5], deleted: false },
+    { panelId: 'p003-bbbb', bbox: [0.0, 0.0, 0.5, 0.5], deleted: false },
+    { panelId: 'p003-zzzz', bbox: [0.0, 0.6, 0.9, 0.3], deleted: false },
+  ]);
+  assert.deepStrictEqual(norm(plan.appends), [
+    { panelId: 'p003-zzzz', bbox: [0.0, 0.6, 0.9, 0.3], order: 3 },
+  ]);
+});
+
+test('編集計画: bbox が動いた既存コマだけ bboxFinal が付く', () => {
+  const plan = context.computeEditPlan(EXISTING, [
+    { panelId: 'p003-aaaa', bbox: [0.55, 0.05, 0.4, 0.4], deleted: false },
+    { panelId: 'p003-bbbb', bbox: [0.0, 0.0, 0.5, 0.5], deleted: false },
+  ]);
+  assert.deepStrictEqual(norm(plan.updates[0].bboxFinal), [0.55, 0.05, 0.4, 0.4]);
+  assert.strictEqual(plan.updates[1].bboxFinal, null);
+});
+
+test('編集計画: 最小サイズ未満の bbox はエラー', () => {
+  assert.throws(() => {
+    context.computeEditPlan(EXISTING, [
+      { panelId: 'p003-aaaa', bbox: [0.5, 0.0, 0.01, 0.5], deleted: false },
+      { panelId: 'p003-bbbb', bbox: [0.0, 0.0, 0.5, 0.5], deleted: false },
+    ]);
+  });
+});
+
+test('編集計画: 編集に含まれない既存 panel_id はエラー（全置換の契約）', () => {
+  assert.throws(() => {
+    context.computeEditPlan(EXISTING, [
+      { panelId: 'p003-aaaa', bbox: [0.5, 0.0, 0.5, 0.5], deleted: false },
+    ]);
+  });
+});
+
+// ---- 品質判定（quality.html / Day 6） ----
+
+test('conf 色分け: 0.85 以上は high（緑）', () => {
+  assert.strictEqual(context.confColorLevel(0.99), 'high');
+  assert.strictEqual(context.confColorLevel(0.85), 'high');
+});
+
+test('conf 色分け: 0.6〜0.85 未満は mid（黄）', () => {
+  assert.strictEqual(context.confColorLevel(0.84), 'mid');
+  assert.strictEqual(context.confColorLevel(0.6), 'mid');
+});
+
+test('conf 色分け: 0.6 未満は low（赤）', () => {
+  assert.strictEqual(context.confColorLevel(0.59), 'low');
+  assert.strictEqual(context.confColorLevel(0.25), 'low');
+});
+
+test('conf 色分け: 人手追加コマ（conf 無し）は none で赤扱いしない', () => {
+  // 検出の閾値は 0.25 なので 0 や空は人手作成のコマを意味する
+  assert.strictEqual(context.confColorLevel(0), 'none');
+  assert.strictEqual(context.confColorLevel(''), 'none');
+  assert.strictEqual(context.confColorLevel(null), 'none');
+  assert.strictEqual(context.confColorLevel(undefined), 'none');
+});
+
+test('被覆率警告: 閾値未満は検出漏れの可能性を知らせる', () => {
+  const text = context.coverageWarningText(0.62);
+  assert.match(text, /62%/);
+  assert.match(text, /検出漏れ/);
+});
+
+test('被覆率警告: 端数は切り捨てて表示する', () => {
+  // 0.695 を四捨五入すると「被覆率70%なのに警告」と矛盾して見える
+  assert.match(context.coverageWarningText(0.695), /69%/);
+});
+
+test('被覆率警告: 閾値以上は警告しない', () => {
+  assert.strictEqual(context.coverageWarningText(0.7), null);
+  assert.strictEqual(context.coverageWarningText(0.95), null);
+  assert.strictEqual(context.coverageWarningText(1), null);
+});
+
+test('被覆率警告: 被覆率が不明なページは警告しない', () => {
+  assert.strictEqual(context.coverageWarningText(null), null);
+  assert.strictEqual(context.coverageWarningText(undefined), null);
+  assert.strictEqual(context.coverageWarningText(''), null);
+});
+
+// ---- バッチ検出の進捗管理（BatchLogic.gs） ----
+// GAS の実行時間上限（6分）を跨いで1巻（200ページ超）を処理するため、
+// 進捗を保存して再開する。
+
+test('次チャンク: 未開始なら開始ページから', () => {
+  assert.deepStrictEqual(
+    norm(context.nextDetectChunk({ startPage: 3, endPage: 20, nextPage: 3 }, 3)),
+    { from: 3, to: 5 }
+  );
+});
+
+test('次チャンク: 途中からの再開', () => {
+  assert.deepStrictEqual(
+    norm(context.nextDetectChunk({ startPage: 3, endPage: 20, nextPage: 12 }, 3)),
+    { from: 12, to: 14 }
+  );
+});
+
+test('次チャンク: 終端をまたがない', () => {
+  assert.deepStrictEqual(
+    norm(context.nextDetectChunk({ startPage: 3, endPage: 13, nextPage: 12 }, 3)),
+    { from: 12, to: 13 }
+  );
+});
+
+test('次チャンク: 完了済みなら null', () => {
+  assert.strictEqual(
+    context.nextDetectChunk({ startPage: 3, endPage: 20, nextPage: 21 }, 3),
+    null
+  );
+});
+
+test('進捗率: 処理済みページ数から算出する', () => {
+  assert.strictEqual(
+    context.detectProgressRatio({ startPage: 3, endPage: 12, nextPage: 3 }), 0
+  );
+  assert.strictEqual(
+    context.detectProgressRatio({ startPage: 3, endPage: 12, nextPage: 8 }), 0.5
+  );
+  assert.strictEqual(
+    context.detectProgressRatio({ startPage: 3, endPage: 12, nextPage: 13 }), 1
+  );
+});
+
+test('進捗率: 1ページだけの範囲でも壊れない', () => {
+  assert.strictEqual(
+    context.detectProgressRatio({ startPage: 5, endPage: 5, nextPage: 5 }), 0
+  );
+  assert.strictEqual(
+    context.detectProgressRatio({ startPage: 5, endPage: 5, nextPage: 6 }), 1
+  );
+});
+
+test('ページ範囲の解析: "3-20" を範囲に変換する', () => {
+  assert.deepStrictEqual(norm(context.parsePageRange('3-20')), { startPage: 3, endPage: 20 });
+  assert.deepStrictEqual(norm(context.parsePageRange(' 3 - 20 ')), { startPage: 3, endPage: 20 });
+});
+
+test('ページ範囲の解析: 単一ページ指定も許す', () => {
+  assert.deepStrictEqual(norm(context.parsePageRange('7')), { startPage: 7, endPage: 7 });
+});
+
+test('ページ範囲の解析: 不正な入力は null', () => {
+  assert.strictEqual(context.parsePageRange('20-3'), null);   // 逆順
+  assert.strictEqual(context.parsePageRange('0-5'), null);    // 0 始まり
+  assert.strictEqual(context.parsePageRange('abc'), null);
+  assert.strictEqual(context.parsePageRange(''), null);
+});
+
+// ---- バッチの失敗回復（BatchLogic.gs） ----
+// 一時的な失敗（コールドスタートのタイムアウト等）で処理が永久に
+// 止まらないよう、退避時間を空けて再試行し、続かない場合だけ諦める。
+
+test('再試行の待ち時間: 失敗が続くほど長くする', () => {
+  assert.strictEqual(context.retryDelaySeconds(0), 60);
+  assert.strictEqual(context.retryDelaySeconds(1), 120);
+  assert.strictEqual(context.retryDelaySeconds(2), 240);
+});
+
+test('再試行の待ち時間: 上限で頭打ちにする', () => {
+  assert.strictEqual(context.retryDelaySeconds(10), 600);
+});
+
+test('チャンク幅: 失敗が続いたら小さくして通しやすくする', () => {
+  assert.strictEqual(context.effectiveChunkSize(3, 0), 3);
+  assert.strictEqual(context.effectiveChunkSize(3, 1), 2);
+  assert.strictEqual(context.effectiveChunkSize(3, 2), 1);
+});
+
+test('チャンク幅: 1 を下回らない', () => {
+  assert.strictEqual(context.effectiveChunkSize(3, 9), 1);
+  assert.strictEqual(context.effectiveChunkSize(1, 5), 1);
+});
+
+test('中断判定: 連続失敗が上限に達したら諦める', () => {
+  assert.strictEqual(context.shouldAbortBatch(0), false);
+  assert.strictEqual(context.shouldAbortBatch(4), false);
+  assert.strictEqual(context.shouldAbortBatch(5), true);
+  assert.strictEqual(context.shouldAbortBatch(9), true);
+});
+
+// ---- 採番の範囲（Scene.gs） ----
+// コマ番号は巻全体で一意、シーン番号は話ごとに1から振り直す。
+
+test('コマ採番: 話をまたいでも巻全体で通し番号になる', () => {
+  const rows = [
+    { page: 4, order: 1 }, { page: 4, order: 2 },   // 第1話
+    { page: 62, order: 1 }, { page: 62, order: 2 }, // 第2話
+  ];
+  assert.deepStrictEqual(norm(context.computeKomaNumbers(rows)), [1, 2, 3, 4]);
+});
+
+test('シーン採番: 話ごとに1から振り直す', () => {
+  // 話が変わったら、シーン番号は 1 に戻る
+  const rows = [
+    { title: '第1話', scene: 1 }, { title: '第1話', scene: 1 },
+    { title: '第1話', scene: 2 },
+    { title: '第2話', scene: 1 }, { title: '第2話', scene: 2 },
+  ];
+  assert.deepStrictEqual(
+    norm(context.renumberScenesPerChapter(rows)),
+    [1, 1, 2, 1, 2]
+  );
+});
+
+test('シーン採番: 連番に隙間があっても詰めて振り直す', () => {
+  const rows = [
+    { title: '第1話', scene: 3 }, { title: '第1話', scene: 7 },
+    { title: '第1話', scene: 7 }, { title: '第1話', scene: 12 },
+  ];
+  assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), [1, 2, 2, 3]);
+});
+
+test('シーン採番: 未設定の行は空のまま残す', () => {
+  const rows = [
+    { title: '第1話', scene: '' }, { title: '第1話', scene: 5 },
+    { title: '第1話', scene: '' },
+  ];
+  assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), ['', 1, '']);
+});
+
+test('シーン採番: 同じ話が離れて現れても同じ採番系列になる', () => {
+  // 行順が話ごとにまとまっていない場合でも話単位で一貫させる
+  const rows = [
+    { title: '第1話', scene: 1 }, { title: '第2話', scene: 1 },
+    { title: '第1話', scene: 2 },
+  ];
+  assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), [1, 1, 2]);
+});
+
+// ---- 話タイトルの割り当て（Structure.gs） ----
+
+const CHAPTERS = [
+  { title: '第1話 研修医の夜', startPage: 4, endPage: 61 },
+  { title: '第2話 うなぎとゴッドハンド', startPage: 62, endPage: 87 },
+];
+
+test('話タイトル: 範囲内のページは対応する話になる', () => {
+  assert.strictEqual(context.chapterTitleForPage(CHAPTERS, 4), '第1話 研修医の夜');
+  assert.strictEqual(context.chapterTitleForPage(CHAPTERS, 61), '第1話 研修医の夜');
+  assert.strictEqual(context.chapterTitleForPage(CHAPTERS, 62), '第2話 うなぎとゴッドハンド');
+});
+
+test('話タイトル: どの範囲にも入らないページは null', () => {
+  // 表紙・目次など本編前のページ
+  assert.strictEqual(context.chapterTitleForPage(CHAPTERS, 1), null);
+  assert.strictEqual(context.chapterTitleForPage(CHAPTERS, 200), null);
+});
+
+test('話タイトル: 話構成が未取得なら null（従来どおりの動作に落ちる）', () => {
+  assert.strictEqual(context.chapterTitleForPage([], 4), null);
+});
+
+// ---- 話構成の組み立て（StructureLogic.gs） ----
+// ページ単位の読み取り結果から chapters を作る。API 側 api/structure.py と
+// 同じ規則（扉ページを起点に、次話の直前まで）。
+
+const pageInfo = (page, type, title, conf) =>
+  ({ page, pageType: type, chapterTitle: title || '', confidence: conf === undefined ? 0.9 : conf });
+
+test('話構成: 扉ページが話の開始になる', () => {
+  const pages = [
+    pageInfo(1, '表紙'), pageInfo(2, '目次'),
+    pageInfo(3, '扉', '第1話'), pageInfo(4, '本編'), pageInfo(5, '本編'),
+    pageInfo(6, '扉', '第2話'), pageInfo(7, '本編'),
+  ];
+  assert.deepStrictEqual(
+    norm(context.buildChapters(pages).map((c) => [c.number, c.title, c.startPage, c.endPage])),
+    [[1, '第1話', 3, 5], [2, '第2話', 6, 7]]
+  );
+});
+
+test('話構成: 最終話の終端は本文の最後（奥付は含めない）', () => {
+  const pages = [
+    pageInfo(1, '扉', '第1話'), pageInfo(2, '本編'), pageInfo(3, '本編'),
+    pageInfo(4, '奥付'),
+  ];
+  assert.strictEqual(context.buildChapters(pages)[0].endPage, 3);
+});
+
+test('話構成: ページ順が乱れていても正しく組み立てる', () => {
+  const pages = [pageInfo(5, '本編'), pageInfo(3, '扉', '第1話'), pageInfo(4, '本編')];
+  const c = context.buildChapters(pages)[0];
+  assert.deepStrictEqual(norm([c.startPage, c.endPage]), [3, 5]);
+});
+
+test('話構成: 扉が無ければ話は作られない', () => {
+  assert.deepStrictEqual(norm(context.buildChapters([pageInfo(1, '本編')])), []);
+});
+
+test('目次照合: 一致した話は確信度が上がる', () => {
+  const chapters = context.buildChapters([pageInfo(3, '扉', '第1話 研修医の夜', 0.6), pageInfo(4, '本編')]);
+  const checked = context.crossCheckWithToc(chapters, ['第1話 研修医の夜']);
+  assert.strictEqual(checked[0].confidence, 1);
+  assert.strictEqual(checked[0].tocMatched, true);
+});
+
+test('目次照合: 全角空白などの表記ゆれは吸収する', () => {
+  const chapters = context.buildChapters([pageInfo(3, '扉', '第1話　研修医の夜'), pageInfo(4, '本編')]);
+  assert.strictEqual(context.crossCheckWithToc(chapters, ['第1話 研修医の夜'])[0].tocMatched, true);
+});
+
+test('目次照合: 話数が目次と食い違えば取りこぼしとして報告する', () => {
+  const chapters = context.buildChapters([
+    pageInfo(3, '扉', '第1話'), pageInfo(4, '本編'),
+    pageInfo(5, '扉', '第2話'), pageInfo(6, '本編'),
+  ]);
+  // 目次には3話あるのに2話しか見つかっていない
+  const checked = context.crossCheckWithToc(chapters, ['第1話', '第2話', '第3話']);
+  assert.ok(checked.every((c) => c.countMatchesToc === false));
+});
+
+test('目次照合: 目次が読めなければ補正しない', () => {
+  const chapters = context.buildChapters([pageInfo(3, '扉', '第1話', 0.7), pageInfo(4, '本編')]);
+  const checked = context.crossCheckWithToc(chapters, []);
+  assert.strictEqual(checked[0].confidence, 0.7);
+  assert.strictEqual(checked[0].tocMatched, null);
+});
+
+// ---- 重複行の検出（DedupeLogic.gs） ----
+// GAS がタイムアウトして同じチャンクを再試行すると、サーバーは成功して
+// いるため同じページが二重に書き込まれる。
+
+test('重複検出: 同じキーの2回目以降のまとまりを重複とする', () => {
+  // p4のコマ2行 → p5のコマ2行 → p4がもう一度（再試行による二重取込）
+  const keys = ['p4', 'p4', 'p5', 'p5', 'p4', 'p4'];
+  assert.deepStrictEqual(norm(context.duplicateIndices(keys)), [4, 5]);
+});
+
+test('重複検出: 重複が無ければ空', () => {
+  assert.deepStrictEqual(norm(context.duplicateIndices(['p4', 'p4', 'p5'])), []);
+});
+
+test('重複検出: 同じページが3回現れたら2回目と3回目を重複とする', () => {
+  assert.deepStrictEqual(
+    norm(context.duplicateIndices(['p4', 'p5', 'p4', 'p6', 'p4'])), [2, 4]
+  );
+});
+
+test('重複検出: 空入力', () => {
+  assert.deepStrictEqual(norm(context.duplicateIndices([])), []);
+});
+
+test('未取込ページの抽出: 既にあるページは除く', () => {
+  const existing = { 4: true, 5: true };
+  const incoming = [{ page: 4 }, { page: 6 }, { page: 7 }];
+  assert.deepStrictEqual(
+    norm(context.pagesNotYetImported(existing, incoming).map((p) => p.page)),
+    [6, 7]
+  );
+});
+
+test('未取込ページの抽出: 既存が空なら全部返す', () => {
+  const incoming = [{ page: 4 }, { page: 5 }];
+  assert.strictEqual(context.pagesNotYetImported({}, incoming).length, 2);
+});
+
+test('未取込ページの抽出: 全部取込済みなら空', () => {
+  assert.deepStrictEqual(
+    norm(context.pagesNotYetImported({ 4: true }, [{ page: 4 }])), []
+  );
+});
+
+// ---- 名簿への追記（CharacterLogic.gs） ----
+// _characters を人手で用意しなくても分析できるよう、AI が読み取った
+// 人物名をそのまま名簿にする。チャンクをまたいで重複させない。
+
+test('名簿追記: 既存に無い名前だけを返す', () => {
+  assert.deepStrictEqual(
+    norm(context.newCharacterNames(['斉藤'], ['斉藤', '院長'])), ['院長']
+  );
+});
+
+test('名簿追記: 同じ名前が複数来ても1つにする', () => {
+  assert.deepStrictEqual(
+    norm(context.newCharacterNames([], ['院長', '院長'])), ['院長']
+  );
+});
+
+test('名簿追記: 「不明」と空文字は名簿に入れない', () => {
+  assert.deepStrictEqual(
+    norm(context.newCharacterNames([], ['不明', '', '  ', '斉藤'])), ['斉藤']
+  );
+});
+
+test('名簿追記: 前後の空白を除いて比較する', () => {
+  assert.deepStrictEqual(norm(context.newCharacterNames([' 斉藤'], ['斉藤 '])), []);
+});
+
+test('名簿追記: 追記すべきものが無ければ空', () => {
+  assert.deepStrictEqual(norm(context.newCharacterNames(['斉藤'], [])), []);
+});
+
+// ---- 複数巻の入力解析（VolumeListLogic.gs） ----
+// 1行に1巻ずつ貼り付けて、まとめて検出できるようにする。
+
+test('複数巻: 1行1URL なら行の順に巻数を振る', () => {
+  const entries = context.parseVolumeList(
+    'https://drive.google.com/file/d/AAA/view\nhttps://drive.google.com/file/d/BBB/view'
+  );
+  assert.deepStrictEqual(norm(entries.map((e) => e.volume)), ['1巻', '2巻']);
+  assert.ok(entries[0].source.indexOf('AAA') >= 0);
+});
+
+test('複数巻: カンマの前に巻数を書けば優先する', () => {
+  const entries = context.parseVolumeList('5巻, https://drive.google.com/file/d/AAA/view');
+  assert.strictEqual(entries[0].volume, '5巻');
+  assert.strictEqual(entries[0].source, 'https://drive.google.com/file/d/AAA/view');
+});
+
+test('複数巻: タブ区切りでも巻数を読む', () => {
+  const entries = context.parseVolumeList('3巻\thttps://drive.google.com/file/d/AAA/view');
+  assert.strictEqual(entries[0].volume, '3巻');
+  assert.strictEqual(entries[0].source, 'https://drive.google.com/file/d/AAA/view');
+});
+
+test('複数巻: 空行と前後の空白は無視する', () => {
+  const entries = context.parseVolumeList('\n  https://x/d/AAA/view  \n\n  \n');
+  assert.strictEqual(entries.length, 1);
+  assert.strictEqual(entries[0].source, 'https://x/d/AAA/view');
+});
+
+test('複数巻: 自動採番は空行を飛ばして詰める', () => {
+  const entries = context.parseVolumeList('https://x/AAA\n\nhttps://x/BBB');
+  assert.deepStrictEqual(norm(entries.map((e) => e.volume)), ['1巻', '2巻']);
+});
+
+test('複数巻: 指定と省略が混ざっても行の位置で採番する', () => {
+  const entries = context.parseVolumeList('https://x/AAA\n7巻,https://x/BBB\nhttps://x/CCC');
+  assert.deepStrictEqual(norm(entries.map((e) => e.volume)), ['1巻', '7巻', '3巻']);
+});
+
+test('複数巻: 空入力なら空配列', () => {
+  assert.deepStrictEqual(norm(context.parseVolumeList('')), []);
+  assert.deepStrictEqual(norm(context.parseVolumeList('   \n  ')), []);
+});
+
+test('複数巻: URL にカンマが無くても巻数指定と誤認しない', () => {
+  const entries = context.parseVolumeList('https://drive.google.com/file/d/A,B/view');
+  assert.strictEqual(entries[0].volume, '1巻');
+  assert.strictEqual(entries[0].source, 'https://drive.google.com/file/d/A,B/view');
+});
+
+// ---- 巻の切り替え（BatchLogic.gs） ----
+// 複数巻を順番に処理する。1巻終わるごとに次の巻の初期状態へ移る。
+
+test('巻切替: 次の巻があれば構造読み取りからやり直す', () => {
+  const progress = {
+    queue: [{ fileId: 'AAA', volume: '1巻' }, { fileId: 'BBB', volume: '2巻' }],
+    queueIndex: 0,
+    phase: 'images', fileId: 'AAA', volume: '1巻',
+    nextPage: 210, structureNextPage: 210, imageIndex: 9, panelCount: 1200
+  };
+  assert.strictEqual(context.advanceToNextVolume(progress), true);
+  assert.strictEqual(progress.queueIndex, 1);
+  assert.strictEqual(progress.fileId, 'BBB');
+  assert.strictEqual(progress.volume, '2巻');
+  assert.strictEqual(progress.phase, 'structure');
+  assert.strictEqual(progress.structureNextPage, 1);
+  assert.strictEqual(progress.imageIndex, 0);
+});
+
+test('巻切替: コマ数は巻をまたいで積み上げる', () => {
+  const progress = {
+    queue: [{ fileId: 'AAA', volume: '1巻' }, { fileId: 'BBB', volume: '2巻' }],
+    queueIndex: 0, panelCount: 1200
+  };
+  context.advanceToNextVolume(progress);
+  assert.strictEqual(progress.panelCount, 1200);
+});
+
+test('巻切替: 最後の巻なら false を返して何も変えない', () => {
+  const progress = {
+    queue: [{ fileId: 'AAA', volume: '1巻' }],
+    queueIndex: 0, phase: 'images', fileId: 'AAA', volume: '1巻'
+  };
+  assert.strictEqual(context.advanceToNextVolume(progress), false);
+  assert.strictEqual(progress.queueIndex, 0);
+  assert.strictEqual(progress.phase, 'images');
+});
+
+test('巻切替: queue が無い旧い進捗でも壊れない', () => {
+  const progress = { phase: 'images', fileId: 'AAA', volume: '1巻' };
+  assert.strictEqual(context.advanceToNextVolume(progress), false);
+});
+
+test('巻切替: 失敗回数は巻ごとに数え直す', () => {
+  const progress = {
+    queue: [{ fileId: 'AAA', volume: '1巻' }, { fileId: 'BBB', volume: '2巻' }],
+    queueIndex: 0, failureCount: 2, lastError: '前の巻のエラー'
+  };
+  context.advanceToNextVolume(progress);
+  assert.strictEqual(progress.failureCount, 0);
+  assert.strictEqual(progress.lastError, '');
+});
+
+test('複数巻: 巻数の重複を検出する', () => {
+  // コマ番号は巻の中で一意に振られるため、同じ巻数が2つあると混ざる
+  assert.deepStrictEqual(
+    norm(context.duplicateVolumeNames([
+      { volume: '1巻' }, { volume: '2巻' }, { volume: '1巻' }
+    ])),
+    ['1巻']
+  );
+});
+
+test('複数巻: 重複が無ければ空', () => {
+  assert.deepStrictEqual(
+    norm(context.duplicateVolumeNames([{ volume: '1巻' }, { volume: '2巻' }])), []
+  );
+});
+
+test('複数巻: 同じ巻数が3つあっても1回だけ報告する', () => {
+  assert.deepStrictEqual(
+    norm(context.duplicateVolumeNames([
+      { volume: '1巻' }, { volume: '1巻' }, { volume: '1巻' }
+    ])),
+    ['1巻']
+  );
+});
+
+test('巻切替: 画像だけの処理なら画像フェーズから始める', () => {
+  const progress = {
+    queue: [{ fileId: 'AAA', volume: '1巻' }, { fileId: 'BBB', volume: '2巻' }],
+    queueIndex: 0, imagesOnly: true, phase: 'images'
+  };
+  context.advanceToNextVolume(progress);
+  assert.strictEqual(progress.phase, 'images');
+});
+
+// ---- 巻の突き合わせ（VolumeListLogic.gs） ----
+// 巻の列を足す前のデータは巻が空。どちら側が空でも突き合わせられないと、
+// 既存データのコマが1つも表示されなくなる。
+
+test('巻の一致: 同じ巻なら true', () => {
+  assert.strictEqual(context.sameVolume('1巻', '1巻'), true);
+});
+
+test('巻の一致: 違う巻なら false', () => {
+  assert.strictEqual(context.sameVolume('1巻', '2巻'), false);
+});
+
+test('巻の一致: 行の巻が空なら受け入れる（古いデータ）', () => {
+  assert.strictEqual(context.sameVolume('', '1巻'), true);
+});
+
+test('巻の一致: 求める巻が空でも受け入れる（古い pages 行からの問い合わせ）', () => {
+  // これが false だと、既存データでコマが1つも表示されなくなる
+  assert.strictEqual(context.sameVolume('1巻', ''), true);
+});
+
+test('巻の一致: 両方空なら true', () => {
+  assert.strictEqual(context.sameVolume('', ''), true);
+});
+
+test('巻の一致: null や undefined は空として扱う', () => {
+  assert.strictEqual(context.sameVolume(null, '1巻'), true);
+  assert.strictEqual(context.sameVolume('1巻', undefined), true);
+});
+
+// ---- 作品の識別とフォルダ名（VolumeListLogic.gs） ----
+// 1つのスプレッドシートで複数作品を扱うため、ページは
+// （作品, 巻, ページ番号）で識別する。
+
+test('作品の一致: 同じ作品なら true', () => {
+  assert.strictEqual(context.sameWork('ブラよろ', 'ブラよろ'), true);
+});
+
+test('作品の一致: 違う作品なら false', () => {
+  assert.strictEqual(context.sameWork('ブラよろ', '絶望に効くクスリ'), false);
+});
+
+test('作品の一致: 作品列を足す前の行（空）は受け入れる', () => {
+  assert.strictEqual(context.sameWork('', 'ブラよろ'), true);
+  assert.strictEqual(context.sameWork('ブラよろ', ''), true);
+});
+
+test('ページキー: 作品・巻・ページの3つで一意になる', () => {
+  const a = context.pageKey('ブラよろ', '1巻', 3);
+  const b = context.pageKey('絶望に効くクスリ', '1巻', 3);
+  assert.notStrictEqual(a, b);
+  assert.strictEqual(a, context.pageKey('ブラよろ', '1巻', 3));
+});
+
+test('ページキー: 巻とページの境界が混ざらない', () => {
+  // '1' + '23' と '12' + '3' が同じキーにならないこと
+  assert.notStrictEqual(
+    context.pageKey('W', '1', 23), context.pageKey('W', '12', 3)
+  );
+});
+
+test('フォルダ名: Drive が嫌う文字を落とす', () => {
+  assert.strictEqual(context.sanitizeFolderName('ブラ/よろ'), 'ブラよろ');
+  assert.strictEqual(context.sanitizeFolderName('a\\b:c*d?e'), 'abcde');
+});
+
+test('フォルダ名: 前後の空白を除き、連続する空白を1つにする', () => {
+  assert.strictEqual(context.sanitizeFolderName('  ブラ   よろ  '), 'ブラ よろ');
+});
+
+test('フォルダ名: 実体が無ければ空文字（呼び出し側で弾く）', () => {
+  assert.strictEqual(context.sanitizeFolderName('   '), '');
+  assert.strictEqual(context.sanitizeFolderName('///'), '');
+});
+
+test('フォルダ名: 長すぎる名前は切り詰める', () => {
+  const long = 'あ'.repeat(200);
+  assert.ok(context.sanitizeFolderName(long).length <= 100);
+});
+
+// ---- ビューワーのページ一覧（ViewerLogic.gs） ----
+// 構造読み取りは全ページ分の pages 行を作るため、まだ検出が届いて
+// いないページや表紙・目次も一覧に出てしまう。コマの無いページは
+// 選べても何も表示できないので外す。
+
+test('一覧: コマが1つも無いページを外す', () => {
+  const pages = [
+    { volume: '1巻', page: 1 },   // 表紙
+    { volume: '1巻', page: 3 },
+    { volume: '1巻', page: 70 }   // 未検出
+  ];
+  const hasPanels = { 3: ['1巻'] };
+  assert.deepStrictEqual(
+    norm(context.pagesWithPanels(pages, hasPanels).map((p) => p.page)), [3]
+  );
+});
+
+test('一覧: 巻が違えば別のページとして扱う', () => {
+  const pages = [
+    { volume: '1巻', page: 3 },
+    { volume: '2巻', page: 3 }
+  ];
+  const hasPanels = { 3: ['2巻'] };
+  assert.deepStrictEqual(
+    norm(context.pagesWithPanels(pages, hasPanels).map((p) => p.volume)), ['2巻']
+  );
+});
+
+test('一覧: 論理削除だけのページは残す（編集で戻せるように）', () => {
+  const pages = [{ volume: '1巻', page: 5 }];
+  const hasPanels = { 5: ['1巻'] };
+  assert.strictEqual(context.pagesWithPanels(pages, hasPanels).length, 1);
+});
+
+test('一覧: 巻が空の古いデータも拾う', () => {
+  const pages = [{ volume: '', page: 3 }];
+  const hasPanels = { 3: [''] };
+  assert.strictEqual(context.pagesWithPanels(pages, hasPanels).length, 1);
+});
+
+test('一覧: コマが1つも無ければ空', () => {
+  const pages = [{ volume: '1巻', page: 3 }];
+  assert.deepStrictEqual(norm(context.pagesWithPanels(pages, {})), []);
+});
+
+test('一覧: 空入力', () => {
+  assert.deepStrictEqual(norm(context.pagesWithPanels([], {})), []);
+});
+
+test('一覧: pages に巻があり panels が空でも拾う（鍵の完全一致にしない）', () => {
+  // 列を足す前後が混ざった状態。ここを外すと全ページが消える
+  const pages = [{ volume: '1巻', page: 3 }];
+  const hasPanels = { 3: [''] };
+  assert.strictEqual(context.pagesWithPanels(pages, hasPanels).length, 1);
+});
+
+test('一覧: panels に巻があり pages が空でも拾う', () => {
+  const pages = [{ volume: '', page: 3 }];
+  const hasPanels = { 3: ['1巻'] };
+  assert.strictEqual(context.pagesWithPanels(pages, hasPanels).length, 1);
+});
+
+test('一覧: 巻が両方入っていて食い違うなら外す', () => {
+  const pages = [{ volume: '1巻', page: 3 }];
+  const hasPanels = { 3: ['2巻'] };
+  assert.deepStrictEqual(norm(context.pagesWithPanels(pages, hasPanels)), []);
+});
+
+test('一覧: 同じページ番号が複数巻にあっても、合う巻だけ拾う', () => {
+  const pages = [
+    { volume: '1巻', page: 3 },
+    { volume: '2巻', page: 3 }
+  ];
+  const hasPanels = { 3: ['2巻'] };
+  assert.deepStrictEqual(
+    norm(context.pagesWithPanels(pages, hasPanels).map((p) => p.volume)), ['2巻']
+  );
+});
+
+// ---- 行の整理（CompactLogic.gs） ----
+// 検出は panels の末尾に追記する。初期セットアップがチェックボックスを
+// 全行に入れて getLastRow を膨らませるため、データが下の方から始まり
+// 空行の帯ができていた。整理で空行を落とし、読む順に並べ替える。
+
+test('整理: panel_id の無い行を落とす', () => {
+  const rows = [
+    { panelId: '', work: 'W', volume: '1巻', page: 0, koma: 0 },
+    { panelId: 'p003-aa', work: 'W', volume: '1巻', page: 3, koma: 1 }
+  ];
+  assert.deepStrictEqual(
+    norm(context.compactPanelRows(rows).map((r) => r.panelId)), ['p003-aa']
+  );
+});
+
+test('整理: 作品 → 巻 → ページ → コマ の順に並べる', () => {
+  const rows = [
+    { panelId: 'a', work: 'B', volume: '1巻', page: 3, koma: 1 },
+    { panelId: 'b', work: 'A', volume: '2巻', page: 1, koma: 1 },
+    { panelId: 'c', work: 'A', volume: '1巻', page: 5, koma: 2 },
+    { panelId: 'd', work: 'A', volume: '1巻', page: 5, koma: 1 },
+    { panelId: 'e', work: 'A', volume: '1巻', page: 4, koma: 9 }
+  ];
+  assert.deepStrictEqual(
+    norm(context.compactPanelRows(rows).map((r) => r.panelId)),
+    ['e', 'd', 'c', 'b', 'a']
+  );
+});
+
+test('整理: 巻は数値として並べる（10巻が2巻の前に来ない）', () => {
+  const rows = [
+    { panelId: 'a', work: 'A', volume: '10巻', page: 1, koma: 1 },
+    { panelId: 'b', work: 'A', volume: '2巻', page: 1, koma: 1 }
+  ];
+  assert.deepStrictEqual(
+    norm(context.compactPanelRows(rows).map((r) => r.panelId)), ['b', 'a']
+  );
+});
+
+test('整理: 論理削除された行も残す（履歴を消さない）', () => {
+  const rows = [
+    { panelId: 'p003-aa', work: 'W', volume: '1巻', page: 3, koma: 1, deleted: true }
+  ];
+  assert.strictEqual(context.compactPanelRows(rows).length, 1);
+});
+
+test('整理: 既に整っていれば順序を変えない', () => {
+  const rows = [
+    { panelId: 'a', work: 'W', volume: '1巻', page: 3, koma: 1 },
+    { panelId: 'b', work: 'W', volume: '1巻', page: 3, koma: 2 }
+  ];
+  assert.deepStrictEqual(
+    norm(context.compactPanelRows(rows).map((r) => r.panelId)), ['a', 'b']
+  );
+});
+
+test('整理: 空入力', () => {
+  assert.deepStrictEqual(norm(context.compactPanelRows([])), []);
+});
+
+test('巻の数値化: 先頭の数字を取る', () => {
+  assert.strictEqual(context.volumeSortKey('10巻'), 10);
+  assert.strictEqual(context.volumeSortKey('第2巻'), 2);
+});
+
+test('巻の数値化: 数字が無ければ0（文字列側で比較される）', () => {
+  assert.strictEqual(context.volumeSortKey('上巻'), 0);
+  assert.strictEqual(context.volumeSortKey(''), 0);
+});
+
+// ---- コマ番号の振り直し（CompactLogic.gs） ----
+// 検出は「既存の最大値＋1」で採番するため、取り込みが前後に分かれると
+// 番号が取り込み順になる（p.70〜が1〜636、後から入ったp.4〜が637〜）。
+// コマ番号は巻の中でページ順の通し番号でなければならない。
+
+test('コマ番号: 巻の中でページ順に振り直す', () => {
+  const rows = [
+    { work: 'W', volume: '1巻', page: 70, order: 1, koma: 1 },
+    { work: 'W', volume: '1巻', page: 4, order: 1, koma: 637 },
+    { work: 'W', volume: '1巻', page: 4, order: 2, koma: 638 },
+    { work: 'W', volume: '1巻', page: 70, order: 2, koma: 2 }
+  ];
+  assert.deepStrictEqual(
+    norm(context.assignKomaNumbers(rows)), [3, 1, 2, 4]
+  );
+});
+
+test('コマ番号: 巻ごとに1から振り直す', () => {
+  const rows = [
+    { work: 'W', volume: '1巻', page: 3, order: 1, koma: 0 },
+    { work: 'W', volume: '2巻', page: 3, order: 1, koma: 0 },
+    { work: 'W', volume: '2巻', page: 4, order: 1, koma: 0 }
+  ];
+  assert.deepStrictEqual(norm(context.assignKomaNumbers(rows)), [1, 1, 2]);
+});
+
+test('コマ番号: 作品が違えば別に振る', () => {
+  const rows = [
+    { work: 'A', volume: '1巻', page: 3, order: 1, koma: 0 },
+    { work: 'B', volume: '1巻', page: 3, order: 1, koma: 0 }
+  ];
+  assert.deepStrictEqual(norm(context.assignKomaNumbers(rows)), [1, 1]);
+});
+
+test('コマ番号: 同じページ内はページ内読み順で並ぶ', () => {
+  const rows = [
+    { work: 'W', volume: '1巻', page: 5, order: 3, koma: 0 },
+    { work: 'W', volume: '1巻', page: 5, order: 1, koma: 0 },
+    { work: 'W', volume: '1巻', page: 5, order: 2, koma: 0 }
+  ];
+  assert.deepStrictEqual(norm(context.assignKomaNumbers(rows)), [3, 1, 2]);
+});
+
+test('コマ番号: 論理削除された行は番号を持たない', () => {
+  // 削除済みに番号を振ると、生きているコマの通し番号に穴が開く
+  const rows = [
+    { work: 'W', volume: '1巻', page: 3, order: 1, koma: 0 },
+    { work: 'W', volume: '1巻', page: 3, order: 2, koma: 0, deleted: true },
+    { work: 'W', volume: '1巻', page: 3, order: 3, koma: 0 }
+  ];
+  assert.deepStrictEqual(norm(context.assignKomaNumbers(rows)), [1, '', 2]);
+});
+
+test('コマ番号: 空入力', () => {
+  assert.deepStrictEqual(norm(context.assignKomaNumbers([])), []);
+});
+
+// ---- ページ画像の重複（ImageLogic.gs） ----
+// 画像の保存は常に新規作成していたため、同じページを取り込み直すたびに
+// 同名のファイルが増えていた。どれを残してどれを捨てるかを決める。
+
+test('画像重複: 同名が複数あれば、シートが参照している1つを残す', () => {
+  const files = [
+    { id: 'old', name: 'W_1巻_page_004.jpg' },
+    { id: 'new', name: 'W_1巻_page_004.jpg' }
+  ];
+  assert.deepStrictEqual(
+    norm(context.duplicateImageFileIds(files, { new: true })), ['old']
+  );
+});
+
+test('画像重複: 参照が無ければ最後の1つを残す', () => {
+  const files = [
+    { id: 'a', name: 'p.jpg' },
+    { id: 'b', name: 'p.jpg' },
+    { id: 'c', name: 'p.jpg' }
+  ];
+  assert.deepStrictEqual(norm(context.duplicateImageFileIds(files, {})), ['a', 'b']);
+});
+
+test('画像重複: 名前が違えば捨てない', () => {
+  const files = [
+    { id: 'a', name: 'p004.jpg' },
+    { id: 'b', name: 'p005.jpg' }
+  ];
+  assert.deepStrictEqual(norm(context.duplicateImageFileIds(files, {})), []);
+});
+
+test('画像重複: 参照されているものが複数あれば1つだけ残す', () => {
+  // シート側が壊れている場合でも、残すのは1つ
+  const files = [
+    { id: 'a', name: 'p.jpg' },
+    { id: 'b', name: 'p.jpg' }
+  ];
+  const trashed = context.duplicateImageFileIds(files, { a: true, b: true });
+  assert.strictEqual(trashed.length, 1);
+});
+
+test('画像重複: 1つだけなら捨てない', () => {
+  assert.deepStrictEqual(
+    norm(context.duplicateImageFileIds([{ id: 'a', name: 'p.jpg' }], {})), []
+  );
+});
+
+test('画像重複: 空入力', () => {
+  assert.deepStrictEqual(norm(context.duplicateImageFileIds([], {})), []);
+  assert.deepStrictEqual(norm(context.duplicateImageFileIds(null, null)), []);
+});
+
+test('画像の名前: 作品・巻・ページで一意になる', () => {
+  const a = context.pageImageName('ブラよろ', '1巻', 4, 'image/jpeg');
+  const b = context.pageImageName('ブラよろ', '2巻', 4, 'image/jpeg');
+  const c = context.pageImageName('別作品', '1巻', 4, 'image/jpeg');
+  assert.notStrictEqual(a, b);
+  assert.notStrictEqual(a, c);
+  assert.ok(a.indexOf('004') >= 0, a);
+});
+
+test('画像の名前: 拡張子が MIME に従う', () => {
+  assert.ok(context.pageImageName('W', '1巻', 4, 'image/png').endsWith('.png'));
+  assert.ok(context.pageImageName('W', '1巻', 4, 'image/jpeg').endsWith('.jpg'));
+});
+
+// ---- シーン単位の登場人物・感情の伝播（Scene.gs） ----
+// シーンの登場人物とシーンの感情もシーン単位の項目なので、同一シーンの
+// 全行に複製する（コマ単位の項目は複製しない）。
+
+test('伝播: シーンの登場人物を同一シーンの全行に複製する', () => {
+  const rows = [
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '斉藤,患者1', sceneEmotion: '' },
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '', sceneEmotion: '' }
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].sceneChars, '斉藤,患者1');
+});
+
+test('伝播: シーンの感情を同一シーンの全行に複製する', () => {
+  const rows = [
+    { scene: '2', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '', sceneEmotion: '斉藤:気配り:患者1' },
+    { scene: '2', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '', sceneEmotion: '' }
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].sceneEmotion, '斉藤:気配り:患者1');
+});
+
+test('伝播: 別のシーンには広げない', () => {
+  const rows = [
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '斉藤', sceneEmotion: '' },
+    { scene: '2', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '', sceneEmotion: '' }
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].sceneChars, '');
+});
+
+test('伝播: 同一シーンで値が食い違えば衝突として報告する', () => {
+  const rows = [
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '斉藤', sceneEmotion: '' },
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      sceneChars: '院長', sceneEmotion: '' }
+  ];
+  const result = context.computeScenePropagation(rows);
+  const fields = result.conflicts.map((c) => c.field);
+  assert.ok(fields.indexOf('sceneChars') >= 0, JSON.stringify(fields));
+});
+
+// ---- 列の並べ替え（MigrateLogic.gs） ----
+// 列の順番を変えると、既存の行は中身が別の列に読まれてしまう。
+// 見出しの名前で対応づけて並べ替える。
+
+test('列移行: 見出しの名前で値を移す', () => {
+  const oldHeaders = ['巻数', '備考', 'conf'];
+  const newHeaders = ['巻数', '備考', 'あらすじ', 'conf'];
+  const rows = [['1巻', 'メモ', 0.9]];
+  assert.deepStrictEqual(
+    norm(context.remapRowsByHeader(oldHeaders, newHeaders, rows)),
+    [['1巻', 'メモ', '', 0.9]]
+  );
+});
+
+test('列移行: 並びが入れ替わっても中身が付いていく', () => {
+  const oldHeaders = ['conf', '巻数'];
+  const newHeaders = ['巻数', 'conf'];
+  assert.deepStrictEqual(
+    norm(context.remapRowsByHeader(oldHeaders, newHeaders, [[0.9, '1巻']])),
+    [['1巻', 0.9]]
+  );
+});
+
+test('列移行: 新しい列は空で埋める', () => {
+  const result = context.remapRowsByHeader(['巻数'], ['巻数', 'あらすじ'], [['1巻']]);
+  assert.strictEqual(result[0][1], '');
+});
+
+test('列移行: 無くなった列は捨てる', () => {
+  const result = context.remapRowsByHeader(
+    ['巻数', '不要'], ['巻数'], [['1巻', '捨てる値']]
+  );
+  assert.deepStrictEqual(norm(result), [['1巻']]);
+});
+
+test('列移行: 値が false でも保つ（確認済のチェックボックス）', () => {
+  const result = context.remapRowsByHeader(
+    ['確認済', '巻数'], ['巻数', '確認済'], [[false, '1巻']]
+  );
+  assert.strictEqual(result[0][1], false);
+});
+
+test('列移行: 見出しの前後の空白を無視して突き合わせる', () => {
+  const result = context.remapRowsByHeader(
+    [' 巻数 '], ['巻数'], [['1巻']]
+  );
+  assert.strictEqual(result[0][0], '1巻');
+});
+
+test('列移行: 行が短くても落ちない', () => {
+  const result = context.remapRowsByHeader(
+    ['巻数', '備考'], ['備考', '巻数'], [['1巻']]
+  );
+  assert.deepStrictEqual(norm(result), [['', '1巻']]);
+});
+
+test('列移行: 空入力', () => {
+  assert.deepStrictEqual(norm(context.remapRowsByHeader(['A'], ['A'], [])), []);
+});
+
+test('列移行: 並べ替えが要るかを判定する', () => {
+  assert.strictEqual(context.needsColumnMigration(['A', 'B'], ['A', 'B']), false);
+  assert.strictEqual(context.needsColumnMigration(['A', 'B'], ['B', 'A']), true);
+  assert.strictEqual(context.needsColumnMigration(['A'], ['A', 'B']), true);
+  assert.strictEqual(context.needsColumnMigration([], ['A']), false);
+});
+
+test('伝播: あらすじを同一シーンの全行に複製する', () => {
+  const rows = [
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      synopsis: '斉藤が患者を診る', sceneChars: '', sceneEmotion: '' },
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      synopsis: '', sceneChars: '', sceneEmotion: '' }
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].synopsis, '斉藤が患者を診る');
+});
+
+test('伝播: あらすじは別のシーンへ広げない', () => {
+  const rows = [
+    { scene: '1', subject: '', midCat: '', subCat: '', object: '',
+      synopsis: '診察', sceneChars: '', sceneEmotion: '' },
+    { scene: '2', subject: '', midCat: '', subCat: '', object: '',
+      synopsis: '', sceneChars: '', sceneEmotion: '' }
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.strictEqual(result.values[1].synopsis, '');
+});
+
+// ---- _meta の項目整理 ----
+
+test('meta移行: 残す項目の値を引き継ぐ', () => {
+  const rows = [['著作者名', '佐藤秀峰'], ['モデル名', 'yolov8']];
+  assert.deepStrictEqual(
+    norm(context.remapMetaRows(rows, ['著作者名', 'モデル名'])),
+    [['著作者名', '佐藤秀峰'], ['モデル名', 'yolov8']]
+  );
+});
+
+test('meta移行: 並びが変わっても名前で値を追う', () => {
+  const rows = [['モデル名', 'yolov8'], ['著作者名', '佐藤秀峰']];
+  assert.deepStrictEqual(
+    norm(context.remapMetaRows(rows, ['著作者名', 'モデル名'])),
+    [['著作者名', '佐藤秀峰'], ['モデル名', 'yolov8']]
+  );
+});
+
+test('meta移行: 無くなった項目は落とす', () => {
+  const rows = [['作品名', 'ブラよろ'], ['モデル名', 'yolov8']];
+  assert.deepStrictEqual(
+    norm(context.remapMetaRows(rows, ['モデル名'])),
+    [['モデル名', 'yolov8']]
+  );
+});
+
+test('meta移行: 増えた項目は空で足す', () => {
+  const rows = [['モデル名', 'yolov8']];
+  assert.deepStrictEqual(
+    norm(context.remapMetaRows(rows, ['モデル名', '検出実行日時'])),
+    [['モデル名', 'yolov8'], ['検出実行日時', '']]
+  );
+});
+
+test('meta移行: 空のシートからでも項目を作れる', () => {
+  assert.deepStrictEqual(
+    norm(context.remapMetaRows([], ['モデル名'])),
+    [['モデル名', '']]
+  );
+});
+
+test('meta移行: 日時などの型を壊さない', () => {
+  const at = new Date('2026-09-23T00:00:00Z');
+  const result = context.remapMetaRows([['検出実行日時', at]], ['検出実行日時']);
+  assert.strictEqual(result[0][1], at);
+});
+
+// ---- 「データを整える」の内容の説明 ----
+
+test('整える: 直すものが無ければ空の一覧', () => {
+  assert.deepStrictEqual(norm(context.describeTidyPlan({
+    duplicatePanels: [], duplicatePages: [],
+    blankRows: 0, reordered: false, renumbered: false, duplicateImages: []
+  })), []);
+});
+
+test('整える: 見つかったものだけを並べる', () => {
+  assert.deepStrictEqual(norm(context.describeTidyPlan({
+    duplicatePanels: [3, 4], duplicatePages: [],
+    blankRows: 0, reordered: false, renumbered: false, duplicateImages: []
+  })), ['二重に取り込まれた行: panels 2行']);
+});
+
+test('整える: 空行・並べ替え・コマ番号をそれぞれ挙げる', () => {
+  assert.deepStrictEqual(norm(context.describeTidyPlan({
+    duplicatePanels: [], duplicatePages: [],
+    blankRows: 999, reordered: true, renumbered: true, duplicateImages: []
+  })), ['空行: 999行', '読む順への並べ替え', 'コマ番号の振り直し']);
+});
+
+test('整える: 画像の重複も同じ一覧に載せる', () => {
+  assert.deepStrictEqual(norm(context.describeTidyPlan({
+    duplicatePanels: [], duplicatePages: [2],
+    blankRows: 0, reordered: false, renumbered: false,
+    duplicateImages: ['a', 'b', 'c']
+  })), ['二重に取り込まれた行: pages 1行', '重複したページ画像: 3ファイル']);
+});
+
+// ---- 作品ごとのシート名 ----
+
+test('シート名: 種類と接尾辞をつなぐ', () => {
+  assert.strictEqual(context.workSheetName('panels', 'ブラよろ'), 'panels_ブラよろ');
+  assert.strictEqual(
+    context.workSheetName('_characters', 'ブラよろ'), '_characters_ブラよろ'
+  );
+});
+
+test('接尾辞: 使える名前はそのまま使う', () => {
+  assert.strictEqual(
+    context.workSheetSuffix('ブラックジャックによろしく', []),
+    'ブラックジャックによろしく'
+  );
+});
+
+test('接尾辞: シート名に使えない文字を置き換える', () => {
+  // : \ / ? * [ ] は Excel 形式で書き出すと壊れるので避ける
+  assert.strictEqual(context.workSheetSuffix('君の名は?', []), '君の名は-');
+  assert.strictEqual(context.workSheetSuffix('A/B', []), 'A-B');
+  assert.strictEqual(context.workSheetSuffix('[試作]', []), '-試作-');
+});
+
+test('接尾辞: 全角の記号はそのまま残す', () => {
+  // 作品名の見た目を変えないため、避けるのは半角の記号だけにする
+  assert.strictEqual(context.workSheetSuffix('君の名は？', []), '君の名は？');
+  assert.strictEqual(context.workSheetSuffix('ブラック・ジャック', []), 'ブラック・ジャック');
+});
+
+test('接尾辞: 前後の空白と引用符を落とす', () => {
+  assert.strictEqual(context.workSheetSuffix("  'ブラよろ'  ", []), 'ブラよろ');
+});
+
+test('接尾辞: 空になる名前には既定の名前を使う', () => {
+  assert.strictEqual(context.workSheetSuffix('', []), '作品');
+  assert.strictEqual(context.workSheetSuffix('   ', []), '作品');
+});
+
+test('接尾辞: 既に使われていれば連番を足す', () => {
+  assert.strictEqual(context.workSheetSuffix('ブラよろ', ['ブラよろ']), 'ブラよろ2');
+  assert.strictEqual(
+    context.workSheetSuffix('ブラよろ', ['ブラよろ', 'ブラよろ2']), 'ブラよろ3'
+  );
+});
+
+test('接尾辞: 置き換えで衝突した場合も連番で分ける', () => {
+  assert.strictEqual(context.workSheetSuffix('A:B', ['A-B']), 'A-B2');
+});
+
+test('接尾辞: 100文字の上限に収まる長さに切る', () => {
+  // 最も長い種類は _characters（11文字）+ 区切り1文字
+  const long = 'あ'.repeat(200);
+  const suffix = context.workSheetSuffix(long, []);
+  assert.strictEqual(context.workSheetName('_characters', suffix).length <= 100, true,
+    '長さ ' + context.workSheetName('_characters', suffix).length);
+});
+
+test('接尾辞: 切り詰めたあとで衝突しても連番が付く', () => {
+  const long = 'あ'.repeat(200);
+  const first = context.workSheetSuffix(long, []);
+  const second = context.workSheetSuffix(long, [first]);
+  assert.notStrictEqual(second, first);
+  assert.strictEqual(context.workSheetName('_characters', second).length <= 100, true);
+});
+
+// ---- 実行 ----
+let failed = 0;
+for (const { name, fn } of tests) {
+  try {
+    fn();
+    console.log('  ✓ ' + name);
+  } catch (error) {
+    failed += 1;
+    console.error('  ✗ ' + name);
+    console.error('    ' + error.message);
+  }
+}
+console.log(failed === 0 ? `\n${tests.length} tests passed` : `\n${failed}/${tests.length} tests FAILED`);
+process.exit(failed === 0 ? 0 : 1);
+

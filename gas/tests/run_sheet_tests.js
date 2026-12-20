@@ -1,0 +1,1128 @@
+/**
+ * シートを触る関数の結合テスト。
+ *
+ * 純粋関数のテスト（run_tests.js）では、引数の受け渡しの取り落ちを捕まえ
+ * られない。実際に起きた不具合は、いずれも「関数の署名に work を足した
+ * のに、内側の呼び出しで渡し忘れた」もので、構文チェックもテストも通り、
+ * 画面では「コマ0件・画像なし」としか見えなかった。
+ *
+ *   getViewerData(work, volume, page) {
+ *     readViewerData_(volume, page)   // ← work が落ちて全ての引数がずれる
+ *
+ * SpreadsheetApp などを最小限のスタブに置き換え、シートに相当するデータを
+ * 与えて「取り込んだものが読み出せるか」を通しで確かめる。
+ *
+ * 実行: node gas/tests/run_sheet_tests.js
+ */
+
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const GAS_DIR = path.join(__dirname, '..');
+
+// 読み込む順は依存関係に合わせる（GAS は全ファイルが同一スコープ）
+const GS_FILES = [
+  'Columns.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs',
+  'MigrateLogic.gs', 'TidyLogic.gs', 'ImageLogic.gs', 'WorkSheetLogic.gs',
+  'CharacterLogic.gs',
+  'PanelId.gs', 'Scene.gs', 'DedupeLogic.gs', 'Cache.gs', 'Setup.gs',
+  'Structure.gs', 'StructureLogic.gs', 'Works.gs', 'SheetIO.gs',
+  'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
+  'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs'
+];
+
+const WORK = 'ブラックジャックによろしく';
+const VOLUME = '1巻';
+
+// ---- シートのスタブ -------------------------------------------------
+
+/**
+ * 最小限のシートを作る。getRange().getValues() と行数だけを本物に合わせる。
+ */
+function makeSheet(name, width, rows) {
+  return {
+    rows,
+    width,
+    getName: () => name,
+    getLastRow: () => rows.length + 1,
+    getLastColumn: () => width,
+    getMaxRows: () => Math.max(rows.length + 1, 1000),
+    getMaxColumns: () => width,
+    getRange(row, col, numRows, numCols) {
+      const sheet = this;
+      return {
+        getValues() {
+          const out = [];
+          for (let r = 0; r < (numRows || 1); r++) {
+            const sheetRow = sheet.rows[row - 2 + r] || [];
+            const line = [];
+            for (let c = 0; c < (numCols || 1); c++) {
+              line.push(sheetRow[col - 1 + c]);
+            }
+            out.push(line);
+          }
+          return out;
+        },
+        getValue() { return this.getValues()[0][0]; },
+        // 書き込みも実際に反映する。何もしないスタブでは書き込み経路を
+        // 検証できず、列の取り落ちを見逃す
+        setValues(values) {
+          values.forEach((line, r) => {
+            const index = row - 2 + r;
+            if (!sheet.rows[index]) {
+              sheet.rows[index] = new Array(sheet.width).fill('');
+            }
+            line.forEach((value, c) => { sheet.rows[index][col - 1 + c] = value; });
+          });
+          return this;
+        },
+        setValue(value) { return this.setValues([[value]]); },
+        setBackground() { return this; },
+        setFontWeight() { return this; },
+        insertCheckboxes() { return this; },
+        getA1Notation() {
+          let n = col, letters = '';
+          while (n > 0) {
+            const r = (n - 1) % 26;
+            letters = String.fromCharCode(65 + r) + letters;
+            n = Math.floor((n - 1) / 26);
+          }
+          return letters + row;
+        },
+        clearContent() {
+          for (let r = 0; r < (numRows || 1); r++) {
+            const line = sheet.rows[row - 2 + r];
+            if (!line) continue;
+            for (let c = 0; c < (numCols || 1); c++) line[col - 1 + c] = '';
+          }
+          return this;
+        }
+      };
+    },
+    setFrozenRows() {}, setFrozenColumns() {}, hideColumns() {},
+    insertRowsAfter() {}, insertColumnsAfter() {},
+    getConditionalFormatRules: () => [], setConditionalFormatRules() {},
+    // 行番号は1始まり。見出し行を除いた配列の位置に直す
+    deleteRow(rowNumber) { rows.splice(rowNumber - 2, 1); },
+    deleteRows(start, count) { rows.splice(start - 2, count); }
+  };
+}
+
+
+/**
+ * 見出し行を持つシートを作る。
+ *
+ * makeSheet は2行目以降だけを配列で持つので、見出しの名前で移行する処理
+ * （remapRowsByHeader）を試すには1行目を別枠で返す必要がある。
+ */
+function makeSheetWithHeaders(name, headers, rows) {
+  const sheet = makeSheet(name, headers.length, rows);
+  const original = sheet.getRange;
+  sheet.getRange = function (r, c, nr, nc) {
+    if (r === 1) {
+      return {
+        getValues: () => [headers.slice(c - 1, c - 1 + (nc || 1))],
+        getValue() { return this.getValues()[0][0]; },
+        setValues: () => sheet,
+        setValue: () => sheet,
+        setFontWeight: () => sheet,
+        setBackground: () => sheet,
+        clearContent: () => sheet,
+        insertCheckboxes: () => sheet
+      };
+    }
+    return original.call(sheet, r, c, nr, nc);
+  };
+  sheet.getLastColumn = () => headers.length;
+  return sheet;
+}
+
+/** panels の行を作る（1ページ 5コマ）。 */
+function panelRows(pages, columnCount, col) {
+  const rows = [];
+  let koma = 1;
+  pages.forEach((page) => {
+    for (let i = 1; i <= 5; i++) {
+      const row = new Array(columnCount).fill('');
+      row[col.VOLUME - 1] = VOLUME;
+      row[col.TITLE - 1] = '第1話 研修医の夜';
+      row[col.PAGE - 1] = page;
+      row[col.KOMA - 1] = koma++;
+      row[col.CONF - 1] = 0.95;
+      row[col.CHECKED - 1] = false;
+      row[col.PANEL_ID - 1] = 'p' + String(page).padStart(3, '0') + '-aaa' + i;
+      row[col.ORDER - 1] = i;
+      row[col.BBOX_AI - 1] = '0.1,0.1,0.3,0.3';
+      row[col.DELETED - 1] = false;
+      row[col.WORK - 1] = WORK;
+      rows.push(row);
+    }
+  });
+  return rows;
+}
+
+/** pages の行を作る（構造読み取りが全ページ分作る状態を模す）。 */
+function pageRows(pages, columnCount, col) {
+  return pages.map((page) => {
+    const row = new Array(columnCount).fill('');
+    row[col.PAGE - 1] = page;
+    row[col.IMAGE_FILE_ID - 1] = 'img_' + page;
+    row[col.WIDTH - 1] = 1697;
+    row[col.HEIGHT - 1] = 2400;
+    row[col.COVERAGE - 1] = 0.8;
+    row[col.PANEL_COUNT - 1] = 5;
+    row[col.IS_SPREAD - 1] = false;
+    row[col.VOLUME - 1] = VOLUME;
+    row[col.WORK - 1] = WORK;
+    return row;
+  });
+}
+
+/**
+ * スタブを組んだ実行環境を作る。
+ * @param {{panelPages: number[], allPages: number[]}} shape データの形
+ * @return {Object} vm のコンテキスト
+ */
+function makeContext(shape) {
+  const props = {};
+  const propertyStore = {
+    getProperty: (key) => (key in props ? props[key] : null),
+    setProperty: (key, value) => { props[key] = String(value); },
+    deleteProperty: (key) => { delete props[key]; }
+  };
+  const cacheStore = {};
+  const sheets = {};
+  // 表示した警告を記録する（止めたかどうか・何を案内したかを確かめる）
+  const alerts = [];
+
+  // シートの列数は種類ごとに違う。定数を読んだあとで本物に差し替える
+  let widthForName = () => 12;
+
+  const sandbox = {
+    console,
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => ({
+        getSheetByName: (name) => sheets[name] || null,
+        getName: () => 'NarrativeAnnotator',
+        // 種類ごとに列数が違うので、名前から決める
+        insertSheet: (name) => (sheets[name] = makeSheet(name, widthForName(name), [])),
+        deleteSheet: (sheet) => { delete sheets[sheet.getName()]; },
+        toast: () => {}
+      }),
+      newConditionalFormatRule: () => {
+        const builder = {
+          whenFormulaSatisfied: () => builder,
+          setBackground: () => builder,
+          setRanges: () => builder,
+          build: () => ({ getBooleanCondition: () => null })
+        };
+        return builder;
+      },
+      getUi: () => ({
+        alert: (...args) => { alerts.push(args.join('\n')); return 'OK'; },
+        ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL', YES_NO_CANCEL: 'YES_NO_CANCEL' },
+        Button: { OK: 'OK', CANCEL: 'CANCEL', YES: 'YES', NO: 'NO' }
+      })
+    },
+    PropertiesService: {
+      getScriptProperties: () => propertyStore,
+      getUserProperties: () => propertyStore,
+      getDocumentProperties: () => propertyStore
+    },
+    CacheService: {
+      getDocumentCache: () => ({
+        get: (key) => (key in cacheStore ? cacheStore[key] : null),
+        put: (key, value) => { cacheStore[key] = value; },
+        remove: (key) => { delete cacheStore[key]; },
+        removeAll: (keys) => keys.forEach((k) => delete cacheStore[k])
+      }),
+      getScriptCache: () => null
+    },
+    DriveApp: {
+      getFolderById: () => ({ getId: () => 'x' }),
+      getFileById: () => ({
+        getBlob: () => ({ getContentType: () => 'image/jpeg', getBytes: () => [] })
+      }),
+      createFolder: () => ({ getId: () => 'root' })
+    },
+    Utilities: { base64Encode: () => '', base64Decode: () => [], formatDate: () => '' },
+    Session: { getScriptTimeZone: () => 'Asia/Tokyo' },
+    MimeType: { PDF: 'application/pdf' }
+  };
+
+  const context = vm.createContext(sandbox);
+  GS_FILES.forEach((file) => {
+    vm.runInContext(
+      fs.readFileSync(path.join(GAS_DIR, file), 'utf8'), context, { filename: file }
+    );
+  });
+
+  const panelsCol = vm.runInContext('PANELS_COL', context);
+  const panelsCount = vm.runInContext('PANELS_COLUMN_COUNT', context);
+  const pagesCol = vm.runInContext('PAGES_COL', context);
+  const pagesCount = vm.runInContext('PAGES_COLUMN_COUNT', context);
+
+  const chaptersCount = vm.runInContext('CHAPTERS_HEADERS.length', context);
+  const charactersCount = vm.runInContext('CHARACTERS_HEADERS.length', context);
+  const worksCount = vm.runInContext('WORKS_HEADERS.length', context);
+  const worksCol = vm.runInContext('WORKS_COL', context);
+
+  widthForName = (name) => {
+    if (name.indexOf('panels_') === 0) return panelsCount;
+    if (name.indexOf('pages_') === 0) return pagesCount;
+    if (name.indexOf('chapters_') === 0) return chaptersCount;
+    if (name.indexOf('_characters_') === 0) return charactersCount;
+    return 12;
+  };
+
+  // works は共通。シート接尾辞まで含めて、実際の運用と同じ形にする
+  const worksRow = new Array(worksCount).fill('');
+  worksRow[worksCol.NAME - 1] = WORK;
+  worksRow[worksCol.ADDED_AT - 1] = '2026-09-20';
+  worksRow[worksCol.SUFFIX - 1] = WORK;
+  worksRow[worksCol.SOURCE_FOLDER - 1] = 'src';
+  worksRow[worksCol.PAGES_FOLDER - 1] = 'pages';
+  sheets.works = makeSheet('works', worksCount, [worksRow]);
+
+  // 作品固有のシートは作品ごとの名前で持つ（WorkSheets.gs）
+  const named = (kind) => kind + '_' + WORK;
+  sheets[named('panels')] = makeSheet(
+    named('panels'), panelsCount, panelRows(shape.panelPages, panelsCount, panelsCol)
+  );
+  sheets[named('pages')] = makeSheet(
+    named('pages'), pagesCount, pageRows(shape.allPages, pagesCount, pagesCol)
+  );
+  sheets[named('chapters')] = makeSheet(named('chapters'), chaptersCount, []);
+  sheets[named('_characters')] =
+    makeSheet(named('_characters'), charactersCount, []);
+
+  context.__sheets = sheets;
+  context.__alerts = alerts;
+  context.__sheet = (kind) => sheets[named(kind)];
+  context.__makeSheet = makeSheet;
+  return context;
+}
+
+// ---- テストの実行部 -------------------------------------------------
+
+const tests = [];
+function test(name, fn) { tests.push({ name, fn }); }
+
+function range(from, to) {
+  const out = [];
+  for (let n = from; n <= to; n++) out.push(n);
+  return out;
+}
+
+/** 実データの形: pages は全209ページ、panels は p.4〜p.208。 */
+function defaultContext() {
+  return makeContext({ panelPages: range(4, 208), allPages: range(1, 209) });
+}
+
+test('ビューワー: コマのあるページだけが一覧に出る', () => {
+  const context = defaultContext();
+  const bootstrap = vm.runInContext('getViewerBootstrap(null)', context);
+  assert.strictEqual(bootstrap.work, WORK);
+  assert.strictEqual(bootstrap.pages.length, 205);
+  assert.strictEqual(bootstrap.pages[0].page, 4);
+});
+
+test('ビューワー: 一覧の先頭ページからコマと画像が読める', () => {
+  // 署名に work を足したのに内側へ渡し忘れると、ここが 0件・画像なしになる
+  const context = defaultContext();
+  const bootstrap = vm.runInContext('getViewerBootstrap(null)', context);
+  const first = bootstrap.pages[0];
+  const data = vm.runInContext(
+    'getViewerData(' + JSON.stringify(first.work) + ', ' +
+    JSON.stringify(first.volume) + ', ' + first.page + ')', context
+  );
+  assert.strictEqual(data.panels.length, 5);
+  assert.strictEqual(data.imageFileId, 'img_4');
+});
+
+test('ビューワー: 一覧の全ページでコマが読める', () => {
+  const context = defaultContext();
+  const bootstrap = vm.runInContext('getViewerBootstrap(null)', context);
+  const empty = bootstrap.pages.filter((entry) => {
+    const data = vm.runInContext(
+      'getViewerData(' + JSON.stringify(entry.work) + ', ' +
+      JSON.stringify(entry.volume) + ', ' + entry.page + ')', context
+    );
+    return data.panels.length === 0;
+  });
+  // vm をまたぐと配列の prototype が違うので、件数で比べる
+  assert.strictEqual(
+    empty.length, 0,
+    'コマが読めないページがある: ' + empty.map(function (e) { return e.page; }).join(',')
+  );
+});
+
+test('ビューワー: キャッシュを通しても同じ結果になる', () => {
+  const context = defaultContext();
+  const call = 'getViewerData(' + JSON.stringify(WORK) + ', ' +
+    JSON.stringify(VOLUME) + ', 4)';
+  const first = vm.runInContext(call, context);
+  const second = vm.runInContext(call, context);   // 2回目はキャッシュから
+  assert.strictEqual(second.panels.length, first.panels.length);
+  assert.strictEqual(second.imageFileId, first.imageFileId);
+});
+
+test('ビューワー: 画像の data URI が取れる', () => {
+  const context = defaultContext();
+  const uri = vm.runInContext(
+    'getPageImage(' + JSON.stringify(WORK) + ', ' + JSON.stringify(VOLUME) + ', 4)',
+    context
+  );
+  assert.ok(uri !== null, 'getPageImage が null を返した（引数の取り落ち）');
+});
+
+test('ビューワー: コマの無いページは一覧に出ない', () => {
+  const context = defaultContext();
+  const bootstrap = vm.runInContext('getViewerBootstrap(null)', context);
+  const pages = bootstrap.pages.map((entry) => entry.page);
+  assert.ok(pages.indexOf(1) < 0, '表紙（p.1）が一覧に出ている');
+  assert.ok(pages.indexOf(209) < 0, '奥付（p.209）が一覧に出ている');
+});
+
+test('ビューワー: 巻の列が空の古いデータでも読める', () => {
+  const context = makeContext({ panelPages: range(4, 6), allPages: range(1, 10) });
+  const pagesCol = vm.runInContext('PAGES_COL', context);
+  // pages 側の巻と作品を空にする（列を足す前のデータ）
+  context.__sheet('pages').rows.forEach((row) => {
+    row[pagesCol.VOLUME - 1] = '';
+    row[pagesCol.WORK - 1] = '';
+  });
+  const bootstrap = vm.runInContext('getViewerBootstrap(null)', context);
+  assert.strictEqual(bootstrap.pages.length, 3);
+  const first = bootstrap.pages[0];
+  const data = vm.runInContext(
+    'getViewerData(' + JSON.stringify(first.work) + ', ' +
+    JSON.stringify(first.volume) + ', ' + first.page + ')', context
+  );
+  assert.strictEqual(data.panels.length, 5);
+});
+
+
+test('注釈の書き込み: 登場人物と感情の4列が入る', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const rows = [{
+    panel_id: 'p004-aaa1', scene: 1,
+    subject: '斉藤', mid_category: '到来', sub_category: '初出', object: '',
+    reason: '初登場', confidence: 0.9, category_status: 'OK',
+    scene_characters: '斉藤,患者1',
+    panel_characters: '斉藤',
+    scene_emotions: '斉藤:気配り:患者1',
+    panel_emotions: '斉藤:喜ぶ'
+  }];
+  vm.runInContext(
+    'writeAnnotations(' + JSON.stringify(rows) + ')', context
+  );
+  const written = context.__sheet('panels').rows.filter(
+    (r) => r[col.PANEL_ID - 1] === 'p004-aaa1'
+  )[0];
+  assert.strictEqual(written[col.SCENE_CHARS - 1], '斉藤,患者1');
+  assert.strictEqual(written[col.PANEL_CHARS - 1], '斉藤');
+  assert.strictEqual(written[col.SCENE_EMOTION - 1], '斉藤:気配り:患者1');
+  assert.strictEqual(written[col.PANEL_EMOTION - 1], '斉藤:喜ぶ');
+});
+
+test('注釈の書き込み: 人が入力済みの登場人物・感情は上書きしない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const target = context.__sheet('panels').rows.filter(
+    (r) => r[col.PANEL_ID - 1] === 'p004-aaa1'
+  )[0];
+  target[col.SCENE_CHARS - 1] = '人が入れた値';
+  target[col.PANEL_EMOTION - 1] = '斉藤:怒る:院長';
+
+  vm.runInContext('writeAnnotations(' + JSON.stringify([{
+    panel_id: 'p004-aaa1', scene: 1, subject: '', mid_category: '',
+    sub_category: '', object: '', reason: '', confidence: 0.5,
+    category_status: 'OK',
+    scene_characters: 'AIの値', panel_characters: 'AIの値',
+    scene_emotions: 'AIの値', panel_emotions: 'AIの値'
+  }]) + ')', context);
+
+  assert.strictEqual(target[col.SCENE_CHARS - 1], '人が入れた値');
+  assert.strictEqual(target[col.PANEL_EMOTION - 1], '斉藤:怒る:院長');
+  // 空欄だった列には AI の値が入る
+  assert.strictEqual(target[col.PANEL_CHARS - 1], 'AIの値');
+});
+
+test('感情の語彙: _emotions シートから代表語彙と類義語彙を読む', () => {
+  const context = defaultContext();
+  context.__sheets._emotions = makeSheet('_emotions', 2, [
+    ['気配り', '気配り,気遣い,心配り'],
+    ['喜ぶ', '喜ぶ,うれしい'],
+    ['', '']
+  ]);
+  const result = vm.runInContext('readEmotions_()', context);
+  assert.strictEqual(result.emotions.length, 2);
+  assert.strictEqual(result.emotions[0].representative, '気配り');
+  assert.deepStrictEqual(
+    Array.from(result.emotions[0].synonyms), ['気配り', '気遣い', '心配り']
+  );
+});
+
+test('感情の語彙: シートが無ければ空で返す（感情を書かない）', () => {
+  const context = defaultContext();
+  const result = vm.runInContext('readEmotions_()', context);
+  assert.strictEqual(result.emotions.length, 0);
+});
+
+
+// ---- 列の並べ替え（Setup.gs / 既存データの移行） ----
+
+/** 並べ替え前（22列）の見出しと行を持つコマのシートを作る。 */
+function legacyContext() {
+  const context = defaultContext();
+  const oldHeaders = [
+    '巻数', 'タイトル', 'シーン', 'ページ', 'コマ', '主語', '中カテゴリ',
+    '小カテゴリ', '目的語', '備考', 'conf', '確認済', 'panel_id', 'order',
+    'bbox_ai', 'bbox_final', 'deleted', '作品',
+    'シーンの登場人物', 'コマの登場人物', 'シーンの感情', 'コマの感情'
+  ];
+  const row = [
+    '1巻', '第1話', 3, 4, 12, '斉藤', '到来', '初出', '', '人が書いたメモ',
+    0.95, true, 'p004-aaa1', 2, '0.1,0.1,0.3,0.3', '', false, 'ブラよろ',
+    '斉藤,患者1', '斉藤', '斉藤:気配り:患者1', '斉藤:喜ぶ'
+  ];
+  const name = 'panels_' + WORK;
+  context.__sheets[name] = makeSheetWithHeaders(name, oldHeaders, [row]);
+  return context;
+}
+
+test('列移行: 既存の行が新しい列順へ正しく移る', () => {
+  const context = legacyContext();
+  vm.runInContext("setupPanelsSheet_(panelsSheetFor_(null))", context);
+  const col = vm.runInContext('PANELS_COL', context);
+  const row = context.__sheet('panels').rows[0];
+
+  assert.strictEqual(row[col.VOLUME - 1], '1巻');
+  assert.strictEqual(row[col.NOTE - 1], '人が書いたメモ');
+  assert.strictEqual(row[col.PANEL_ID - 1], 'p004-aaa1');
+  assert.strictEqual(row[col.BBOX_AI - 1], '0.1,0.1,0.3,0.3');
+  assert.strictEqual(row[col.WORK - 1], 'ブラよろ');
+  assert.strictEqual(row[col.SCENE_EMOTION - 1], '斉藤:気配り:患者1');
+});
+
+test('列移行: 新しい「あらすじ」列は空で入る', () => {
+  const context = legacyContext();
+  vm.runInContext("setupPanelsSheet_(panelsSheetFor_(null))", context);
+  const col = vm.runInContext('PANELS_COL', context);
+  assert.strictEqual(context.__sheet('panels').rows[0][col.SYNOPSIS - 1], '');
+});
+
+test('列移行: 確認済の true が保たれる', () => {
+  const context = legacyContext();
+  vm.runInContext("setupPanelsSheet_(panelsSheetFor_(null))", context);
+  const col = vm.runInContext('PANELS_COL', context);
+  assert.strictEqual(context.__sheet('panels').rows[0][col.CHECKED - 1], true);
+});
+
+test('列移行: 既に新しい並びなら何も変えない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const before = context.__sheet('panels').rows[0].slice();
+  vm.runInContext("setupPanelsSheet_(panelsSheetFor_(null))", context);
+  assert.strictEqual(
+    context.__sheet('panels').rows[0][col.PANEL_ID - 1], before[col.PANEL_ID - 1]
+  );
+});
+
+
+test('注釈の書き込み: あらすじ（シーンの要約）が入る', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  vm.runInContext('writeAnnotations(' + JSON.stringify([{
+    panel_id: 'p004-aaa1', scene: 1, subject: '斉藤',
+    mid_category: '到来', sub_category: '初出', object: '',
+    summary: '斉藤が救急外来に呼ばれる',
+    reason: '', confidence: 0.9, category_status: 'OK',
+    scene_characters: '', panel_characters: '',
+    scene_emotions: '', panel_emotions: ''
+  }]) + ')', context);
+  const row = context.__sheet('panels').rows.filter(
+    (r) => r[col.PANEL_ID - 1] === 'p004-aaa1'
+  )[0];
+  assert.strictEqual(row[col.SYNOPSIS - 1], '斉藤が救急外来に呼ばれる');
+});
+
+test('注釈の書き込み: 備考には何も書かない（所見の記録は廃止）', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  vm.runInContext('writeAnnotations(' + JSON.stringify([{
+    panel_id: 'p004-aaa1', scene: 1, subject: '斉藤',
+    mid_category: '到来', sub_category: '初出', object: '',
+    summary: '要約', reason: '理由', confidence: 0.3,
+    category_status: '要確認',
+    scene_characters: '', panel_characters: '',
+    scene_emotions: '', panel_emotions: ''
+  }]) + ')', context);
+  const row = context.__sheet('panels').rows.filter(
+    (r) => r[col.PANEL_ID - 1] === 'p004-aaa1'
+  )[0];
+  assert.strictEqual(row[col.NOTE - 1], '');
+});
+
+// ---- 「データを整える」 --------------------------------------------
+
+/** シートの行を、閉包が握っている配列のまま入れ替える。 */
+function replaceRows(sheet, rows) {
+  sheet.rows.splice(0, sheet.rows.length);
+  rows.forEach((row) => sheet.rows.push(row));
+}
+
+/** panels の1行を作る。 */
+function makePanelRow(context, page, koma, panelId) {
+  const col = vm.runInContext('PANELS_COL', context);
+  const width = vm.runInContext('PANELS_COLUMN_COUNT', context);
+  const row = new Array(width).fill('');
+  row[col.VOLUME - 1] = VOLUME;
+  row[col.PAGE - 1] = page;
+  row[col.KOMA - 1] = koma;
+  row[col.PANEL_ID - 1] = panelId;
+  row[col.ORDER - 1] = koma;
+  row[col.BBOX_AI - 1] = '0.1,0.1,0.3,0.3';
+  row[col.CHECKED - 1] = false;
+  row[col.DELETED - 1] = false;
+  row[col.WORK - 1] = WORK;
+  return row;
+}
+
+test('整える: 二重に取り込まれたまとまりを消し、最初の分を残す', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'),
+    makePanelRow(context, 5, 2, 'p005-a'),
+    // 再試行で page 4 がもう一度書かれた分
+    makePanelRow(context, 4, 3, 'p004-dup')
+  ]);
+
+  vm.runInContext('tidyData()', context);
+
+  const ids = context.__sheet('panels').rows.map((r) => r[col.PANEL_ID - 1]);
+  assert.deepStrictEqual(ids, ['p004-a', 'p005-a']);
+});
+
+test('整える: 空行を詰める', () => {
+  const context = defaultContext();
+  const width = vm.runInContext('PANELS_COLUMN_COUNT', context);
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'),
+    new Array(width).fill(''),
+    makePanelRow(context, 5, 2, 'p005-a')
+  ]);
+
+  vm.runInContext('tidyData()', context);
+
+  assert.strictEqual(context.__sheet('panels').rows.length, 2);
+});
+
+test('整える: コマ番号を巻の中でページ順に振り直す', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  // 後から検出した巻頭ページが、取り込み順の大きな番号を持っている状態
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 70, 637, 'p070-a'),
+    makePanelRow(context, 4, 638, 'p004-a')
+  ]);
+
+  vm.runInContext('tidyData()', context);
+
+  const rows = context.__sheet('panels').rows;
+  assert.deepStrictEqual(
+    rows.map((r) => [r[col.PAGE - 1], r[col.KOMA - 1]]),
+    [[4, 1], [70, 2]]
+  );
+});
+
+test('整える: 乱れが無ければ行を動かさない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'),
+    makePanelRow(context, 5, 2, 'p005-a')
+  ]);
+
+  vm.runInContext('tidyData()', context);
+
+  const ids = context.__sheet('panels').rows.map((r) => r[col.PANEL_ID - 1]);
+  assert.deepStrictEqual(ids, ['p004-a', 'p005-a']);
+});
+
+test('整える: アノテーションは行と一緒に動く', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const late = makePanelRow(context, 70, 1, 'p070-a');
+  late[col.SUBJECT - 1] = '斉藤';
+  late[col.SYNOPSIS - 1] = '斉藤が患者を診る';
+  replaceRows(context.__sheet('panels'), [late, makePanelRow(context, 4, 2, 'p004-a')]);
+
+  vm.runInContext('tidyData()', context);
+
+  const moved = context.__sheet('panels').rows.filter(
+    (r) => r[col.PANEL_ID - 1] === 'p070-a'
+  )[0];
+  assert.strictEqual(moved[col.SUBJECT - 1], '斉藤');
+  assert.strictEqual(moved[col.SYNOPSIS - 1], '斉藤が患者を診る');
+});
+
+test('整える: pages の二重取込も同じ操作で消える', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PAGES_COL', context);
+  const width = vm.runInContext('PAGES_COLUMN_COUNT', context);
+  const makePageRow = (page, imageId) => {
+    const row = new Array(width).fill('');
+    row[col.PAGE - 1] = page;
+    row[col.IMAGE_FILE_ID - 1] = imageId;
+    row[col.VOLUME - 1] = VOLUME;
+    row[col.WORK - 1] = WORK;
+    return row;
+  };
+  replaceRows(context.__sheet('pages'), [
+    makePageRow(4, 'img_4'), makePageRow(5, 'img_5'), makePageRow(4, 'img_4_again')
+  ]);
+
+  vm.runInContext('tidyData()', context);
+
+  assert.deepStrictEqual(
+    context.__sheet('pages').rows.map((r) => r[col.IMAGE_FILE_ID - 1]),
+    ['img_4', 'img_5']
+  );
+});
+
+// ---- _meta の項目整理 ----------------------------------------------
+
+test('meta: 初期セットアップが項目を名前で並べ直す', () => {
+  const context = defaultContext();
+  const keys = vm.runInContext('META_KEYS', context);
+  context.__sheets._meta = context.__makeSheet('_meta', 2, [
+    ['作品名', 'ブラックジャックによろしく'],
+    ['モデル名', 'yolov8'],
+    ['学習元データセット', 'Manga109-s']
+  ]);
+
+  vm.runInContext('setupMetaSheet_(SpreadsheetApp.getActiveSpreadsheet())', context);
+
+  const rows = context.__sheets._meta.rows;
+  // 無くなった「作品名」は落ち、残る項目の値は名前で追いつく
+  assert.deepStrictEqual(rows.map((r) => r[0]), Array.from(keys));
+  const value = (key) => rows.filter((r) => r[0] === key)[0][1];
+  assert.strictEqual(value('モデル名'), 'yolov8');
+  assert.strictEqual(value('学習元データセット'), 'Manga109-s');
+});
+
+test('meta: 著作者名と出典URLを works シートへ移す', () => {
+  // 作品ごとの情報なので、1組しか持てない _meta には置けない
+  const context = defaultContext();
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  context.__sheets._meta = context.__makeSheet('_meta', 2, [
+    ['著作者名', '佐藤秀峰'],
+    ['出典URL', 'https://example.com/works/1']
+  ]);
+
+  vm.runInContext('migrateMetaProvenance_(' + JSON.stringify(WORK) + ')', context);
+
+  const worksRow = context.__sheets.works.rows[0];
+  assert.strictEqual(worksRow[worksCol.AUTHOR - 1], '佐藤秀峰');
+  assert.strictEqual(worksRow[worksCol.SOURCE_URL - 1], 'https://example.com/works/1');
+});
+
+test('meta: works に既に入っている出典は上書きしない', () => {
+  const context = defaultContext();
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  context.__sheets.works.rows[0][worksCol.AUTHOR - 1] = '人が入れた名前';
+  context.__sheets._meta = context.__makeSheet('_meta', 2, [['著作者名', '佐藤秀峰']]);
+
+  vm.runInContext('migrateMetaProvenance_(' + JSON.stringify(WORK) + ')', context);
+
+  assert.strictEqual(
+    context.__sheets.works.rows[0][worksCol.AUTHOR - 1], '人が入れた名前'
+  );
+});
+
+// ---- 作品ごとのシート ------------------------------------------------
+
+const WORK2 = 'ブラック・ジャック';
+
+/** works シートに作品を足し、その作品のシートを作らせる。 */
+function registerWork(context, name) {
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  const worksCount = vm.runInContext('WORKS_HEADERS.length', context);
+  const row = new Array(worksCount).fill('');
+  row[worksCol.NAME - 1] = name;
+  row[worksCol.SUFFIX - 1] = name;
+  context.__sheets.works.rows.push(row);
+  vm.runInContext('resetWorkSuffixCache_()', context);
+}
+
+test('作品ごと: 検出結果はその作品のシートに書かれる', () => {
+  const context = defaultContext();
+  registerWork(context, WORK2);
+  const col = vm.runInContext('PANELS_COL', context);
+
+  vm.runInContext(
+    'writeDetectionResult(' + JSON.stringify({
+      pages: [{
+        page: 1, width: 1000, height: 1400, coverage: 0.8,
+        panels: [{ bbox: [0.1, 0.1, 0.3, 0.3], order: 1, conf: 0.9 }]
+      }]
+    }) + ', ' + JSON.stringify(WORK2) + ", '1巻', '第1話', false)", context
+  );
+
+  // 相手の作品のシートは増えていない
+  const own = context.__sheets['panels_' + WORK2].rows
+    .filter((r) => String(r[col.PANEL_ID - 1] || '') !== '');
+  assert.strictEqual(own.length, 1);
+  assert.strictEqual(own[0][col.WORK - 1], WORK2);
+
+  const other = context.__sheet('panels').rows.length;
+  assert.strictEqual(other, 205 * 5);
+});
+
+test('作品ごと: ビューワーは他作品のページを出さない', () => {
+  const context = defaultContext();
+  registerWork(context, WORK2);
+
+  const bootstrap = vm.runInContext(
+    'getViewerBootstrap(' + JSON.stringify(WORK2) + ')', context
+  );
+  assert.strictEqual(bootstrap.pages.length, 0);
+
+  const mine = vm.runInContext(
+    'getViewerBootstrap(' + JSON.stringify(WORK) + ')', context
+  );
+  assert.strictEqual(mine.pages.length, 205);
+});
+
+test('作品ごと: 同じページ番号でも自分の作品のコマだけを読む', () => {
+  // 巻をまたぐとページ番号は重なる。作品をまたげばなおさら重なるので、
+  // work を渡し忘れると相手の作品のコマが出てしまう
+  const context = defaultContext();
+  registerWork(context, WORK2);
+  const panelsCol = vm.runInContext('PANELS_COL', context);
+  const panelsCount = vm.runInContext('PANELS_COLUMN_COUNT', context);
+  const pagesCol = vm.runInContext('PAGES_COL', context);
+  const pagesCount = vm.runInContext('PAGES_COLUMN_COUNT', context);
+
+  // WORK2 にも p.4 を用意する（WORK と同じページ番号）
+  const pagesSheet = vm.runInContext(
+    'pagesSheetFor_(' + JSON.stringify(WORK2) + ')', context
+  );
+  const makePage = (page, imageId) => {
+    const row = new Array(pagesCount).fill('');
+    row[pagesCol.PAGE - 1] = page;
+    row[pagesCol.IMAGE_FILE_ID - 1] = imageId;
+    row[pagesCol.VOLUME - 1] = '1巻';
+    row[pagesCol.WORK - 1] = WORK2;
+    return row;
+  };
+  // p.2 は WORK 側にコマが無いページ。索引で work を落とすとここが消える
+  context.__sheets['pages_' + WORK2].rows.push(makePage(2, 'img_bj_2'));
+  context.__sheets['pages_' + WORK2].rows.push(makePage(4, 'img_bj_4'));
+
+  vm.runInContext('panelsSheetFor_(' + JSON.stringify(WORK2) + ')', context);
+  const makePanel = (page, panelId) => {
+    const row = new Array(panelsCount).fill('');
+    row[panelsCol.VOLUME - 1] = '1巻';
+    row[panelsCol.PAGE - 1] = page;
+    row[panelsCol.KOMA - 1] = 1;
+    row[panelsCol.PANEL_ID - 1] = panelId;
+    row[panelsCol.ORDER - 1] = 1;
+    row[panelsCol.BBOX_AI - 1] = '0.2,0.2,0.4,0.4';
+    row[panelsCol.DELETED - 1] = false;
+    row[panelsCol.WORK - 1] = WORK2;
+    return row;
+  };
+  context.__sheets['panels_' + WORK2].rows.push(makePanel(2, 'bj002-a'));
+  context.__sheets['panels_' + WORK2].rows.push(makePanel(4, 'bj004-a'));
+  vm.runInContext('clearViewerCache()', context);
+
+  // コマがあるページの一覧も、その作品のコマだけから作る
+  const bootstrap = vm.runInContext(
+    'getViewerBootstrap(' + JSON.stringify(WORK2) + ')', context
+  );
+  // vm をまたぐと配列の prototype が違うので、並べた文字列で比べる
+  assert.strictEqual(
+    bootstrap.pages.map((entry) => entry.page).join(','), '2,4'
+  );
+
+  const other = vm.runInContext(
+    'getViewerData(' + JSON.stringify(WORK2) + ", '1巻', 4)", context
+  );
+  assert.strictEqual(other.panels.length, 1);
+  assert.strictEqual(other.panels[0].panelId, 'bj004-a');
+  assert.strictEqual(other.imageFileId, 'img_bj_4');
+
+  const mine = vm.runInContext(
+    'getViewerData(' + JSON.stringify(WORK) + ", '1巻', 4)", context
+  );
+  assert.strictEqual(mine.panels.length, 5);
+  assert.strictEqual(mine.imageFileId, 'img_4');
+});
+
+test('作品ごと: 登場人物の名簿も作品ごとに分かれる', () => {
+  const context = defaultContext();
+  registerWork(context, WORK2);
+
+  vm.runInContext(
+    'appendCharacters_([], ' + JSON.stringify(['斉藤']) + ', ' +
+    JSON.stringify(WORK) + ')', context
+  );
+  vm.runInContext(
+    'appendCharacters_([], ' + JSON.stringify(['ピノコ']) + ', ' +
+    JSON.stringify(WORK2) + ')', context
+  );
+
+  assert.deepStrictEqual(
+    vm.runInContext('readCharacters_(' + JSON.stringify(WORK) + ')', context)
+      .map(String),
+    ['斉藤']
+  );
+  assert.deepStrictEqual(
+    vm.runInContext('readCharacters_(' + JSON.stringify(WORK2) + ')', context)
+      .map(String),
+    ['ピノコ']
+  );
+});
+
+test('作品ごと: 作品を消してもその作品のシートだけが消える', () => {
+  const context = defaultContext();
+  registerWork(context, WORK2);
+  vm.runInContext('panelsSheetFor_(' + JSON.stringify(WORK2) + ')', context);
+  assert.strictEqual(Boolean(context.__sheets['panels_' + WORK2]), true);
+
+  vm.runInContext('removeWorkRows_(' + JSON.stringify(WORK2) + ')', context);
+
+  assert.strictEqual(context.__sheets['panels_' + WORK2], undefined);
+  assert.strictEqual(Boolean(context.__sheets['panels_' + WORK]), true);
+});
+
+// ---- 1枚のシートから作品ごとへの移行 --------------------------------
+
+/** 移行前の姿（panels / pages が1枚ずつ）を作る。 */
+function preSplitContext(workNames) {
+  const context = defaultContext();
+  (workNames || []).forEach((name) => {
+    if (name !== WORK) registerWork(context, name);
+  });
+  // 作品ごとのシートはまだ無い状態にする
+  delete context.__sheets['panels_' + WORK];
+  delete context.__sheets['pages_' + WORK];
+  delete context.__sheets['chapters_' + WORK];
+  delete context.__sheets['_characters_' + WORK];
+  return context;
+}
+
+/** 移行前の panels 1行を作る。 */
+function legacyPanelRow(context, headers, work, page, panelId) {
+  const col = vm.runInContext('PANELS_COL', context);
+  const row = new Array(headers.length).fill('');
+  row[col.VOLUME - 1] = '1巻';
+  row[col.PAGE - 1] = page;
+  row[col.PANEL_ID - 1] = panelId;
+  row[col.BBOX_AI - 1] = '0.1,0.1,0.3,0.3';
+  row[col.WORK - 1] = work;
+  return row;
+}
+
+test('移行: 1枚の panels が作品名で振り分けられる', () => {
+  const context = preSplitContext([WORK, WORK2]);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, WORK, 4, 'p004-a'),
+    legacyPanelRow(context, headers, WORK2, 7, 'p007-b')
+  ]);
+
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  const ids = (name) => context.__sheets['panels_' + name].rows
+    .filter((r) => String(r[col.PANEL_ID - 1] || '') !== '')
+    .map((r) => r[col.PANEL_ID - 1]);
+  assert.deepStrictEqual(ids(WORK), ['p004-a']);
+  assert.deepStrictEqual(ids(WORK2), ['p007-b']);
+  // 振り分けきれたので元のシートは残さない
+  assert.strictEqual(context.__sheets.panels, undefined);
+});
+
+test('移行: 作品名が空の行は登録済みの作品に引き取られる', () => {
+  const context = preSplitContext([WORK]);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, '', 4, 'p004-a')
+  ]);
+
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  const rows = context.__sheets['panels_' + WORK].rows
+    .filter((r) => String(r[col.PANEL_ID - 1] || '') !== '');
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0][col.WORK - 1], WORK);
+});
+
+test('移行: 古い列順のままでも見出しの名前で移せる', () => {
+  const context = preSplitContext([WORK]);
+  const col = vm.runInContext('PANELS_COL', context);
+  // あらすじ・登場人物・感情が無い18列時代の並び
+  const oldHeaders = [
+    '巻数', 'タイトル', 'シーン', 'ページ', 'コマ', '主語', '中カテゴリ',
+    '小カテゴリ', '目的語', '備考', 'conf', '確認済', 'panel_id', 'order',
+    'bbox_ai', 'bbox_final', 'deleted', '作品'
+  ];
+  const row = ['1巻', '第1話', 3, 4, 12, '', '', '', '', '', 0.95, false,
+    'p004-a', 1, '0.1,0.1,0.3,0.3', '', false, WORK];
+  context.__sheets.panels = makeSheetWithHeaders('panels', oldHeaders, [row]);
+
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  const moved = context.__sheets['panels_' + WORK].rows
+    .filter((r) => String(r[col.PANEL_ID - 1] || '') !== '')[0];
+  assert.strictEqual(moved[col.PANEL_ID - 1], 'p004-a');
+  assert.strictEqual(moved[col.BBOX_AI - 1], '0.1,0.1,0.3,0.3');
+  assert.strictEqual(moved[col.SYNOPSIS - 1], '');
+  assert.strictEqual(moved[col.WORK - 1], WORK);
+});
+
+test('移行: 空行は運ばない', () => {
+  const context = preSplitContext([WORK]);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, WORK, 4, 'p004-a'),
+    new Array(headers.length).fill('')
+  ]);
+
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  assert.strictEqual(
+    context.__sheets['panels_' + WORK].rows
+      .filter((r) => String(r[col.PANEL_ID - 1] || '') !== '').length,
+    1
+  );
+});
+
+test('移行: 何度実行しても増えない', () => {
+  const context = preSplitContext([WORK]);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, WORK, 4, 'p004-a')
+  ]);
+
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  assert.strictEqual(
+    context.__sheets['panels_' + WORK].rows
+      .filter((r) => String(r[col.PANEL_ID - 1] || '') !== '').length,
+    1
+  );
+});
+
+// ---- 移行前の誤操作の防止（課題 #9） --------------------------------
+//
+// 移行前に「コマ検出 → 初期セットアップ → データを整える」の順で操作すると、
+// AI 分析の結果が消えることを確かめている（docs/CATCHUP.md §5-2）。
+// 旧い形式のシートが残っている間は、初期セットアップなど一部を除いて
+// メニューの操作を止め、先に初期セットアップを実行するよう案内する。
+
+/** 移行前の panels（AI 分析の結果を含む）を、作品ごとのシートと並べて置く。 */
+function contextWithLegacyPanels() {
+  const context = defaultContext();
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, WORK, 4, 'p004-legacy')
+  ]);
+  return context;
+}
+
+test('移行前の防止: 旧い形式のシートが無ければ止めない', () => {
+  const context = defaultContext();
+
+  const stopped = vm.runInContext('stopIfNotMigrated_()', context);
+
+  assert.strictEqual(stopped, false);
+  assert.strictEqual(context.__alerts.length, 0);
+});
+
+test('移行前の防止: 旧い panels が残っていれば止めて初期セットアップを案内する', () => {
+  const context = contextWithLegacyPanels();
+
+  const stopped = vm.runInContext('stopIfNotMigrated_()', context);
+
+  assert.strictEqual(stopped, true);
+  assert.strictEqual(context.__alerts.length, 1);
+  assert.match(context.__alerts[0], /初期セットアップ/);
+  assert.match(context.__alerts[0], /panels/);
+});
+
+test('移行前の防止: pages・chapters・_characters だけが残っていても止める', () => {
+  ['pages', 'chapters', '_characters'].forEach((kind) => {
+    const context = defaultContext();
+    context.__sheets[kind] = makeSheetWithHeaders(kind, ['作品'], []);
+
+    assert.strictEqual(vm.runInContext('stopIfNotMigrated_()', context), true, kind);
+  });
+});
+
+test('移行前の防止: 移行前に「データを整える」を実行しても、データに触れない', () => {
+  const context = contextWithLegacyPanels();
+  const legacyBefore = JSON.stringify(context.__sheets.panels.rows);
+  const workBefore = JSON.stringify(context.__sheet('panels').rows);
+
+  vm.runInContext('tidyData()', context);
+
+  assert.strictEqual(context.__alerts.length, 1, '案内の1回だけで止まる');
+  assert.match(context.__alerts[0], /初期セットアップ/);
+  assert.strictEqual(JSON.stringify(context.__sheets.panels.rows), legacyBefore);
+  assert.strictEqual(JSON.stringify(context.__sheet('panels').rows), workBefore);
+});
+
+test('移行前の防止: メニューの操作は、許したもの以外すべて入口で止める', () => {
+  // 移行そのもの（初期セットアップ・分析対象の追加）と、データを変えない
+  // 操作（中止・状況の確認）だけは、移行前でも使えるようにする
+  const allowed = new Set([
+    'setupSheets', 'addWork', 'cancelAllProcesses',
+    'showDetectionStatus', 'showDataDiagnosis'
+  ]);
+  const sources = fs.readdirSync(GAS_DIR)
+    .filter((file) => file.endsWith('.gs'))
+    .map((file) => fs.readFileSync(path.join(GAS_DIR, file), 'utf8'))
+    .join('\n');
+  const code = fs.readFileSync(path.join(GAS_DIR, 'Code.gs'), 'utf8');
+  const handlers = [...code.matchAll(/\.addItem\('[^']*', '([A-Za-z_]+)'\)/g)]
+    .map((match) => match[1]);
+  assert.ok(handlers.length >= 15, 'メニューの項目を読み取れている');
+
+  const unguarded = handlers.filter((name) => {
+    if (allowed.has(name)) return false;
+    const body = new RegExp('function ' + name + '\\(\\) \\{\\n([^\\n]*)').exec(sources);
+    assert.ok(body, name + ' の定義が見つかる');
+    // 冒頭の1文で止める。途中で止めると、それまでの処理が走ってしまう
+    return body[1].trim() !== 'if (stopIfNotMigrated_()) return;';
+  });
+  assert.deepStrictEqual(unguarded, []);
+});
+
+let failed = 0;
+for (const { name, fn } of tests) {
+  try {
+    fn();
+    console.log('  ✓ ' + name);
+  } catch (error) {
+    failed += 1;
+    console.error('  ✗ ' + name);
+    console.error('    ' + error.message);
+  }
+}
+console.log(failed === 0
+  ? `\n${tests.length} tests passed`
+  : `\n${failed}/${tests.length} tests FAILED`);
+process.exit(failed === 0 ? 0 : 1);

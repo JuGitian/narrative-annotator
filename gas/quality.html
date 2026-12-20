@@ -1,0 +1,54 @@
+<script>
+/**
+ * 品質判定（クライアント共有ロジック）。
+ *
+ * viewer.html にテンプレートの include で埋め込まれ、
+ * gas/tests/run_tests.js（Node）でもタグを剥がして読み込まれる。
+ *
+ * conf は「そのコマの検出が怪しいか」を表すコマ単位の指標。
+ * 被覆率は「検出漏れがないか」を表すページ単位の指標で、
+ * conf では検出漏れを捉えられない（行が生成されないため）ので
+ * 両方が必要になる（実装計画 §1.4）。
+ */
+
+// conf の閾値。Quality.gs の条件付き書式（CONF_WARNING_THRESHOLD）と揃える
+var CONF_HIGH_THRESHOLD = 0.85;
+var CONF_LOW_THRESHOLD = 0.6;
+
+// この被覆率を下回るページは検出漏れの可能性が高い
+var COVERAGE_WARNING_THRESHOLD = 0.70;
+
+/**
+ * conf を枠色のレベルに変換する。
+ *
+ * 検出の信頼度閾値は 0.25 なので、0 や空の conf は自動検出ではなく
+ * 人手で追加したコマを意味する。これを赤（低信頼度）にすると
+ * 「自分で作ったコマが警告される」誤解を招くため none として扱う。
+ *
+ * @param {(number|string|null|undefined)} conf YOLO の信頼度
+ * @return {string} 'high' | 'mid' | 'low' | 'none'
+ */
+function confColorLevel(conf) {
+  var value = Number(conf);
+  if (!conf || isNaN(value) || value <= 0) return 'none';
+  if (value >= CONF_HIGH_THRESHOLD) return 'high';
+  if (value >= CONF_LOW_THRESHOLD) return 'mid';
+  return 'low';
+}
+
+/**
+ * ページ被覆率に対する警告文を返す。
+ *
+ * 端数は切り捨てる（四捨五入すると「被覆率70%なのに警告が出る」と
+ * 矛盾して見えるため）。
+ *
+ * @param {(number|string|null|undefined)} coverage Σコマ面積 / ページ面積
+ * @return {?string} 警告文。警告不要または被覆率不明なら null
+ */
+function coverageWarningText(coverage) {
+  if (coverage === null || coverage === undefined || coverage === '') return null;
+  var value = Number(coverage);
+  if (isNaN(value) || value >= COVERAGE_WARNING_THRESHOLD) return null;
+  return '被覆率' + Math.floor(value * 100) + '% — コマの検出漏れの可能性があります';
+}
+</script>

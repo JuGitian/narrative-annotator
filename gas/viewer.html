@@ -1,0 +1,1384 @@
+<!--
+  コマビューワー（モードレスダイアログ。大きさは右下のつまみで変更でき、
+  Code.gs の getViewerSize / saveViewerSize が利用者ごとに記憶する）。
+
+  Day 1 スパイク実測（ping 中央値 778ms / focusRow 中央値 1693ms）に基づく設計:
+  - クリック時はビューワー側で即時強調（楽観的UI）し、シートへの
+    focusRow は fire-and-forget で裏に流す
+  - focusRow は in-flight ガード付き。連打時は最後のクリックだけ送る
+  - 逆方向同期（シート→ビューワー）は 0.4 秒間隔のポーリング +
+    in-flight ガード。動くのは「シート側の選択が変わった瞬間」だけで、
+    別ページの行が選ばれたらそのページへ移動する。表示との食い違いで
+    判断すると、ページを送っただけで選択中の行へ引き戻されてしまう。
+    変化が 60 秒無ければ 1.5 秒間隔に落として実行時間を節約する
+  - ページデータと画像は前後ページを先読みしてキャッシュする
+    （サーバー側も Cache.gs でキャッシュするため2回目以降は即時）
+-->
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    * { box-sizing: border-box; margin: 0; }
+    html, body { height: 100%; font-family: sans-serif; }
+    body { display: flex; flex-direction: column; background: #2b2b2b; }
+
+    #toolbar {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 12px; background: #1e1e1e; color: #eee;
+      flex: 0 0 auto;
+    }
+    #toolbar button {
+      padding: 4px 12px; border: 1px solid #555; border-radius: 4px;
+      background: #3a3a3a; color: #eee; cursor: pointer; font-size: 13px;
+    }
+    #toolbar button:disabled { opacity: 0.4; cursor: default; }
+    #pageSelect {
+      min-width: 130px; max-width: 220px; padding: 4px 6px;
+      border: 1px solid #555; border-radius: 4px;
+      background: #3a3a3a; color: #eee; font-size: 12px; cursor: pointer;
+    }
+    #sizeSelect {
+      padding: 4px 6px; border: 1px solid #555; border-radius: 4px;
+      background: #3a3a3a; color: #eee; font-size: 12px; cursor: pointer;
+    }
+    #status { margin-left: auto; font-size: 12px; color: #9ad; }
+
+    #modebar {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 12px; background: #252525; color: #eee;
+      flex: 0 0 auto; font-size: 13px;
+    }
+    #modebar .tab {
+      padding: 4px 14px; border: 1px solid #555; border-radius: 4px 4px 0 0;
+      background: #333; color: #bbb; cursor: pointer; font-size: 13px;
+    }
+    #modebar .tab.active { background: #1e90ff; color: #fff; border-color: #1e90ff; }
+    #modebar .tab:disabled { opacity: 0.35; cursor: default; }
+    #modebar button:not(.tab) {
+      padding: 3px 10px; border: 1px solid #555; border-radius: 4px;
+      background: #3a3a3a; color: #eee; cursor: pointer; font-size: 12px;
+    }
+    #modebar button:not(.tab):disabled { opacity: 0.4; cursor: default; }
+    #modebar .hint { color: #999; font-size: 12px; }
+    #sceneLabel {
+      padding: 2px 10px; border-radius: 10px; background: #444; font-weight: bold;
+    }
+
+    #stage {
+      flex: 1 1 auto; overflow: hidden; position: relative;
+      display: flex; align-items: center; justify-content: center;
+      cursor: grab;
+    }
+    #stage.panning { cursor: grabbing; }
+    /* 大きさは fitCanvasToStage() が JS で設定する。
+       画像とオーバーレイが必ず同じ矩形になるよう、両者を #canvas に
+       ぴったり追従させる（CSS だけでは縦横比を保った fit ができず、
+       画像の描画領域とオーバーレイがずれる） */
+    #canvas { position: relative; transform-origin: center center; }
+    #pageImg { display: block; width: 100%; height: 100%; user-select: none;
+               -webkit-user-drag: none; background: #fff; }
+    #overlay {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+    }
+    #overlay rect {
+      fill: rgba(30, 144, 255, 0.06);
+      stroke: #1e90ff; stroke-width: 3px;
+      vector-effect: non-scaling-stroke;
+      cursor: pointer;
+      transition: fill 0.1s;
+    }
+    #overlay rect:hover { fill: rgba(30, 144, 255, 0.18); }
+    #overlay rect.selected {
+      stroke: #ff9800; stroke-width: 4px;
+      fill: rgba(255, 152, 0, 0.15);
+    }
+    /* 閲覧モードは conf に枠色を連動させる（緑 / 黄 / 赤）。
+       conf の無い人手追加コマは青のまま（警告ではないため） */
+    #overlay rect.conf-high { stroke: #2e7d32; fill: rgba(46, 125, 50, 0.06); }
+    #overlay rect.conf-mid { stroke: #f9a825; fill: rgba(249, 168, 37, 0.08); }
+    #overlay rect.conf-low { stroke: #d32f2f; fill: rgba(211, 47, 47, 0.10); }
+    #overlay text.conf-high { stroke: #2e7d32; }
+    #overlay text.conf-mid { stroke: #f9a825; }
+    #overlay text.conf-low { stroke: #d32f2f; }
+
+    #overlay rect.unassigned { stroke: #9e9e9e; }
+    #overlay rect.assigned { stroke: #2e7d32; fill: rgba(46, 125, 50, 0.12); }
+    #overlay rect.newPanel { stroke-dasharray: 8 4; }
+    #overlay rect.creating {
+      stroke: #00bcd4; stroke-dasharray: 4 4; fill: rgba(0, 188, 212, 0.1);
+      pointer-events: none;
+    }
+    #overlay rect.handle {
+      fill: #ff9800; stroke: #fff; stroke-width: 2px; stroke-dasharray: none;
+      cursor: pointer; touch-action: none;
+    }
+    /* 選択中のコマは内側ドラッグで移動できる */
+    #overlay rect.selected { cursor: move; }
+    #overlay text {
+      fill: #fff; paint-order: stroke; stroke: #1e90ff; stroke-width: 4px;
+      font-weight: bold; pointer-events: none;
+    }
+    #overlay text.selected { stroke: #ff9800; }
+
+    /* ページ被覆率の警告。シートの行構成・並び順には一切影響させない */
+    #coverageWarning {
+      flex: 0 0 auto; padding: 6px 12px; background: #7f4a00; color: #ffe0b2;
+      font-size: 12px; font-weight: bold; text-align: center;
+    }
+
+    #footer {
+      flex: 0 0 auto; padding: 6px 12px; background: #1e1e1e;
+      color: #bbb; font-size: 12px; text-align: center;
+      position: relative;
+    }
+
+    /* ダイアログ自体のリサイズ用のつまみ。
+       google.script.host.setWidth/setHeight でダイアログ枠を変える */
+    #resizeGrip {
+      position: absolute; right: 0; bottom: 0; width: 20px; height: 20px;
+      cursor: nwse-resize; touch-action: none;
+      background: linear-gradient(135deg, transparent 50%, #888 50%, #888 60%,
+                  transparent 60%, transparent 72%, #888 72%, #888 82%, transparent 82%);
+    }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <button id="prevBtn">◀ 前</button>
+    <select id="pageSelect" title="ページを選んで移動">
+      <option value="">-</option>
+    </select>
+    <button id="nextBtn">次 ▶</button>
+    <button id="zoomOutBtn">−</button>
+    <button id="zoomResetBtn">100%</button>
+    <button id="zoomInBtn">＋</button>
+    <select id="sizeSelect" title="ビューワーの大きさ（選ぶとその大きさで開き直します）">
+      <option value="">大きさ…</option>
+      <option value="1000x700">小 1000×700</option>
+      <option value="1400x900">中 1400×900</option>
+      <option value="1800x1100">大 1800×1100</option>
+      <option value="max">画面いっぱい</option>
+    </select>
+    <span id="status">読み込み中…</span>
+  </div>
+  <div id="modebar">
+    <button class="tab active" data-mode="view">閲覧</button>
+    <button class="tab" data-mode="order">順序</button>
+    <button class="tab" data-mode="scene">シーン</button>
+    <button class="tab" data-mode="edit">編集</button>
+    <span id="orderControls" hidden>
+      <span class="hint">コマを読み順にクリック</span>
+      <button id="orderResetBtn">リセット</button>
+      <button id="orderSaveBtn" disabled>確定</button>
+    </span>
+    <span id="sceneControls" hidden>
+      <span class="hint">クリックで現在のシーンへ追加</span>
+      <span id="sceneLabel">シーン 1</span>
+      <button id="sceneNextBtn">次のシーンへ</button>
+      <button id="sceneResetBtn">リセット</button>
+      <button id="sceneSaveBtn">確定</button>
+    </span>
+    <span id="editControls" hidden>
+      <span class="hint">空白ドラッグで追加 / 選択して枠内ドラッグで移動・ハンドルでリサイズ</span>
+      <button id="editDeleteBtn" disabled title="Delete / Backspace キーでも削除できます">削除</button>
+      <button id="editUndoBtn" disabled title="Ctrl+Z / Cmd+Z">元に戻す</button>
+      <button id="editCancelBtn">取消</button>
+      <button id="editSaveBtn">保存</button>
+    </span>
+  </div>
+  <div id="coverageWarning" hidden></div>
+  <div id="stage">
+    <div id="canvas">
+      <img id="pageImg" alt="">
+      <svg id="overlay" xmlns="http://www.w3.org/2000/svg"></svg>
+    </div>
+  </div>
+  <div id="footer">ブラックジャックによろしく　佐藤秀峰（出典: 電書バト https://densho810.com/free/）<div
+    id="resizeGrip" title="ドラッグでビューワーの大きさを変更（次回も維持されます）"></div></div>
+
+  <?!= include('editgeom'); ?>
+  <?!= include('quality'); ?>
+  <script>
+    // ダイアログを開いたときの実サイズ。リサイズの基準に使う
+    // （window.outerWidth はダイアログ枠を含まずズレるため）
+    var INITIAL_VIEWER_SIZE = <?!= JSON.stringify(getViewerSize()); ?>;
+  </script>
+  <script>
+    'use strict';
+
+    // ---- サーバー呼び出しの Promise ラッパー ----
+    function serverCall(fnName) {
+      var args = Array.prototype.slice.call(arguments, 1);
+      return new Promise(function (resolve, reject) {
+        var runner = google.script.run
+          .withSuccessHandler(resolve)
+          .withFailureHandler(reject);
+        runner[fnName].apply(runner, args);
+      });
+    }
+
+    // ---- 状態 ----
+    var state = {
+      pageList: [],
+      work: '',               // 表示中の作品
+      pageIndex: -1,
+      data: null,             // getViewerData の結果
+      selectedPanelId: null,
+      prevFocusedPanelId: null,  // シート側でハイライト中の panel_id
+      focusInFlight: false,
+      pendingFocusId: null,
+      lastClickAt: 0,
+      pollInFlight: false,
+      lastSelectionChangeAt: 0,   // シート側の選択が最後に動いた時刻
+      // 直前にシート側で選ばれていた panel_id。undefined は未観測。
+      // 「変わった瞬間」を捉えるために、表示中の選択とは別に持つ
+      lastSheetPanelId: undefined,
+      pendingSelectPanelId: null, // ページ移動後に選択するコマ
+      imageCache: {},         // page -> dataURI / 'none' / null(取得中)
+      dataCache: {},          // page -> getViewerData の結果 / null(取得中)
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      // モード（クリックの意味はモードで排他。閲覧=行遷移 / 順序=採番 / シーン=割当）
+      mode: 'view',           // 'view' | 'order' | 'scene'
+      orderAssign: {},        // panelId -> 新しい読み順（クライアント側で保持）
+      orderCounter: 1,
+      sceneAssign: {},        // panelId -> シーン番号
+      currentScene: 1,
+      dirty: false,           // 未確定の変更があるか
+      saving: false,
+      // 編集モード（Day 5a: 追加・削除）
+      editPanels: [],         // [{panelId, bbox, koma, deleted, isNew}]
+      editSelectedId: null,
+      undoStack: [],          // editPanels のスナップショット（深さ UNDO_DEPTH）
+      creating: null,         // ドラッグ作成中 {start:{x,y}, rectEl}
+      transform: null         // 移動・リサイズ中（Day 5b）
+    };
+
+    var UNDO_DEPTH = 20;
+
+    // シート側の選択監視。行を選んだらすぐ移りたいので短くするが、
+    // 変化が無い間は間隔を空けて GAS の実行時間を節約する
+    var POLL_ACTIVE_MS = 400;
+    var POLL_IDLE_MS = 1500;
+    var POLL_ACTIVE_WINDOW_MS = 60 * 1000;
+    // ビューワー上でコマをクリックした直後は、こちらが動かした選択を
+    // 読み返すだけなので少しだけ待つ
+    var CLICK_SUPPRESS_MS = 700;
+
+    // シーンの枠色パレット（シーン番号 % 8 で循環）
+    var SCENE_COLORS = [
+      '#e6194b', '#3cb44b', '#ff9800', '#4363d8',
+      '#911eb4', '#00897b', '#f032e6', '#795548'
+    ];
+
+    // ---- 初期化 ----
+    document.getElementById('prevBtn').onclick = function () { movePage(-1); };
+    document.getElementById('nextBtn').onclick = function () { movePage(1); };
+    document.getElementById('zoomInBtn').onclick = function () { setZoom(state.zoom * 1.25); };
+    document.getElementById('zoomOutBtn').onclick = function () { setZoom(state.zoom / 1.25); };
+    document.getElementById('zoomResetBtn').onclick = function () {
+      state.panX = 0; state.panY = 0; setZoom(1);
+    };
+    setupPan();
+    setupModeBar();
+    setupResizeGrip();
+    setupSizeSelect();
+    window.addEventListener('resize', fitCanvasToStage);
+
+    serverCall('getViewerBootstrap').then(function (bootstrap) {
+      state.pageList = bootstrap.pages;
+      state.work = bootstrap.work || '';
+      if (state.pageList.length === 0) {
+        setStatus(
+          (state.work ? state.work + ' の' : '') +
+          'データがありません。メニュー「コマ検出を実行」を実行してください'
+        );
+        return;
+      }
+      buildPageSelect();
+      loadPageByIndex(0);
+      scheduleSelectionPoll();
+    }).catch(function (error) {
+      setStatus('初期化エラー: ' + error.message);
+    });
+
+    // ---- ページ表示 ----
+    function movePage(delta) {
+      var next = state.pageIndex + delta;
+      if (next < 0 || next >= state.pageList.length) return;
+      if (!confirmDiscardIfDirty()) return;
+      loadPageByIndex(next);
+    }
+
+    function confirmDiscardIfDirty() {
+      if (!state.dirty) return true;
+      var ok = confirm('未確定の変更があります。破棄して移動しますか？');
+      if (ok) state.dirty = false;
+      return ok;
+    }
+
+    /**
+     * 表示中のページ（{volume, page}）。複数巻を取り込めるので、
+     * ページ番号だけでは行き先が定まらない。
+     */
+    function currentPage() {
+      return state.pageList[state.pageIndex] || { work: '', volume: '', page: 0 };
+    }
+
+    /**
+     * ページのキャッシュキー。
+     * 作品・巻をまたぐとページ番号が重なるので3つ揃えて鍵にする。
+     */
+    function pageKeyOf(entry) {
+      return entry.work + '\u0000' + entry.volume + '\u0000' + entry.page;
+    }
+
+    function loadPageByIndex(index) {
+      state.pageIndex = index;
+      var entry = state.pageList[index];
+      var key = pageKeyOf(entry);
+      updateToolbar();
+
+      // 先読み済みならサーバーを待たずに即描画する
+      var cached = state.dataCache[key];
+      if (cached) {
+        applyPageData(entry, cached, index);
+        return;
+      }
+
+      setStatus('ページ ' + entry.page + ' を読み込み中…');
+      serverCall('getViewerData', entry.work, entry.volume, entry.page).then(function (data) {
+        state.dataCache[key] = data;
+        if (pageKeyOf(currentPage()) !== key) return; // 追い越し防止
+        applyPageData(entry, data, index);
+      }).catch(function (error) {
+        setStatus('読み込みエラー: ' + error.message);
+      });
+    }
+
+    /**
+     * 現在のページを読み直す（保存直後など、内容が変わったとき用）。
+     * 先読みキャッシュは古くなっているので捨てる。
+     */
+    function reloadCurrentPage() {
+      state.dataCache = {};
+      loadPageByIndex(state.pageIndex);
+    }
+
+    /** 取得済みのページデータを画面に反映する。 */
+    function applyPageData(entry, data, index) {
+      state.data = data;
+      state.selectedPanelId = null;
+      resetModeState();
+      renderOverlay();
+      renderCoverageWarning();
+      applyPendingSelection(data);
+      setStatus(data.panels.length + ' コマ');
+      loadImage(entry);
+      // 前後のページを先読みしてページ送りの待ちを消す
+      prefetchPage(index + 1);
+      prefetchPage(index + 2);
+      prefetchPage(index - 1);
+    }
+
+    function loadImage(entry) {
+      var img = document.getElementById('pageImg');
+      var key = pageKeyOf(entry);
+      var cached = state.imageCache[key];
+      if (cached) {   // null は先読み中なので取得を待つ
+        applyImage(img, cached);
+        return;
+      }
+      applyImage(img, 'none'); // まずプレースホルダ
+      if (cached === null) {
+        // 先読みが走っているので、その完了を待って差し替える
+        waitForPrefetchedImage_(img, key);
+        return;
+      }
+      serverCall('getPageImage', entry.work, entry.volume, entry.page).then(function (dataUri) {
+        state.imageCache[key] = dataUri || 'none';
+        if (pageKeyOf(currentPage()) === key) {
+          applyImage(img, state.imageCache[key]);
+        }
+      }).catch(function () {
+        state.imageCache[key] = 'none';
+      });
+    }
+
+    /**
+     * 先読み中の画像の到着を待って表示に差し替える。
+     * @param {HTMLImageElement} img 表示先
+     * @param {number} page 対象ページ
+     * @private
+     */
+    function waitForPrefetchedImage_(img, key) {
+      var timer = setInterval(function () {
+        var cached = state.imageCache[key];
+        if (!cached) return;               // まだ到着していない
+        clearInterval(timer);
+        if (pageKeyOf(currentPage()) === key) applyImage(img, cached);
+      }, 150);
+      // 取り逃しても止まらないよう、一定時間で待つのをやめる
+      setTimeout(function () { clearInterval(timer); }, 15000);
+    }
+
+    /**
+     * 指定インデックスのページを先読みする（画像とコマデータの両方）。
+     * サーバー側もキャッシュするため、2回目以降の表示は即時になる。
+     */
+    function prefetchPage(index) {
+      if (index < 0 || index >= state.pageList.length) return;
+      var entry = state.pageList[index];
+      var key = pageKeyOf(entry);
+
+      if (state.imageCache[key] === undefined) {
+        state.imageCache[key] = null;  // 多重リクエストを防ぐ
+        serverCall('getPageImage', entry.work, entry.volume, entry.page).then(function (dataUri) {
+          state.imageCache[key] = dataUri || 'none';
+        }).catch(function () {
+          state.imageCache[key] = 'none';
+        });
+      }
+      if (state.dataCache[key] === undefined) {
+        state.dataCache[key] = null;
+        serverCall('getViewerData', entry.work, entry.volume, entry.page).then(function (data) {
+          state.dataCache[key] = data;
+        }).catch(function () {
+          delete state.dataCache[key];
+        });
+      }
+    }
+
+    function applyImage(img, dataUri) {
+      if (dataUri && dataUri !== 'none') {
+        img.src = dataUri;
+        return;
+      }
+      // 画像なし: ページ縦横比の白プレースホルダを生成する
+      var width = (state.data && state.data.width) || 1200;
+      var height = (state.data && state.data.height) || 1700;
+      var canvas = document.createElement('canvas');
+      canvas.width = width; canvas.height = height;
+      var context = canvas.getContext('2d');
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, width, height);
+      context.fillStyle = '#bbbbbb';
+      context.textAlign = 'center';
+      context.font = (width / 20) + 'px sans-serif';
+      context.fillText('画像なし', width / 2, height / 2 - width / 24);
+      // 原因と対処が分からないと直しようがないので案内を出す
+      context.font = (width / 34) + 'px sans-serif';
+      context.fillText(
+        'メニュー「コマ注釈 → ページ画像を取り込む」で取得できます',
+        width / 2, height / 2 + width / 24
+      );
+      img.src = canvas.toDataURL();
+    }
+
+    /**
+     * 被覆率が低いページに検出漏れの警告を表示する。
+     * conf では検出漏れを捉えられない（行が生成されない）ため、
+     * ページ単位の指標であるここで知らせる（実装計画 §1.4）。
+     */
+    function renderCoverageWarning() {
+      var banner = document.getElementById('coverageWarning');
+      var text = state.data ? coverageWarningText(state.data.coverage) : null;
+      banner.textContent = text || '';
+      banner.hidden = text === null;
+    }
+
+    /**
+     * ページの縦横比を保ったまま表示領域に収まる大きさを #canvas に与える。
+     * 画像とオーバーレイは #canvas に 100% で追従するため、これだけで
+     * 両者の矩形が一致する。ダイアログのリサイズ時にも呼ぶ。
+     */
+    function fitCanvasToStage() {
+      if (!state.data) return;
+      var stage = document.getElementById('stage');
+      var canvas = document.getElementById('canvas');
+      var width = state.data.width || 1200;
+      var height = state.data.height || 1700;
+      var scale = Math.min(stage.clientWidth / width, stage.clientHeight / height);
+      if (!(scale > 0)) return;
+      canvas.style.width = (width * scale) + 'px';
+      canvas.style.height = (height * scale) + 'px';
+    }
+
+    function renderOverlay() {
+      var overlay = document.getElementById('overlay');
+      var data = state.data;
+      var width = data.width || 1200;
+      var height = data.height || 1700;
+      fitCanvasToStage();
+      overlay.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+      overlay.innerHTML = '';
+
+      // 編集モードはクライアント側の作業コピーを描画する（論理削除は非表示）
+      var panels = state.mode === 'edit'
+        ? state.editPanels.filter(function (panel) { return !panel.deleted; })
+        : data.panels;
+
+      panels.forEach(function (panel) {
+        var x = panel.bbox[0] * width;
+        var y = panel.bbox[1] * height;
+        var w = panel.bbox[2] * width;
+        var h = panel.bbox[3] * height;
+
+        var rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        rect.setAttribute('x', x);
+        rect.setAttribute('y', y);
+        rect.setAttribute('width', w);
+        rect.setAttribute('height', h);
+        rect.dataset.panelId = panel.panelId;
+        rect.addEventListener('click', function () { onPanelClick(panel.panelId); });
+        overlay.appendChild(rect);
+
+        var label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        label.setAttribute('x', x + width * 0.012);
+        label.setAttribute('y', y + width * 0.038);
+        label.setAttribute('font-size', width * 0.032);
+        label.dataset.panelId = panel.panelId;
+        overlay.appendChild(label);
+
+        styleForMode(rect, label, panel);
+
+        if (state.mode === 'edit') {
+          rect.addEventListener('pointerdown', function (event) {
+            // 選択済みのコマだけ内側ドラッグで移動できる。
+            // 未選択ならここでは何もせず、click で選択させる
+            if (panel.panelId !== state.editSelectedId) return;
+            event.stopPropagation();
+            beginMove(event, panel.panelId);
+          });
+        }
+      });
+      if (state.mode === 'edit') renderResizeHandles(overlay, width, height);
+      if (state.mode === 'view') applySelectionClass();
+    }
+
+    /**
+     * 選択中のコマに8方向のリサイズハンドルを描く（編集モードのみ）。
+     * ハンドルはズームしても見た目の大きさが変わらないよう zoom で割る。
+     */
+    function renderResizeHandles(overlay, width, height) {
+      if (!state.editSelectedId) return;
+      var panel = findEditPanel(state.editSelectedId);
+      if (!panel || panel.deleted) return;
+
+      var size = (width * 0.018) / state.zoom;
+      handlePositions(panel.bbox).forEach(function (position) {
+        var handle = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        handle.setAttribute('x', position.x * width - size / 2);
+        handle.setAttribute('y', position.y * height - size / 2);
+        handle.setAttribute('width', size);
+        handle.setAttribute('height', size);
+        handle.classList.add('handle');
+        handle.dataset.handle = position.handle;
+        handle.addEventListener('pointerdown', function (event) {
+          event.stopPropagation();   // パン・新規作成と衝突させない
+          beginResize(event, position.handle);
+        });
+        overlay.appendChild(handle);
+      });
+    }
+
+    function findEditPanel(panelId) {
+      return state.editPanels.filter(function (panel) {
+        return panel.panelId === panelId;
+      })[0];
+    }
+
+    /**
+     * モードに応じて枠と番号ラベルの見た目を切り替える。
+     * 閲覧: コマ番号 / 順序: 採番済みの新しい読み順 / シーン: シーン番号+同色枠
+     */
+    function styleForMode(rect, label, panel) {
+      if (state.mode === 'edit') {
+        label.textContent = panel.isNew ? '新' : panel.koma;
+        if (panel.isNew) rect.classList.add('newPanel');
+        rect.classList.toggle('selected', panel.panelId === state.editSelectedId);
+        label.classList.toggle('selected', panel.panelId === state.editSelectedId);
+        return;
+      }
+      if (state.mode === 'order') {
+        var assigned = state.orderAssign[panel.panelId];
+        label.textContent = assigned !== undefined ? assigned : '?';
+        rect.classList.add(assigned !== undefined ? 'assigned' : 'unassigned');
+        return;
+      }
+      if (state.mode === 'scene') {
+        var scene = state.sceneAssign[panel.panelId];
+        label.textContent = scene !== undefined && scene !== '' ? 'S' + scene : '?';
+        if (scene !== undefined && scene !== '') {
+          var color = sceneColor(scene);
+          rect.style.stroke = color;
+          rect.style.fill = hexToRgba(color, 0.13);
+          label.style.stroke = color;
+        } else {
+          rect.classList.add('unassigned');
+        }
+        return;
+      }
+      // 閲覧モードは conf に枠色を連動させる（品質警告 / Day 6）
+      label.textContent = panel.koma;
+      var level = confColorLevel(panel.conf);
+      if (level !== 'none') {
+        rect.classList.add('conf-' + level);
+        label.classList.add('conf-' + level);
+      }
+    }
+
+    function sceneColor(scene) {
+      var index = (parseInt(scene, 10) || 0) - 1;
+      if (index < 0) index = 0;
+      return SCENE_COLORS[index % SCENE_COLORS.length];
+    }
+
+    function hexToRgba(hex, alpha) {
+      var r = parseInt(hex.slice(1, 3), 16);
+      var g = parseInt(hex.slice(3, 5), 16);
+      var b = parseInt(hex.slice(5, 7), 16);
+      return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+    }
+
+    // ---- クリックのルーティング（モードで排他） ----
+    function onPanelClick(panelId) {
+      if (state.mode === 'edit') {
+        // 編集モードのクリックは選択（行遷移とは衝突させない）
+        state.editSelectedId = state.editSelectedId === panelId ? null : panelId;
+        renderOverlay();
+        updateModeControls();  // 削除ボタンの有効・無効を選択状態に追従させる
+        return;
+      }
+      if (state.mode === 'order') { onPanelClickOrderMode(panelId); return; }
+      if (state.mode === 'scene') { onPanelClickSceneMode(panelId); return; }
+      // 閲覧モード: 行遷移（楽観的UI + fire-and-forget）
+      state.lastClickAt = Date.now();
+      state.selectedPanelId = panelId;
+      // こちらがシート側を動かすので、それを「変化」と受け取らない
+      state.lastSheetPanelId = panelId;
+      applySelectionClass();   // まずビューワー側を即時強調
+      requestFocus(panelId);   // シート側は裏で
+    }
+
+    // ---- 順序モード（サーバー往復なし。確定でのみ保存） ----
+    function onPanelClickOrderMode(panelId) {
+      if (state.orderAssign[panelId] !== undefined) return; // 採番済みは無視
+      state.orderAssign[panelId] = state.orderCounter++;
+      state.dirty = true;
+      renderOverlay();
+      updateModeControls();
+    }
+
+    // ---- シーン割り当てモード ----
+    function onPanelClickSceneMode(panelId) {
+      state.sceneAssign[panelId] = state.currentScene;
+      state.dirty = true;
+      renderOverlay();
+    }
+
+    function requestFocus(panelId) {
+      if (state.focusInFlight) {
+        state.pendingFocusId = panelId; // 連打時は最後だけ送る
+        return;
+      }
+      state.focusInFlight = true;
+      serverCall('focusRow', panelId, state.prevFocusedPanelId)
+        .then(function (focusedId) {
+          state.prevFocusedPanelId = focusedId;
+        })
+        .catch(function (error) {
+          setStatus('行フォーカス失敗: ' + error.message);
+        })
+        .then(function () {
+          state.focusInFlight = false;
+          if (state.pendingFocusId && state.pendingFocusId !== state.prevFocusedPanelId) {
+            var next = state.pendingFocusId;
+            state.pendingFocusId = null;
+            requestFocus(next);
+          } else {
+            state.pendingFocusId = null;
+          }
+        });
+    }
+
+    // ---- モード切替とコントロール ----
+    function setupModeBar() {
+      Array.prototype.forEach.call(
+        document.querySelectorAll('#modebar .tab'),
+        function (tab) {
+          if (tab.disabled) return;
+          tab.addEventListener('click', function () { setMode(tab.dataset.mode); });
+        }
+      );
+      document.getElementById('orderResetBtn').onclick = resetOrderAssign;
+      document.getElementById('orderSaveBtn').onclick = saveOrderAssign;
+      document.getElementById('sceneNextBtn').onclick = function () {
+        state.currentScene += 1;
+        updateModeControls();
+      };
+      document.getElementById('sceneResetBtn').onclick = resetSceneAssign;
+      document.getElementById('sceneSaveBtn').onclick = saveSceneAssign;
+      document.getElementById('editDeleteBtn').onclick = deleteSelectedPanel;
+      document.getElementById('editUndoBtn').onclick = undoEdit;
+      document.getElementById('editCancelBtn').onclick = cancelEdits;
+      document.getElementById('editSaveBtn').onclick = saveEditsToSheet;
+      document.addEventListener('keydown', onEditKeyDown);
+    }
+
+    function setMode(mode) {
+      if (mode === state.mode) return;
+      if (!confirmDiscardIfDirty()) return;
+      state.mode = mode;
+      Array.prototype.forEach.call(
+        document.querySelectorAll('#modebar .tab'),
+        function (tab) { tab.classList.toggle('active', tab.dataset.mode === mode); }
+      );
+      document.getElementById('orderControls').hidden = mode !== 'order';
+      document.getElementById('sceneControls').hidden = mode !== 'scene';
+      document.getElementById('editControls').hidden = mode !== 'edit';
+      resetModeState();
+      renderOverlay();
+    }
+
+    /** ページ読込・モード切替時にモードの作業状態を初期化する。 */
+    function resetModeState() {
+      state.dirty = false;
+      state.orderAssign = {};
+      state.orderCounter = 1;
+      state.sceneAssign = {};
+      state.editSelectedId = null;
+      state.undoStack = [];
+      state.creating = null;
+      state.transform = null;
+      state.editPanels = state.data
+        ? state.data.panels.map(function (panel) {
+            return {
+              panelId: panel.panelId,
+              bbox: panel.bbox.slice(),
+              koma: panel.koma,
+              deleted: false,
+              isNew: false
+            };
+          })
+        : [];
+      if (state.data) {
+        // シーンは既存の割当を初期値として引き継ぐ
+        var maxScene = 0;
+        state.data.panels.forEach(function (panel) {
+          if (panel.scene !== '') {
+            state.sceneAssign[panel.panelId] = panel.scene;
+            var numeric = parseInt(panel.scene, 10);
+            if (!isNaN(numeric)) maxScene = Math.max(maxScene, numeric);
+          }
+        });
+        state.currentScene = maxScene > 0 ? maxScene : 1;
+      }
+      updateModeControls();
+    }
+
+    function updateModeControls() {
+      var total = state.data ? state.data.panels.length : 0;
+      var assigned = Object.keys(state.orderAssign).length;
+      var saveBtn = document.getElementById('orderSaveBtn');
+      saveBtn.disabled = state.saving || total === 0 || assigned !== total;
+      saveBtn.textContent = '確定 (' + assigned + '/' + total + ')';
+      document.getElementById('sceneLabel').textContent = 'シーン ' + state.currentScene;
+      document.getElementById('sceneSaveBtn').disabled = state.saving;
+      document.getElementById('editDeleteBtn').disabled =
+        state.saving || state.editSelectedId === null;
+      document.getElementById('editUndoBtn').disabled = state.undoStack.length === 0;
+      document.getElementById('editSaveBtn').disabled = state.saving || !state.dirty;
+    }
+
+    function resetOrderAssign() {
+      state.orderAssign = {};
+      state.orderCounter = 1;
+      state.dirty = false;
+      renderOverlay();
+      updateModeControls();
+    }
+
+    function resetSceneAssign() {
+      resetModeState();
+      renderOverlay();
+    }
+
+    function saveOrderAssign() {
+      if (state.saving) return;
+      state.saving = true;
+      updateModeControls();
+      setStatus('読み順を保存中…');
+      var entry = currentPage();
+      serverCall('saveOrder', entry.work, entry.volume, entry.page, state.orderAssign).then(function (result) {
+        state.saving = false;
+        state.dirty = false;
+        setStatus(result.updated + ' コマの読み順を確定しました');
+        reloadCurrentPage();  // 保存で内容が変わるため先読みキャッシュを捨てて読み直す
+      }).catch(function (error) {
+        state.saving = false;
+        updateModeControls();
+        setStatus('保存失敗: ' + error.message);
+      });
+    }
+
+    function saveSceneAssign() {
+      if (state.saving) return;
+      state.saving = true;
+      updateModeControls();
+      setStatus('シーンを保存中…');
+      var entry = currentPage();
+      serverCall('saveScenes', entry.work, entry.volume, entry.page, state.sceneAssign).then(function (result) {
+        state.saving = false;
+        state.dirty = false;
+        setStatus(result.updated + ' コマのシーンを確定しました');
+        reloadCurrentPage();
+      }).catch(function (error) {
+        state.saving = false;
+        updateModeControls();
+        setStatus('保存失敗: ' + error.message);
+      });
+    }
+
+    // ---- 編集モード（追加・削除・移動・リサイズ。編集中はサーバーを呼ばない） ----
+
+    /**
+     * Undo スタックにスナップショットを積む。
+     * @param {Array=} snapshot 積むスナップショット。省略時は現在の状態
+     */
+    function pushUndo(snapshot) {
+      state.undoStack.push(snapshot || snapshotEditPanels());
+      if (state.undoStack.length > UNDO_DEPTH) state.undoStack.shift();
+      updateModeControls();
+    }
+
+    function snapshotEditPanels() {
+      return JSON.parse(JSON.stringify(state.editPanels));
+    }
+
+    function undoEdit() {
+      if (state.undoStack.length === 0) return;
+      state.editPanels = state.undoStack.pop();
+      state.editSelectedId = null;
+      state.dirty = state.undoStack.length > 0;
+      renderOverlay();
+      updateModeControls();
+    }
+
+    function cancelEdits() {
+      if (!confirmDiscardIfDirty()) return;
+      resetModeState();
+      renderOverlay();
+    }
+
+    function onEditKeyDown(event) {
+      if (state.mode !== 'edit') return;
+      // キー判定は editgeom.html の純粋関数に委譲（Mac/Windows 互換）
+      if (isUndoKey(event)) {
+        event.preventDefault();
+        undoEdit();
+        return;
+      }
+      if (event.key === 'Escape' || event.keyCode === 27) {
+        state.editSelectedId = null;
+        renderOverlay();
+        updateModeControls();
+        return;
+      }
+      if (isDeletePanelKey(event) && state.editSelectedId) {
+        // Backspace のブラウザ既定動作（戻る）を抑止する
+        event.preventDefault();
+        deleteSelectedPanel();
+      }
+    }
+
+    function deleteSelectedPanel() {
+      var panel = state.editPanels.find(function (p) {
+        return p.panelId === state.editSelectedId;
+      });
+      if (!panel) return;
+      pushUndo();
+      if (panel.isNew) {
+        // 未保存の新規コマは痕跡を残さず取り除く
+        state.editPanels = state.editPanels.filter(function (p) { return p !== panel; });
+      } else {
+        panel.deleted = true; // 既存コマは論理削除（行は残る）
+      }
+      state.editSelectedId = null;
+      state.dirty = true;
+      renderOverlay();
+      updateModeControls();
+    }
+
+    /** 空白ドラッグによる新規コマ作成の開始。 */
+    function beginCreate(event) {
+      var overlay = document.getElementById('overlay');
+      var bounds = overlay.getBoundingClientRect();
+      var start = clientToNorm(event.clientX, event.clientY, bounds);
+
+      var rectEl = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      rectEl.classList.add('creating');
+      overlay.appendChild(rectEl);
+      state.creating = { start: start, rectEl: rectEl, bounds: bounds };
+    }
+
+    function updateCreate(event) {
+      if (!state.creating) return;
+      var current = clientToNorm(
+        event.clientX, event.clientY, state.creating.bounds
+      );
+      var bbox = normRectFromDrag(
+        state.creating.start.x, state.creating.start.y, current.x, current.y
+      );
+      var width = state.data.width || 1200;
+      var height = state.data.height || 1700;
+      state.creating.rectEl.setAttribute('x', bbox[0] * width);
+      state.creating.rectEl.setAttribute('y', bbox[1] * height);
+      state.creating.rectEl.setAttribute('width', bbox[2] * width);
+      state.creating.rectEl.setAttribute('height', bbox[3] * height);
+      state.creating.bbox = bbox;
+    }
+
+    function finishCreate() {
+      if (!state.creating) return;
+      var bbox = state.creating.bbox;
+      state.creating.rectEl.remove();
+      state.creating = null;
+      if (!bbox || !isBboxLargeEnough(bbox)) {
+        setStatus('コマが小さすぎます（ドラッグで枠を描いてください）');
+        return;
+      }
+      pushUndo();
+      var page = currentPage().page;
+      var panelId = newClientPanelId(page);
+      state.editPanels.push({
+        panelId: panelId,
+        bbox: bbox,
+        koma: null,
+        deleted: false,
+        isNew: true
+      });
+      state.editSelectedId = panelId;
+      state.dirty = true;
+      renderOverlay();
+      updateModeControls();
+    }
+
+    // ---- 移動・リサイズ（Day 5b） ----
+
+    /** ハンドルのドラッグ開始（リサイズ）。 */
+    function beginResize(event, handle) {
+      beginTransform(event, state.editSelectedId, 'resize', handle);
+    }
+
+    /** 枠の内側のドラッグ開始（移動）。 */
+    function beginMove(event, panelId) {
+      beginTransform(event, panelId, 'move', null);
+    }
+
+    /**
+     * 移動・リサイズの共通開始処理。
+     * ドラッグ前のスナップショットを持っておき、実際に形が変わった場合のみ
+     * Undo スタックへ積む（無変化のドラッグで Undo を汚さない）。
+     */
+    function beginTransform(event, panelId, type, handle) {
+      var panel = findEditPanel(panelId);
+      if (!panel || panel.deleted) return;
+
+      var overlay = document.getElementById('overlay');
+      var bounds = overlay.getBoundingClientRect();
+      state.transform = {
+        type: type,
+        handle: handle,
+        panelId: panelId,
+        startBbox: panel.bbox.slice(),
+        startPointer: clientToNorm(event.clientX, event.clientY, bounds),
+        snapshot: snapshotEditPanels(),
+        bounds: bounds,
+        changed: false
+      };
+      document.getElementById('stage').setPointerCapture(event.pointerId);
+    }
+
+    function updateTransform(event) {
+      var transform = state.transform;
+      var panel = findEditPanel(transform.panelId);
+      if (!panel) return;
+
+      var pointer = clientToNorm(event.clientX, event.clientY, transform.bounds);
+      if (transform.type === 'resize') {
+        panel.bbox = resizeBbox(
+          transform.startBbox, transform.handle, pointer.x, pointer.y
+        );
+      } else {
+        panel.bbox = moveBbox(
+          transform.startBbox,
+          pointer.x - transform.startPointer.x,
+          pointer.y - transform.startPointer.y
+        );
+      }
+
+      if (!bboxEquals(panel.bbox, transform.startBbox)) transform.changed = true;
+      renderOverlay();
+    }
+
+    function finishTransform() {
+      var transform = state.transform;
+      state.transform = null;
+      if (transform.changed) {
+        pushUndo(transform.snapshot);
+        state.dirty = true;
+      }
+      updateModeControls();
+    }
+
+    function bboxEquals(a, b) {
+      for (var i = 0; i < 4; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+
+    function saveEditsToSheet() {
+      if (state.saving || !state.dirty) return;
+      var edits = state.editPanels.map(function (panel) {
+        return { panelId: panel.panelId, bbox: panel.bbox, deleted: panel.deleted };
+      });
+      state.saving = true;
+      updateModeControls();
+      setStatus('編集を保存中…');
+      var entry = currentPage();
+      serverCall('saveEdits', entry.work, entry.volume, entry.page, edits).then(function (result) {
+        state.saving = false;
+        state.dirty = false;
+        setStatus(
+          '保存しました（追加 ' + result.added + ' / 削除 ' + result.removed + '）'
+        );
+        // コマの追加・削除で読み順・シーンがずれる（実装計画 §5-4 ⑥）
+        var goOrder = (result.added > 0 || result.removed > 0) && confirm(
+          '保存しました。コマの追加・削除により読み順とシーンが\n' +
+          'ずれている可能性があります。順序モードで確認しますか？'
+        );
+        if (goOrder) switchTabHighlight_('order');
+        reloadCurrentPage();  // 再採番後の状態を読み直す
+      }).catch(function (error) {
+        state.saving = false;
+        updateModeControls();
+        setStatus('保存失敗: ' + error.message);
+      });
+    }
+
+    /** タブの見た目だけを指定モードに合わせる（保存後の遷移用）。 */
+    function switchTabHighlight_(mode) {
+      state.mode = mode;
+      Array.prototype.forEach.call(
+        document.querySelectorAll('#modebar .tab'),
+        function (tab) { tab.classList.toggle('active', tab.dataset.mode === mode); }
+      );
+      document.getElementById('orderControls').hidden = mode !== 'order';
+      document.getElementById('sceneControls').hidden = mode !== 'scene';
+      document.getElementById('editControls').hidden = mode !== 'edit';
+    }
+
+    // ---- ダイアログのリサイズ ----
+
+    /**
+     * 大きさの選択。選んだ大きさで開き直す。
+     *
+     * ドラッグのつまみ（google.script.host.setWidth/setHeight）は
+     * モードレスダイアログでは効かないことがあるため、確実に効く
+     * 手段として開き直しを用意している。
+     */
+    function setupSizeSelect() {
+      var select = document.getElementById('sizeSelect');
+      select.onchange = function () {
+        var value = select.value;
+        select.value = '';
+        if (!value) return;
+
+        var width, height;
+        if (value === 'max') {
+          // ダイアログ枠のぶんを少し引く
+          width = Math.max((window.screen.availWidth || 1600) - 80, 800);
+          height = Math.max((window.screen.availHeight || 1000) - 120, 600);
+        } else {
+          var parts = value.split('x');
+          width = Number(parts[0]);
+          height = Number(parts[1]);
+        }
+
+        setStatus('大きさ ' + width + '×' + height + ' で開き直しています…');
+        serverCall('reopenViewerAt', width, height).catch(function (error) {
+          setStatus('開き直しに失敗しました: ' + error.message);
+        });
+      };
+    }
+
+    /**
+     * 右下のつまみのドラッグでダイアログ自体の大きさを変える。
+     *
+     * google.script.host.setWidth/setHeight がダイアログ枠を変え、
+     * 確定時にサーバーへサイズを保存して次回以降の既定にする。
+     */
+    function setupResizeGrip() {
+      var grip = document.getElementById('resizeGrip');
+      var dragging = false;
+      var startX = 0, startY = 0, baseW = 0, baseH = 0;
+      // 現在のダイアログサイズを自分で持つ（外枠を含むため DOM からは測れない）
+      var currentW = INITIAL_VIEWER_SIZE.width;
+      var currentH = INITIAL_VIEWER_SIZE.height;
+      var lastW = currentW, lastH = currentH;
+
+      grip.addEventListener('pointerdown', function (event) {
+        event.preventDefault();
+        dragging = true;
+        startX = event.screenX; startY = event.screenY;
+        baseW = currentW; baseH = currentH;
+        lastW = baseW; lastH = baseH;
+        grip.setPointerCapture(event.pointerId);
+      });
+
+      grip.addEventListener('pointermove', function (event) {
+        if (!dragging) return;
+        lastW = Math.max(baseW + (event.screenX - startX), 600);
+        lastH = Math.max(baseH + (event.screenY - startY), 400);
+        google.script.host.setWidth(Math.round(lastW));
+        google.script.host.setHeight(Math.round(lastH));
+        fitCanvasToStage();
+      });
+
+      grip.addEventListener('pointerup', function () {
+        if (!dragging) return;
+        dragging = false;
+        currentW = Math.round(lastW);
+        currentH = Math.round(lastH);
+        fitCanvasToStage();
+        // 次回開いたときも同じ大きさで開くよう記憶する
+        serverCall('saveViewerSize', currentW, currentH)
+          .then(function () {
+            setStatus('大きさを保存しました（' + currentW + '×' + currentH + '）');
+          })
+          .catch(function () { /* 記憶できなくても操作は続行できる */ });
+      });
+    }
+
+    // ---- 逆方向同期（シート → ビューワー） ----
+
+    /**
+     * シート側の選択を監視し、変化があればそのコマへ移動する。
+     *
+     * setInterval ではなく毎回 setTimeout で次を予約する。往復が
+     * 間隔より遅いときに呼び出しが積み上がるのを防ぐため。
+     */
+    function scheduleSelectionPoll() {
+      setTimeout(function () {
+        pollSheetSelection(function () { scheduleSelectionPoll(); });
+      }, selectionPollDelay_());
+    }
+
+    /**
+     * 次のポーリングまでの待ち時間。
+     *
+     * 選択が動いている間は短くして即応させ、しばらく変化が無ければ
+     * 長くする。ポーリングは1回ごとに GAS の実行時間を消費するので、
+     * 放置されたビューワーが1日の実行時間上限を食い潰さないようにする。
+     */
+    function selectionPollDelay_() {
+      var idleFor = Date.now() - state.lastSelectionChangeAt;
+      return idleFor < POLL_ACTIVE_WINDOW_MS ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+    }
+
+    function pollSheetSelection(done) {
+      // 閲覧モード以外は、クリックの意味が違うので同期しない
+      var skip = state.mode !== 'view' || state.pollInFlight || !state.data ||
+        state.dirty ||  // 未確定の変更があるのにページを動かさない
+        Date.now() - state.lastClickAt < CLICK_SUPPRESS_MS;
+      if (skip) {
+        done();
+        return;
+      }
+
+      state.pollInFlight = true;
+      serverCall('getSelectedPanel').then(function (selected) {
+        state.pollInFlight = false;
+        var panelId = (selected && selected.panelId) || null;
+
+        // 「シート側の選択が変わった瞬間」だけ動く。ビューワーの表示と
+        // 食い違っているかで判断すると、ページを送っただけで選択中の行の
+        // ページへ引き戻されてしまう
+        if (panelId !== state.lastSheetPanelId) {
+          var isFirstLook = state.lastSheetPanelId === undefined;
+          state.lastSheetPanelId = panelId;
+          state.lastSelectionChangeAt = Date.now();
+          // 開いた時点の選択は「選び直した」わけではないので動かさない
+          if (panelId && !isFirstLook) {
+            jumpToPanel(panelId, selected.work, selected.volume, selected.page);
+          }
+        }
+        done();
+      }).catch(function () {
+        state.pollInFlight = false;
+        done();
+      });
+    }
+
+    /**
+     * 指定のコマを選択状態にする。別ページならそのページへ移動する。
+     * @param {string} panelId 対象のコマ
+     * @param {string} work 対象のコマがある作品
+     * @param {string} volume 対象のコマがある巻
+     * @param {number} page 対象のコマがあるページ
+     */
+    function jumpToPanel(panelId, work, volume, page) {
+      var onThisPage = state.data.panels.some(function (panel) {
+        return panel.panelId === panelId;
+      });
+      if (onThisPage) {
+        state.selectedPanelId = panelId;
+        applySelectionClass();
+        return;
+      }
+
+      // 巻をまたぐとページ番号が重なるので、巻とページの両方で探す
+      var index = -1;
+      for (var i = 0; i < state.pageList.length; i++) {
+        var entry = state.pageList[i];
+        if (entry.page !== page) continue;
+        // シート側が空（列を足す前のデータ）なら、その項目は合致扱いにする
+        var volumeOk = !volume || !entry.volume || entry.volume === volume;
+        var workOk = !work || !entry.work || entry.work === work;
+        if (volumeOk && workOk) {
+          index = i;
+          break;
+        }
+      }
+      if (index < 0) return;  // 取り込まれていないページは移動できない
+      // ページ読み込みは非同期なので、描画後に選択させる
+      state.pendingSelectPanelId = panelId;
+      loadPageByIndex(index);
+    }
+
+    /**
+     * ページ移動後に、シート側で選ばれていたコマを選択状態にする。
+     * applyPageData が選択を消すので、その直後に呼ぶ。
+     * @param {Object} data 表示したページの getViewerData 結果
+     */
+    function applyPendingSelection(data) {
+      var wanted = state.pendingSelectPanelId;
+      if (!wanted) return;
+      state.pendingSelectPanelId = null;
+
+      var exists = data.panels.some(function (panel) {
+        return panel.panelId === wanted;
+      });
+      if (!exists) return;  // 論理削除などで表示対象から外れている
+      state.selectedPanelId = wanted;
+      applySelectionClass();
+    }
+
+    function applySelectionClass() {
+      var overlay = document.getElementById('overlay');
+      Array.prototype.forEach.call(overlay.children, function (node) {
+        node.classList.toggle(
+          'selected',
+          node.dataset.panelId === state.selectedPanelId
+        );
+      });
+    }
+
+    // ---- ズーム・パン ----
+    function setZoom(zoom) {
+      state.zoom = Math.min(Math.max(zoom, 0.5), 6);
+      applyTransform();
+    }
+
+    function applyTransform() {
+      document.getElementById('canvas').style.transform =
+        'translate(' + state.panX + 'px,' + state.panY + 'px) scale(' + state.zoom + ')';
+      document.getElementById('zoomResetBtn').textContent =
+        Math.round(state.zoom * 100) + '%';
+    }
+
+    function setupPan() {
+      var stage = document.getElementById('stage');
+      var dragging = false;
+      var startX = 0, startY = 0, baseX = 0, baseY = 0;
+
+      stage.addEventListener('pointerdown', function (event) {
+        if (event.target.tagName === 'rect') return; // コマクリックを優先
+        if (state.mode === 'edit') {
+          // 編集モードの空白ドラッグは新規コマ作成（パンは無効）
+          beginCreate(event);
+          stage.setPointerCapture(event.pointerId);
+          return;
+        }
+        dragging = true;
+        stage.classList.add('panning');
+        startX = event.clientX; startY = event.clientY;
+        baseX = state.panX; baseY = state.panY;
+        stage.setPointerCapture(event.pointerId);
+      });
+      stage.addEventListener('pointermove', function (event) {
+        if (state.transform) { updateTransform(event); return; }
+        if (state.creating) { updateCreate(event); return; }
+        if (!dragging) return;
+        state.panX = baseX + (event.clientX - startX);
+        state.panY = baseY + (event.clientY - startY);
+        applyTransform();
+      });
+      stage.addEventListener('pointerup', function () {
+        if (state.transform) { finishTransform(); return; }
+        if (state.creating) { finishCreate(); return; }
+        dragging = false;
+        stage.classList.remove('panning');
+      });
+      stage.addEventListener('wheel', function (event) {
+        event.preventDefault();
+        setZoom(state.zoom * (event.deltaY < 0 ? 1.1 : 0.9));
+      }, { passive: false });
+    }
+
+    // ---- 表示ユーティリティ ----
+    /**
+     * ページのプルダウンを組み立てる。
+     * 209ページを前後ボタンだけで辿るのは現実的でないため。
+     */
+    function buildPageSelect() {
+      var select = document.getElementById('pageSelect');
+      select.innerHTML = '';
+      state.pageList.forEach(function (entry, index) {
+        var option = document.createElement('option');
+        option.value = String(index);
+        option.textContent = (entry.volume ? entry.volume + ' ' : '') +
+          'p.' + entry.page;
+        select.appendChild(option);
+      });
+      select.onchange = function () {
+        var index = Number(select.value);
+        if (index === state.pageIndex) return;
+        if (!confirmDiscardIfDirty()) {
+          select.value = String(state.pageIndex);  // 移動しないので戻す
+          return;
+        }
+        loadPageByIndex(index);
+      };
+    }
+
+    function updateToolbar() {
+      var select = document.getElementById('pageSelect');
+      if (select.options.length > 0) select.value = String(state.pageIndex);
+      select.title = (state.pageIndex + 1) + ' / ' + state.pageList.length +
+        ' ページ' + (state.work ? '（' + state.work + '）' : '');
+      document.getElementById('prevBtn').disabled = state.pageIndex <= 0;
+      document.getElementById('nextBtn').disabled =
+        state.pageIndex >= state.pageList.length - 1;
+    }
+
+    function setStatus(text) {
+      document.getElementById('status').textContent = text;
+    }
+  </script>
+</body>
+</html>
