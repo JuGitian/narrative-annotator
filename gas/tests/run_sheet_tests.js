@@ -30,7 +30,7 @@ const GS_FILES = [
   'PanelId.gs', 'Scene.gs', 'DedupeLogic.gs', 'Cache.gs', 'Setup.gs',
   'Structure.gs', 'StructureLogic.gs', 'Works.gs', 'SheetIO.gs',
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
-  'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs'
+  'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs'
 ];
 
 const WORK = 'ブラックジャックによろしく';
@@ -1090,7 +1090,7 @@ test('移行前の防止: メニューの操作は、許したもの以外すべ
   // 操作（中止・状況の確認）だけは、移行前でも使えるようにする
   const allowed = new Set([
     'setupSheets', 'addWork', 'cancelAllProcesses',
-    'showDetectionStatus', 'showDataDiagnosis'
+    'showDetectionStatus', 'showDataDiagnosis', 'showAbout'
   ]);
   const sources = fs.readdirSync(GAS_DIR)
     .filter((file) => file.endsWith('.gs'))
@@ -1109,6 +1109,37 @@ test('移行前の防止: メニューの操作は、許したもの以外すべ
     return body[1].trim() !== 'if (stopIfNotMigrated_()) return;';
   });
   assert.deepStrictEqual(unguarded, []);
+});
+
+// ---- このツールについて（ライセンス・ソース） ----
+//
+// API を AGPL-3.0 の Ultralytics YOLO に依存させているため、ネットワーク越しに
+// 使う利用者がソースを入手できるよう、ツールの画面から場所を示す（第13条）。
+
+test('このツールについて: メニューにある', () => {
+  const code = fs.readFileSync(path.join(GAS_DIR, 'Code.gs'), 'utf8');
+
+  assert.match(code, /\.addItem\('[^']*ライセンス[^']*', 'showAbout'\)/);
+});
+
+test('このツールについて: AGPL-3.0 とソースの場所を表示する', () => {
+  const context = defaultContext();
+
+  vm.runInContext('showAbout()', context);
+
+  assert.strictEqual(context.__alerts.length, 1);
+  assert.match(context.__alerts[0], /AGPL-3\.0/);
+  assert.match(context.__alerts[0], /https:\/\/github\.com\/JuGitian\/narrative-annotator/);
+});
+
+test('このツールについて: 移行前でも表示する（データに触れない操作のため）', () => {
+  const context = contextWithLegacyPanels();
+
+  vm.runInContext('showAbout()', context);
+
+  assert.strictEqual(context.__alerts.length, 1);
+  assert.match(context.__alerts[0], /narrative-annotator/);
+  assert.doesNotMatch(context.__alerts[0], /初期セットアップ/);
 });
 
 let failed = 0;

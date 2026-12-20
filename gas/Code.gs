@@ -47,6 +47,8 @@ function onOpen() {
     .addItem('データを整える', 'tidyData')
     .addSeparator()
     .addSubMenu(admin)
+    .addSeparator()
+    .addItem('このツールについて（ライセンス・ソース）', 'showAbout')
     .addToUi();
 }
 
