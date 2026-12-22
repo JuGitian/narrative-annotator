@@ -2,6 +2,11 @@
 # GitHub Actions はジョブ単位で 1 分に切り上げて課金されるため、ジョブは分けない。
 # 定期実行（schedule）は付けない。
 #
+# 実行場所（2026-12-22、JUL-529）: 12 月の GitHub Actions の無料枠を使い切ったため、
+# この Mac の self-hosted runner（ラベル mac-ci）で動かす。Dependabot の PR だけは
+# GitHub の runner に回す（依存の更新のインストール時のスクリプトを、この Mac で動かさない）。
+# PR を書き込みの権限つきで動かす起動の条件と、定期実行は使わない（scripts/tests/test_ci_workflow.sh で固定）。
+#
 # アクションの版（調査日: 2026-11-09、GitHub Releases の latest で確認）
 #   actions/checkout      v7.0.1 → @v7
 #   actions/setup-python  v7.1.0 → @v7
@@ -27,7 +32,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && 'ubuntu-latest' || 'mac-ci' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -47,20 +52,27 @@ jobs:
         run: |
           bash scripts/tests/test_deploy_cloud_run.sh
           bash scripts/tests/test_publish_public.sh
+          bash scripts/tests/test_ci_workflow.sh
           shellcheck scripts/deploy_cloud_run.sh scripts/tests/test_deploy_cloud_run.sh \
-            scripts/publish_public.sh scripts/tests/test_publish_public.sh
+            scripts/publish_public.sh scripts/tests/test_publish_public.sh \
+            scripts/tests/test_ci_workflow.sh
 
-      # Dockerfile と同じ Python 3.11。pip のキャッシュはテスト用の依存ファイルの内容をキーにする
+      # Dockerfile と同じ Python 3.11。
+      # setup-python の macOS 用の導入は /Users/runner に固定で入れるため、self-hosted では動かない。
+      # self-hosted（この Mac）では PATH にある python3.11 を使う。キャッシュ（cache:）は
+      # self-hosted で後処理が止まるため使わない
       - uses: actions/setup-python@v7
+        if: runner.environment == 'github-hosted'
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: |
-            api/requirements-base.txt
-            api/requirements-test.txt
 
-      - name: API の依存を入れる（テスト用。torch・ultralytics は入れない）
-        run: python -m pip install -r api/requirements-test.txt
+      # self-hosted では実行の間で環境が残るため、依存はジョブごとの一時の venv に入れる
+      # （前の PR の依存で検査が通るのを防ぐ）。RUNNER_TEMP はジョブごとに空になる
+      - name: API の依存を入れる（ジョブごとの venv。torch・ultralytics は入れない）
+        run: |
+          python3.11 -m venv "${RUNNER_TEMP}/venv"
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install -q -r api/requirements-test.txt
+          echo "${RUNNER_TEMP}/venv/bin" >> "$GITHUB_PATH"
 
       # テストはモデル重み（MODEL_PATH）・Vertex AI・Drive を使わない（すべてスタブ）
       - name: API のテスト
@@ -72,11 +84,18 @@ jobs:
       # 2) 本番だけで使う直接の依存（uvicorn・ultralytics）は、入れずに版で調べる。
       #    入れると torch を引き込み、ジョブが 1 分を超えるため。torch など
       #    その先の依存は、ここでは調べない（Docker のビルドで入る版に任せる）
+      #
+      # 除外（理由と見直しの条件を必ず書く。修正版が出たら外して版を上げる）
+      #   GHSA-rr9w-vmjp-9cg9（CVE-2026-137940、pillow の ImageMath の整数の割り算・剰余）
+      #     2026-12-22 時点で修正版なし。このツールは ImageMath を使わない（api/ を grep で確認）。
+      #     細工した TIFF で落とせるのは ImageMath の割り算を -1 で行うときだけ
       - name: 依存の脆弱性検査（pip-audit）
+        env:
+          AUDIT_IGNORE: --ignore-vuln GHSA-rr9w-vmjp-9cg9
         run: |
           python -m pip install pip-audit==2.10.1
-          python -m pip_audit --progress-spinner off
+          python -m pip_audit --progress-spinner off $AUDIT_IGNORE
           grep -E '^[A-Za-z].*==' api/requirements.txt > "$RUNNER_TEMP/prod-pins.txt"
           cat "$RUNNER_TEMP/prod-pins.txt"
-          python -m pip_audit --progress-spinner off --no-deps --disable-pip \
+          python -m pip_audit --progress-spinner off $AUDIT_IGNORE --no-deps --disable-pip \
             -r "$RUNNER_TEMP/prod-pins.txt"
