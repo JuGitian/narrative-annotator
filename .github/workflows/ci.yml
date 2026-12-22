@@ -52,10 +52,15 @@ jobs:
         run: |
           bash scripts/tests/test_deploy_cloud_run.sh
           bash scripts/tests/test_publish_public.sh
-          bash scripts/tests/test_ci_workflow.sh
           shellcheck scripts/deploy_cloud_run.sh scripts/tests/test_deploy_cloud_run.sh \
             scripts/publish_public.sh scripts/tests/test_publish_public.sh \
             scripts/tests/test_ci_workflow.sh
+
+      # CI の定義の安全の条件（mac-ci・Dependabot・起動の条件）は開発用のリポジトリでだけ確かめる。
+      # 公開側は publish_public.sh が runs-on を ubuntu-latest に置き換えるため、この検査に当たる
+      - name: CI の定義の検査（開発用のリポジトリだけ）
+        if: github.repository == 'JuGitian/manga-panel-annotator'
+        run: bash scripts/tests/test_ci_workflow.sh
 
       # Dockerfile と同じ Python 3.11。
       # setup-python の macOS 用の導入は /Users/runner に固定で入れるため、self-hosted では動かない。
