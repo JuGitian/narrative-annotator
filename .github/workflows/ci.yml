@@ -76,6 +76,9 @@ jobs:
       - name: API の依存を入れる（ジョブごとの venv。torch・ultralytics は入れない）
         run: |
           python3.11 -m venv "${RUNNER_TEMP}/venv"
+          # venv に同梱の pip は Python の版の時点のもの（GitHub の runner では 24.0）で、
+          # pip-audit が pip 自身の既知の脆弱性で失敗する。先に最新にする
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install -q --upgrade pip
           "${RUNNER_TEMP}/venv/bin/python" -m pip install -q -r api/requirements-test.txt
           echo "${RUNNER_TEMP}/venv/bin" >> "$GITHUB_PATH"
 
