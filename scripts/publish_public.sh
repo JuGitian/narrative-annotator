@@ -9,7 +9,7 @@
 # 動き:
 #   1. 公開用のリポジトリを一時ディレクトリに clone する（空でもよい）
 #   2. 開発用の main（無ければ HEAD）の中身を git archive で取り出す。
-#      内部向けの文書（EXCLUDES）は出さない
+#      内部向けの文書（EXCLUDES）は出さない。CI の runs-on は ubuntu-latest に置き換える
 #   3. 出してはいけない文字列と、個人のメールアドレスが無いかを調べる。
 #      見つかったら push せずに止める（値は画面に出さず、ファイル名だけ出す）
 #   4. 差分があれば、公開用の名前とメールで1コミット足して push する。
@@ -69,6 +69,16 @@ mkdir -p "$STAGE"
 git -C "$SRC_DIR" archive "$SRC_REF" | tar -x -C "$STAGE"
 for path in "${EXCLUDES[@]}"; do
   rm -f "${STAGE:?}/${path}"
+done
+
+# ---- 公開側の CI は GitHub の runner で動かす ----
+# 開発用の CI はこの Mac の self-hosted runner（mac-ci）で動く（JUL-529）。公開リポジトリで
+# self-hosted を使うと、他人の PR がこの Mac で動きうる。公開側は無料の GitHub の runner に置き換える
+# （公開リポジトリには self-hosted runner を登録しない）
+for wf in "${STAGE}"/.github/workflows/*.yml; do
+  [[ -f "$wf" ]] || continue
+  sed -E 's/^([[:space:]]+runs-on:).*/\1 ubuntu-latest/' "$wf" > "${wf}.tmp"
+  mv "${wf}.tmp" "$wf"
 done
 
 # ---- 出してはいけないものを調べる ----

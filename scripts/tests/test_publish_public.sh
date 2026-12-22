@@ -153,6 +153,27 @@ else
   fail "元にしたコミットを記す (rc=$RC)"; cat "${WORK}/out.log" >&2
 fi
 
+# 10. 公開側の CI は GitHub の runner で動かす。開発用の self-hosted runner（mac-ci）を指さない
+#     （公開リポジトリに self-hosted を使うと、他人の PR がこの Mac で動きうる。runner も登録しない）
+mkdir -p "${SRC}/.github/workflows"
+cat > "${SRC}/.github/workflows/ci.yml" <<'YAML'
+jobs:
+  test:
+    runs-on: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && 'ubuntu-latest' || 'mac-ci' }}
+    steps:
+      - run: echo mac-ci のままでよいコメント以外の行
+YAML
+git -C "$SRC" add -A && git -C "$SRC" commit -q -m "CI"
+run_publish
+pub_ci="$(git --git-dir="$PUB" show main:.github/workflows/ci.yml 2>/dev/null)"
+if [[ $RC -eq 0 ]] && grep -qx '    runs-on: ubuntu-latest' <<<"$pub_ci" \
+   && ! grep -q "'mac-ci'" <<<"$pub_ci" \
+   && grep -q "'mac-ci'" "${SRC}/.github/workflows/ci.yml"; then
+  pass "公開側の CI の runs-on を ubuntu-latest にする（開発用は変えない）"
+else
+  fail "公開側の CI の runs-on を ubuntu-latest にする (rc=$RC)"; echo "$pub_ci" >&2; cat "${WORK}/out.log" >&2
+fi
+
 echo
 echo "${PASSED} passed, ${FAILED} failed"
 [[ $FAILED -eq 0 ]]
