@@ -10,7 +10,7 @@
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,12 +37,19 @@ class Category:
 class Taxonomy:
     """物語構造カテゴリの体系。"""
 
-    def __init__(self, version: str, categories: Sequence[Category]) -> None:
+    def __init__(
+        self,
+        version: str,
+        categories: Sequence[Category],
+        notes: Mapping[str, str] | None = None,
+    ) -> None:
         """体系を構築する。
 
         Args:
             version: 体系の版（注釈に記録し、再現性を保つ）。
             categories: 中カテゴリの一覧。
+            notes: カテゴリ名（中・小）→ 分析者の判断の目安。AI に渡す。
+                体系に無い名前と空の目安は捨てる。
 
         Raises:
             ValueError: カテゴリが空、または小カテゴリが重複する場合。
@@ -66,12 +73,20 @@ class Taxonomy:
 
         self._by_mid = {category.mid: category for category in self._categories}
 
+        known = set(self._by_mid) | set(self._parent)
+        self.notes: dict[str, str] = {
+            name: text.strip()
+            for name, text in (notes or {}).items()
+            if name in known and isinstance(text, str) and text.strip()
+        }
+
     @classmethod
     def from_dict(cls, data: dict) -> "Taxonomy":
         """辞書から体系を作る。
 
         Args:
-            data: `{"version": str, "categories": [{"domain", "mid", "subs"}]}`。
+            data: `{"version": str, "categories": [{"domain", "mid", "subs", "note"?}],
+                "notes"?: {カテゴリ名: 判断の目安}}`。
 
         Returns:
             構築した Taxonomy。
@@ -82,7 +97,16 @@ class Taxonomy:
             )
             for entry in data.get("categories", [])
         ]
-        return cls(version=data.get("version", "unknown"), categories=categories)
+        # 判断の目安は、中カテゴリの項目の note と、全体の notes の両方から集める
+        notes = {
+            entry["mid"]: entry["note"]
+            for entry in data.get("categories", [])
+            if entry.get("note")
+        }
+        notes.update(data.get("notes") or {})
+        return cls(
+            version=data.get("version", "unknown"), categories=categories, notes=notes
+        )
 
     @classmethod
     def load(cls, path: Path | str) -> "Taxonomy":

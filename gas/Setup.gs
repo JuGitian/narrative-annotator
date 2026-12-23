@@ -299,7 +299,7 @@ function removeDefaultSheetIfEmpty_(spreadsheet) {
 /**
  * AI アノテーションが参照する共通語彙シートの雛形を作る。
  *
- * `_categories` と `_emotions` は作品をまたいで共通。作品ごとに語彙が
+ * `_categories`・`_category_notes`・`_emotions` は作品をまたいで共通。作品ごとに語彙が
  * 違うと作品間の比較ができなくなるため、分割しない（WorkSheets.gs）。
  * 登場人物は作品固有なので `_characters_<作品名>` に分ける。
  *
@@ -315,6 +315,14 @@ function setupCategoriesSheets_(spreadsheet) {
     writeHeaders_(categories, ['領域', '中カテゴリ', '小カテゴリ…（右へ続けて入力）']);
     ensureDataRows_(categories, 1);
     categories.setFrozenRows(1);
+  }
+
+  // 使い分けの目安は任意。書いた分だけ AI に渡す（readCategoryNotes_）
+  var notes = getOrCreateSheet_(spreadsheet, CATEGORY_NOTES_SHEET_NAME);
+  if (notes.getLastRow() === 0) {
+    writeHeaders_(notes, ['カテゴリ', '判断の目安（AI に渡す使い分けの説明）']);
+    ensureDataRows_(notes, 1);
+    notes.setFrozenRows(1);
   }
 
   var emotions = getOrCreateSheet_(spreadsheet, EMOTIONS_SHEET_NAME);

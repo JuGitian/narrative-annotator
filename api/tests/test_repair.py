@@ -73,3 +73,59 @@ class TestRepairSceneCategories:
         original = scene("到来", "消失")
         repair_scene_categories(original, TAXONOMY)
         assert original["mid_category"] == "到来"
+
+
+class TestSimilarSubRepair:
+    """体系の語に近い言い間違いを、同じ中カテゴリの中で直す（12/24 の仮の評価で
+    要確認の多くがこの型だったため）。直したものは確信度を抑えて人手確認に残す。"""
+
+    TAX = Taxonomy.from_dict({
+        "version": "test-v1",
+        "categories": [
+            {"domain": "甲", "mid": "探査", "subs": ["地形調査", "資料調査"]},
+            {"domain": "乙", "mid": "開示", "subs": ["資料公開", "世界設定の開示"]},
+            {"domain": "丙", "mid": "宣言", "subs": ["決意表明", "目標掲示"]},
+        ],
+    })
+
+    def test_near_miss_in_the_same_mid_is_corrected(self) -> None:
+        result = repair_scene_categories(
+            {"mid_category": "探査", "sub_category": "地形の調査", "confidence": 0.9}, self.TAX
+        )
+        assert result["sub_category"] == "地形調査"
+        assert result["mid_category"] == "探査"
+        assert result["category_status"] == CategoryStatus.SIMILAR
+
+    def test_similar_correction_caps_confidence(self) -> None:
+        result = repair_scene_categories(
+            {"mid_category": "探査", "sub_category": "地形の調査", "confidence": 0.9}, self.TAX
+        )
+        assert result["confidence"] <= 0.6
+
+    def test_prefers_the_sub_of_the_given_mid(self) -> None:
+        # 「世界的情報の開示」は別の中カテゴリの語にも近いが、モデルが選んだ中カテゴリを優先する
+        result = repair_scene_categories(
+            {"mid_category": "開示", "sub_category": "世界的情報の開示"}, self.TAX
+        )
+        assert result["sub_category"] == "世界設定の開示"
+
+    def test_mid_name_as_sub_is_not_guessed(self) -> None:
+        # 中カテゴリ名をそのまま書いたものは、どの小カテゴリか決められないので直さない
+        result = repair_scene_categories(
+            {"mid_category": "宣言", "sub_category": "宣言", "confidence": 0.9}, self.TAX
+        )
+        assert result["category_status"] == CategoryStatus.INVALID
+        assert result["confidence"] <= 0.3
+
+    def test_dissimilar_value_stays_invalid(self) -> None:
+        result = repair_scene_categories(
+            {"mid_category": "探査", "sub_category": "回り道"}, self.TAX
+        )
+        assert result["category_status"] == CategoryStatus.INVALID
+
+    def test_ambiguous_candidates_stay_invalid(self) -> None:
+        # 同じくらい近い候補が2つあれば、決めつけない
+        result = repair_scene_categories(
+            {"mid_category": "探査", "sub_category": "調査"}, self.TAX
+        )
+        assert result["category_status"] == CategoryStatus.INVALID

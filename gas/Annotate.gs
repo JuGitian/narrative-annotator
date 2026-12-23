@@ -12,6 +12,8 @@
 var ANNOTATE_PROGRESS_KEY = 'ANNOTATE_PROGRESS';
 var ANNOTATE_RESUME_FUNCTION = 'resumeAnnotation';
 var CATEGORIES_SHEET_NAME = '_categories';
+// カテゴリの使い分けの目安（A列 = カテゴリ名、B列 = 判断の目安）。AI に渡す
+var CATEGORY_NOTES_SHEET_NAME = '_category_notes';
 var EMOTIONS_SHEET_NAME = '_emotions';
 
 // 1回の API 呼び出しに載せるページ数（UrlFetchApp の60秒制限に収める）
@@ -426,7 +428,7 @@ function listPagesForTitle_(title, work) {
 
 /**
  * _categories シートからカテゴリ体系を読む。
- * @return {{version: string, categories: Array}} カテゴリ体系
+ * @return {{version: string, categories: Array, notes: Object}} カテゴリ体系
  * @private
  */
 function readTaxonomy_() {
@@ -448,7 +450,34 @@ function readTaxonomy_() {
     if (subs.length === 0) return;
     categories.push({ domain: domain, mid: mid, subs: subs });
   });
-  return { version: 'sheet-' + sheet.getLastRow(), categories: categories };
+  return {
+    version: 'sheet-' + sheet.getLastRow(),
+    categories: categories,
+    notes: readCategoryNotes_()
+  };
+}
+
+/**
+ * _category_notes シートから、カテゴリの判断の目安を読む。
+ *
+ * 名前だけでは使い分けが分からないカテゴリを、分析者が説明しておく。
+ * 体系に無い名前は API 側で捨てる。
+ *
+ * @return {Object<string, string>} カテゴリ名 → 判断の目安。シートが無ければ空
+ * @private
+ */
+function readCategoryNotes_() {
+  var notes = {};
+  var sheet = SpreadsheetApp.getActiveSpreadsheet()
+    .getSheetByName(CATEGORY_NOTES_SHEET_NAME);
+  if (!sheet || sheet.getLastRow() < 2) return notes;
+
+  sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues().forEach(function (row) {
+    var name = String(row[0] || '').trim();
+    var text = String(row[1] || '').trim();
+    if (name !== '' && text !== '') notes[name] = text;
+  });
+  return notes;
 }
 
 /**

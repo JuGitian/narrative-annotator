@@ -1189,6 +1189,43 @@ test('初期セットアップの簡略化: 旧い形式のシートが残れば
   assert.doesNotMatch(text, /移行は完了/);
 });
 
+// ---- カテゴリの判断の目安（_category_notes） ----------------------------
+//
+// 分析者がカテゴリの使い分けの目安を書き、AI に渡す。A列 = カテゴリ名
+// （中・小どちらでも）、B列 = 判断の目安。
+
+test('判断の目安: _category_notes の行を notes として体系に載せる', () => {
+  const context = defaultContext();
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ'], [['甲', '到来', '初出']]);
+  context.__sheets._category_notes = makeSheetWithHeaders('_category_notes',
+    ['カテゴリ', '判断の目安'], [['初出', '物語に初めて出る'], ['', '空の行は無視'], ['到来', '']]);
+
+  const taxonomy = vm.runInContext('readTaxonomy_()', context);
+
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(taxonomy.notes)), { 初出: '物語に初めて出る' });
+});
+
+test('判断の目安: シートが無ければ notes は空', () => {
+  const context = defaultContext();
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ'], [['甲', '到来', '初出']]);
+
+  const taxonomy = vm.runInContext('readTaxonomy_()', context);
+
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(taxonomy.notes)), {});
+});
+
+test('判断の目安: 初期セットアップが雛形のシートを作る', () => {
+  const context = defaultContext();
+
+  vm.runInContext('setupCategoriesSheets_(SpreadsheetApp.getActiveSpreadsheet())', context);
+
+  const sheet = context.__sheets._category_notes;
+  // スタブのシートは見出し行を持たないので、できたことだけを確かめる
+  assert.ok(sheet, '_category_notes ができる');
+});
+
 // ---- このツールについて（ライセンス・ソース） ----
 //
 // API を AGPL-3.0 の Ultralytics YOLO に依存させているため、ネットワーク越しに

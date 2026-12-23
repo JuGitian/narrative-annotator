@@ -79,6 +79,22 @@ python scripts/eval_annotation.py gold.csv pred.tsv \
 
 ファイルは `data/` か `out/` に置きます（gitignore 済み。リポジトリに入れない）。
 
+## 正解なしの集計（audit_annotation）
+
+人手の正解が無くても、AI の出力のうち**体系の上で明らかに直すべきもの**の量と型は数えられます。
+`scripts/annotate_chapter.py` の `annotation.json` を渡します（LLM は呼びません）。
+
+```bash
+python scripts/audit_annotation.py out/ch1/annotation.json --taxonomy data/taxonomy.json --rerepair
+```
+
+- 体系に合う率と、合わない小カテゴリの型（体系の語に近い言い間違い・中カテゴリ名をそのまま書いた・体系に無い概念）
+- 主語が不明・空、目的語が空、確信度 0.7 未満のシーンの数
+- `--rerepair` は、今の補正（`api/annotator/repair.py`）を掛け直した場合の数も出します。
+  補正を直したときの効き目を、AI を呼び直さずに確かめられます（要確認のシーンはモデルの元の値を保っているため）
+
+カテゴリが**正しいか**は、正解（評価セット）が無いと分かりません。
+
 ## 評価セットの形式
 
 正解・予測とも、スプレッドシートの `panels_<作品名>` シートを

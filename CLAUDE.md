@@ -16,7 +16,7 @@
   `pages_<作品名>` / `chapters_<作品名>` / `_characters_<作品名>`）。
   シートの取得は必ず解決層を通す（`panelsSheetFor_` /
   `existingWorkSheet_`）。固定のシート名で引いてはいけない
-- `_categories` と `_emotions` は作品をまたいで1つ。作品間比較の土台なので
+- `_categories`・`_category_notes`・`_emotions` は作品をまたいで1つ。作品間比較の土台なので
   分割しない。`works` と `_meta` も1つ（`_meta` はツール全体の記録だけ）
 - シート名は作品名から作るが、実際に使う接尾辞は `works` の
   「シート接尾辞」列に記録し、そこを頼る。名前から毎回作り直さない

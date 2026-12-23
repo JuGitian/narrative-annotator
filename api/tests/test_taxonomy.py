@@ -107,3 +107,38 @@ class TestBuildAnnotationSchema:
         """名簿が未作成でも動くこと（初回実行では名簿が無い）。"""
         schema = build_annotation_schema(taxonomy, characters=[])
         assert schema["properties"]["subject"]["enum"] == ["不明"]
+
+
+class TestCategoryNotes:
+    """分析者の判断の目安（注記）を AI に渡す（12/24 の仮の評価で、意味の取り違えが
+    最も多かったため）。注記は中カテゴリ・小カテゴリの名前に付ける。"""
+
+    def test_mid_note_in_entry_is_kept(self) -> None:
+        taxonomy = Taxonomy.from_dict({
+            "version": "t",
+            "categories": [{"domain": "甲", "mid": "到来", "subs": ["初出"], "note": "敵は含めない"}],
+        })
+        assert taxonomy.notes == {"到来": "敵は含めない"}
+
+    def test_top_level_notes_for_mid_and_sub(self) -> None:
+        taxonomy = Taxonomy.from_dict({**FIXTURE, "notes": {"消失": "人物が物語から去る", "衝突": "言葉の争い"}})
+        assert taxonomy.notes == {"消失": "人物が物語から去る", "衝突": "言葉の争い"}
+
+    def test_notes_for_unknown_names_and_blank_text_are_dropped(self) -> None:
+        taxonomy = Taxonomy.from_dict({**FIXTURE, "notes": {"架空": "x", "初出": "  "}})
+        assert taxonomy.notes == {}
+
+    def test_no_notes_by_default(self) -> None:
+        assert Taxonomy.from_dict(FIXTURE).notes == {}
+
+    def test_notes_appear_in_the_prompt(self) -> None:
+        from api.annotator.vlm import _taxonomy_text
+
+        text = _taxonomy_text(Taxonomy.from_dict({**FIXTURE, "notes": {"消失": "人物が物語から去る"}}))
+        assert "【判断の目安】" in text
+        assert "- 消失: 人物が物語から去る" in text
+
+    def test_prompt_has_no_notes_section_without_notes(self) -> None:
+        from api.annotator.vlm import _taxonomy_text
+
+        assert "【判断の目安】" not in _taxonomy_text(Taxonomy.from_dict(FIXTURE))

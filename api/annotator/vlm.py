@@ -249,11 +249,19 @@ def _burn_panel_numbers(image, panels: Sequence[dict]) -> bytes:
 
 
 def _taxonomy_text(taxonomy: Taxonomy) -> str:
-    """カテゴリ体系をプロンプト用のテキストにする。"""
-    return "\n".join(
+    """カテゴリ体系をプロンプト用のテキストにする。
+
+    分析者の判断の目安（`_category_notes`）があれば後ろに添える。名前だけでは
+    使い分けが分からないカテゴリの取り違えを減らすため。
+    """
+    lines = [
         f"[{taxonomy.domain_of(mid)}] {mid}: " + " / ".join(taxonomy.subs_of(mid))
         for mid in taxonomy.mid_categories
-    )
+    ]
+    if taxonomy.notes:
+        lines += ["", "【判断の目安】（分析者による使い分けの説明。迷ったらこれに従う）"]
+        lines += [f"- {name}: {text}" for name, text in taxonomy.notes.items()]
+    return "\n".join(lines)
 
 
 def _emotion_text(emotions: EmotionTaxonomy) -> str:
