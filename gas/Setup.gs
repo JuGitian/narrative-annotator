@@ -108,6 +108,7 @@ function setupSheets() {
         'panels / pages / chapters / _characters シートが作られます。\n') +
     '共通のシートは works / _categories / _emotions / _meta です。\n' +
     (report ? '\n■ 移行\n' + report + '\n' : '') +
+    '\n■ 確認\n' + describeMigrationCheck_() + '\n' +
     '\n次の手順で進めます。\n' +
     '1. 「_categories」に物語構造カテゴリを貼り付ける\n' +
     '   （A列=領域 / B列=中カテゴリ / C列以降=小カテゴリ）\n' +

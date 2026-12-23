@@ -30,7 +30,8 @@ const GS_FILES = [
   'PanelId.gs', 'Scene.gs', 'DedupeLogic.gs', 'Cache.gs', 'Setup.gs',
   'Structure.gs', 'StructureLogic.gs', 'Works.gs', 'SheetIO.gs',
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
-  'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs'
+  'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
+  'Code.gs'
 ];
 
 const WORK = 'ブラックジャックによろしく';
@@ -196,6 +197,7 @@ function makeContext(shape) {
   const sheets = {};
   // 表示した警告を記録する（止めたかどうか・何を案内したかを確かめる）
   const alerts = [];
+  const menus = [];
 
   // シートの列数は種類ごとに違う。定数を読んだあとで本物に差し替える
   let widthForName = () => 12;
@@ -222,6 +224,18 @@ function makeContext(shape) {
       },
       getUi: () => ({
         alert: (...args) => { alerts.push(args.join('\n')); return 'OK'; },
+        // メニューの項目を記録する（onOpen が何を出すかを確かめる）
+        createMenu: (title) => {
+          const menu = { title, items: [] };
+          const builder = {
+            addItem: (label, handler) => { menu.items.push({ label, handler }); return builder; },
+            addSeparator: () => { menu.items.push({ separator: true }); return builder; },
+            addSubMenu: (sub) => { menu.items.push({ submenu: sub.__menu.title }); return builder; },
+            addToUi: () => { menus.push(menu); },
+            __menu: menu
+          };
+          return builder;
+        },
         ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL', YES_NO_CANCEL: 'YES_NO_CANCEL' },
         Button: { OK: 'OK', CANCEL: 'CANCEL', YES: 'YES', NO: 'NO' }
       })
@@ -300,6 +314,7 @@ function makeContext(shape) {
 
   context.__sheets = sheets;
   context.__alerts = alerts;
+  context.__menus = menus;
   context.__sheet = (kind) => sheets[named(kind)];
   context.__makeSheet = makeSheet;
   return context;
@@ -1109,6 +1124,69 @@ test('移行前の防止: メニューの操作は、許したもの以外すべ
     return body[1].trim() !== 'if (stopIfNotMigrated_()) return;';
   });
   assert.deepStrictEqual(unguarded, []);
+});
+
+// ---- 初期セットアップの操作を減らす ----------------------------------
+//
+// 移行前は、メニューの一番上に移行の項目を出す（「管理」の奥まで探さずに済む）。
+// 完了の画面には移行の結果の自己確認を出し、タブを目で確かめる手順を省く。
+
+function topMenuItems(context) {
+  vm.runInContext('onOpen()', context);
+  const top = context.__menus.find((menu) => menu.title === 'コマ注釈');
+  assert.ok(top, 'コマ注釈のメニューがある');
+  return top.items;
+}
+
+test('初期セットアップの簡略化: 移行前はメニューの先頭に移行の項目を出す', () => {
+  const items = topMenuItems(contextWithLegacyPanels());
+
+  assert.strictEqual(items[0].handler, 'setupSheets');
+  assert.match(items[0].label, /最初/);
+  assert.match(items[0].label, /移行/);
+});
+
+test('初期セットアップの簡略化: 移行のあとは先頭に移行の項目を出さない', () => {
+  const items = topMenuItems(defaultContext());
+
+  assert.strictEqual(items[0].handler, 'openViewer');
+  assert.strictEqual(items.filter((item) => item.handler === 'setupSheets').length, 0,
+    '初期セットアップは管理の下にだけある');
+});
+
+test('初期セットアップの簡略化: 移行が済めば、完了と作品ごとの件数を示す', () => {
+  const context = preSplitContext([WORK]);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, WORK, 4, 'p004-a'),
+    legacyPanelRow(context, headers, WORK, 5, 'p005-a')
+  ]);
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  const text = vm.runInContext('describeMigrationCheck_()', context);
+
+  assert.match(text, /✓/);
+  assert.match(text, /移行は完了/);
+  assert.match(text, new RegExp(WORK + '[^\\n]*コマ 2 行'));
+  assert.doesNotMatch(text, /✗/);
+});
+
+test('初期セットアップの簡略化: 旧い形式のシートが残れば、残ったものと次の操作を示す', () => {
+  // 作品名が空の行は、分析対象が未登録だと引き取り先が無く、旧い panels に残る
+  const context = preSplitContext([WORK]);
+  context.__sheets.works.rows.length = 0;
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, '', 4, 'p004-a')
+  ]);
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  const text = vm.runInContext('describeMigrationCheck_()', context);
+
+  assert.match(text, /✗/);
+  assert.match(text, /panels/);
+  assert.match(text, /分析対象 → 追加/);
+  assert.doesNotMatch(text, /移行は完了/);
 });
 
 // ---- このツールについて（ライセンス・ソース） ----

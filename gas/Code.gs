@@ -30,7 +30,14 @@ function onOpen() {
     .addItem('データを全消去', 'resetAllData')
     .addItem('頒布用に初期化', 'prepareForDistribution');
 
-  ui.createMenu('コマ注釈')
+  var menu = ui.createMenu('コマ注釈');
+  // 移行前は、移行の項目を先頭に出す（「管理」の奥まで探さずに済むように）。
+  // 移行が済めば消え、初期セットアップは「管理」の下にだけ残る
+  if (legacyKindsRemaining_().length > 0) {
+    menu.addItem('★ 最初にこれを押す（移行・1回だけ）', 'setupSheets')
+      .addSeparator();
+  }
+  menu
     .addItem('ビューワーを開く', 'openViewer')
     .addSeparator()
     .addSubMenu(works)

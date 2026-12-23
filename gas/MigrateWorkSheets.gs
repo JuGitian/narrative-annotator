@@ -313,3 +313,41 @@ function describeWorkSheetMigration_(result) {
   });
   return lines.join('\n');
 }
+
+/**
+ * 初期セットアップの完了の画面に出す、移行の結果の自己確認。
+ *
+ * 承認者がタブの名前を目で確かめなくて済むよう、旧い形式のシートが残って
+ * いないことと、作品ごとのシートの件数を、ツール自身が確かめて示す。
+ *
+ * @return {string} 表示用の文
+ * @private
+ */
+function describeMigrationCheck_() {
+  var remaining = legacyKindsRemaining_();
+  if (remaining.length > 0) {
+    return '✗ 旧い形式のシートが残っています: ' + remaining.join(', ') + '\n' +
+      '  分析対象が登録されていません。「コマ注釈 → 分析対象 → 追加」で作品を登録し、\n' +
+      '  「引き取りますか」に「はい」と答えてください。';
+  }
+  var lines = ['✓ 移行は完了しています（旧い形式のシートは残っていません）'];
+  readWorks().forEach(function (work) {
+    lines.push('  「' + work.name + '」: コマ ' + countPanelRows_(panelsSheetFor_(work.name)) +
+      ' 行 / ページ ' + Math.max(0, pagesSheetFor_(work.name).getLastRow() - 1) + ' 枚');
+  });
+  return lines.join('\n');
+}
+
+/**
+ * panel_id の入った行を数える（空行は数えない）。
+ *
+ * @param {Sheet} sheet panels シート
+ * @return {number} 行数
+ * @private
+ */
+function countPanelRows_(sheet) {
+  var last = sheet.getLastRow();
+  if (last < 2) return 0;
+  return sheet.getRange(2, PANELS_COL.PANEL_ID, last - 1, 1).getValues()
+    .filter(function (row) { return String(row[0] || '') !== ''; }).length;
+}
