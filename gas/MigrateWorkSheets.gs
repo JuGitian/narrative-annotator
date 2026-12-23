@@ -60,8 +60,8 @@ function stopIfNotMigrated_() {
     '作品ごとのシートへの移行が済んでいません。\n' +
     '旧い形式のシートが残っています: ' + kinds.join(', ') + '\n\n' +
     'このまま操作すると、AI 分析の結果などが失われることがあります。\n' +
-    '「コマ注釈 → 管理 → 初期セットアップ」を実行すると移行されます。\n\n' +
-    '初期セットアップのあとも残る場合は、分析対象が登録されていません。\n' +
+    'メニュー「コマ注釈」の一番上の「★ 最初にこれを押す（移行・1回だけ）」を押すと移行されます。\n\n' +
+    '押したあとも残る場合は、分析対象が登録されていません。\n' +
     '「コマ注釈 → 分析対象 → 追加」で作品を登録すると引き取れます。',
     ui.ButtonSet.OK
   );
@@ -335,7 +335,75 @@ function describeMigrationCheck_() {
     lines.push('  「' + work.name + '」: コマ ' + countPanelRows_(panelsSheetFor_(work.name)) +
       ' 行 / ページ ' + Math.max(0, pagesSheetFor_(work.name).getLastRow() - 1) + ' 枚');
   });
+  var orphans = unregisteredWorkPanels_();
+  if (orphans.length > 0) {
+    lines.push('⚠ 分析対象に登録されていない作品のコマがあります（メニューから選べません）:');
+    orphans.forEach(function (orphan) {
+      lines.push('  「' + orphan.name + '」: コマ ' + orphan.rows + ' 行');
+    });
+    lines.push('  「コマ注釈 → 分析対象 → 追加」で、同じ名前のまま登録すると使えます。');
+  }
   return lines.join('\n');
+}
+
+/**
+ * 分析対象に登録されていない作品の panels シートを探す。
+ *
+ * 旧い panels の作品列に、works に無い作品名が書かれていると、移行はその
+ * 名前のシートを作って行を移す（workSuffixFor_）。行は失われないが、
+ * 分析対象に無いのでメニューから選べず、承認者には見えなくなる。
+ *
+ * @return {Array<{name: string, rows: number}>} 作品名と、panel_id の入った行数
+ * @private
+ */
+function unregisteredWorkPanels_() {
+  var registered = {};
+  readWorks().forEach(function (work) {
+    registered[workSheetName('panels', workSuffixFor_(work.name))] = true;
+  });
+
+  var found = [];
+  SpreadsheetApp.getActiveSpreadsheet().getSheets().forEach(function (sheet) {
+    var sheetName = sheet.getName();
+    if (!isWorkSheetName_('panels', sheetName) || registered[sheetName]) return;
+    var rows = countPanelRows_(sheet);
+    if (rows === 0) return;
+    found.push({ name: firstWorkName_(sheet) || sheetName.slice('panels_'.length), rows: rows });
+  });
+  return found;
+}
+
+/**
+ * panels シートの行に書かれた作品名を1つ返す（作品列の最初の値）。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet panels シート
+ * @return {string} 作品名。無ければ空文字
+ * @private
+ */
+function firstWorkName_(sheet) {
+  if (sheet.getLastRow() < 2) return '';
+  var values = sheet.getRange(2, PANELS_COL.WORK, sheet.getLastRow() - 1, 1).getValues();
+  for (var i = 0; i < values.length; i++) {
+    var name = String(values[i][0] || '');
+    if (name !== '') return name;
+  }
+  return '';
+}
+
+/**
+ * 作品の追加で「引き取りますか」と尋ねる、旧い形式のシートの行数。
+ *
+ * panels だけでなく pages・chapters・_characters も数える。panels を移した
+ * あとに他の種類だけが残ると、panels だけを数えていては尋ねる画面が出ず、
+ * 完了の画面の案内（「引き取りますか」に「はい」）どおりに進めなくなる。
+ *
+ * @return {number} 見出しを除いた行数の合計
+ * @private
+ */
+function legacyRowsToClaim_() {
+  return legacyKindsRemaining_().reduce(function (total, kind) {
+    return total + Math.max(legacySheet_(kind).getLastRow() - 1, 0);
+  }, 0);
 }
 
 /**

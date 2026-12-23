@@ -208,6 +208,7 @@ function makeContext(shape) {
       getActiveSpreadsheet: () => ({
         getSheetByName: (name) => sheets[name] || null,
         getName: () => 'NarrativeAnnotator',
+        getSheets: () => Object.keys(sheets).map((name) => sheets[name]),
         // 種類ごとに列数が違うので、名前から決める
         insertSheet: (name) => (sheets[name] = makeSheet(name, widthForName(name), [])),
         deleteSheet: (sheet) => { delete sheets[sheet.getName()]; },
@@ -1187,6 +1188,74 @@ test('初期セットアップの簡略化: 旧い形式のシートが残れば
   assert.match(text, /panels/);
   assert.match(text, /分析対象 → 追加/);
   assert.doesNotMatch(text, /移行は完了/);
+});
+
+// ---- 手順書の通し（偽のシート）で見つかったつまずき --------------------
+
+test('移行の案内: 止めたときの案内は、メニュー先頭の「★ 最初にこれを押す」を指す', () => {
+  const context = contextWithLegacyPanels();
+
+  vm.runInContext('stopIfNotMigrated_()', context);
+
+  assert.match(context.__alerts[0], /★ 最初にこれを押す/);
+});
+
+test('移行の案内: 作品名が登録と違って残った行は、その作品名を示す', () => {
+  // works には WORK だけ。旧い panels に別の名前の行がある
+  const context = preSplitContext([WORK]);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, WORK, 4, 'p004-a'),
+    legacyPanelRow(context, headers, '未登録の作品', 5, 'p005-x')
+  ]);
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  const text = vm.runInContext('describeMigrationCheck_()', context);
+
+  // 行は作品名どおりのシートへ移るが、分析対象に無いのでメニューから選べない
+  assert.match(text, /⚠/);
+  assert.match(text, /「未登録の作品」[^\n]*コマ 1 行/);
+  assert.match(text, /同じ名前/);
+});
+
+test('移行の案内: 作品名の無い行だけが残ったときは、作品名を挙げない', () => {
+  const context = preSplitContext([WORK]);
+  context.__sheets.works.rows.length = 0;
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, '', 4, 'p004-a')
+  ]);
+  vm.runInContext('migrateToPerWorkSheets_()', context);
+
+  const text = vm.runInContext('describeMigrationCheck_()', context);
+
+  assert.match(text, /分析対象 → 追加/);
+  assert.doesNotMatch(text, /同じ名前/);
+});
+
+test('作品の追加: panels 以外だけが残っていても、引き取る行として数える', () => {
+  // panels は移せたが、chapters だけ残った場合も「引き取りますか」を出す
+  const context = defaultContext();
+  const headers = vm.runInContext('CHAPTERS_HEADERS', context);
+  const row = new Array(headers.length).fill('');
+  row[0] = '1巻';
+  context.__sheets.chapters = makeSheetWithHeaders('chapters', Array.from(headers), [row]);
+
+  const count = vm.runInContext('legacyRowsToClaim_()', context);
+
+  assert.strictEqual(count, 1);
+});
+
+test('作品の追加: 旧い形式のシートが無ければ、引き取る行は 0', () => {
+  assert.strictEqual(vm.runInContext('legacyRowsToClaim_()', defaultContext()), 0);
+});
+
+test('頒布用に初期化: 確認の画面に、Markdown の ** がそのまま出ない', () => {
+  const source = fs.readFileSync(path.join(GAS_DIR, 'Distribute.gs'), 'utf8');
+  const body = source.slice(source.indexOf('function prepareForDistribution'));
+  const alertText = body.slice(body.indexOf('ui.alert('), body.indexOf('ui.ButtonSet.YES_NO_CANCEL'));
+
+  assert.doesNotMatch(alertText, /\*\*/);
 });
 
 // ---- カテゴリの判断の目安（_category_notes） ----------------------------

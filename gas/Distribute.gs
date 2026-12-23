@@ -78,7 +78,7 @@ function prepareForDistribution() {
     '【いいえ】空にして渡す\n' +
     '  受け取った人が自分の作品を取り込みます。\n\n' +
     'どちらも Drive の保存先の記録は消します（新しく作り直されます）。\n' +
-    '**開発用のスプレッドシートで実行しないでください。**',
+    '※ 開発用のスプレッドシートで実行しないでください。',
     ui.ButtonSet.YES_NO_CANCEL
   );
   if (choice === ui.Button.CANCEL) return;

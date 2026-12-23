@@ -398,12 +398,12 @@ function addWork() {
 
   // 作品ごとにシートを分ける前のデータ（panels / pages / chapters /
   // _characters）が残っていれば、この作品のものとして引き取る
-  var legacy = legacySheet_('panels');
-  var legacyRows = legacy ? Math.max(legacy.getLastRow() - 1, 0) : 0;
+  var legacyRows = legacyRowsToClaim_();
   if (legacyRows > 0) {
     var claim = ui.alert(
       '既存のデータがあります',
-      '作品ごとに分ける前のコマが ' + legacyRows + ' 行あります。\n' +
+      '作品ごとに分ける前のデータが ' + legacyRows + ' 行あります（' +
+      legacyKindsRemaining_().join(', ') + '）。\n' +
       'これを「' + name + '」のデータとして引き取りますか？\n\n' +
       '作品名が書かれている行は、その作品のシートへ移します。',
       ui.ButtonSet.YES_NO
