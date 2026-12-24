@@ -57,6 +57,8 @@ function onOpen() {
     .addItem('処理の状況を確認', 'showDetectionStatus')
     .addItem('データの状況を確認', 'showDataDiagnosis')
     .addItem('伝播の影響を調べる（読むだけ）', 'checkPropagationDamage')
+    .addItem('伝播の影響を戻す: 版と比べる（読むだけ）', 'comparePropagationRestore')
+    .addItem('伝播の影響を戻す: 書き戻す（承認の後）', 'restorePropagationValues')
     .addSeparator()
     .addItem('シーン値を伝播', 'propagateSceneValues')
     .addItem('データを整える', 'tidyData')

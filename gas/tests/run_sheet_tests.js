@@ -33,7 +33,8 @@ const GS_FILES = [
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'Batch.gs', 'Distribute.gs',
   'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs',
-  'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'NovelViewer.gs',
+  'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
+  'PropagationRestore.gs', 'NovelViewer.gs',
   'Code.gs'
 ];
 
@@ -1961,6 +1962,8 @@ test('伝播の影響: 怪しいシーンの一覧を出し、シートの値は
   assert.ok(html.includes('確度高 1'), html);
   assert.ok(html.includes(WORK + '\t' + VOLUME + '\t第2話\t1\t主語・中カテゴリ・あらすじ\t高\t5\t' + VOLUME + ' 第1話'));
   assert.ok(!html.includes('第3話\t1'));
+  // 表を選ぶ手間を省くボタン（クリップボードは GAS の枠の中では使えないことがあるので、選ぶだけ）
+  assert.ok(/<button[^>]*onclick="[^"]*\.select\(\)/.test(html), html);
 });
 
 test('伝播の影響: 怪しいシーンが無ければ、そう伝える', () => {
@@ -1976,6 +1979,120 @@ test('伝播の影響: メニューの「確認」の並びにある', () => {
   assert.ok(top.items.some((item) => item.handler === 'checkPropagationDamage'));
 });
 
+
+// ---- 伝播の影響を戻す（PropagationRestore.gs） ----
+
+const COPY_URL = 'https://docs.google.com/spreadsheets/d/copy_of_old_version_0001/edit';
+
+/** 伝播の前の版のコピーを用意する。第2話のシーン1は元の値を持つ。 */
+function restoreContext() {
+  const context = damagedContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  const current = context.__sheet('panels');
+  const oldRows = current.rows.map((row, i) => {
+    const copy = row.slice();
+    if (i >= 5 && i < 10) {
+      copy[col.SUBJECT - 1] = '出久';
+      copy[col.MID_CAT - 1] = '到来';
+      copy[col.SYNOPSIS - 1] = i === 9 ? '' : '第2話の元のあらすじ';
+    }
+    return copy;
+  });
+  // 古い版は列の並びが違うことがある（見出しの名前で読むことを確かめる）
+  const order = headers.map((_, i) => i).reverse();
+  const copySheet = makeSheetWithHeaders(current.getName(), order.map((i) => headers[i]),
+    oldRows.map((row) => order.map((i) => row[i])));
+  context.__opened = [];
+  context.SpreadsheetApp.openById = (id) => {
+    context.__opened.push(id);
+    return { getSheetByName: (name) => (name === current.getName() ? copySheet : null) };
+  };
+  return context;
+}
+
+test('戻す（比べる）: 版のコピーと今の値を並べて見せ、シートは変えない', () => {
+  const context = restoreContext();
+  const before = JSON.stringify(context.__sheets);
+  context.__promptAnswers.push(COPY_URL);
+
+  vm.runInContext('comparePropagationRestore()', context);
+
+  assert.strictEqual(JSON.stringify(context.__sheets), before, 'シートは変わらない');
+  assert.deepStrictEqual(context.__opened, ['copy_of_old_version_0001']);
+  const html = context.__dialogs[0].html;
+  assert.ok(html.includes('版の値に戻す 14'), html);
+  assert.ok(html.includes('版では空 1 / 版にこのコマが無い 0'), html);
+  assert.ok(html.includes(WORK + '\t' + VOLUME + '\t第2話\t1\tp005-aaa1\tあらすじ\t研修医の夜\t第2話の元のあらすじ\t版の値に戻す'), html);
+  assert.ok(html.includes('承認'), '書き戻しは承認の後だと伝える');
+});
+
+test('戻す（比べる）: URL が読めなければ、開かずに止める', () => {
+  const context = restoreContext();
+  context.__promptAnswers.push('コピーのURLです');
+  vm.runInContext('comparePropagationRestore()', context);
+  assert.deepStrictEqual(context.__opened, []);
+  assert.ok(context.__alerts.some((a) => a.includes('URL')));
+});
+
+test('戻す（書き戻す）: 承認の印が無ければ、何も書かない', () => {
+  const context = restoreContext();
+  context.__promptAnswers.push(COPY_URL);
+  vm.runInContext('comparePropagationRestore()', context);
+  const before = JSON.stringify(context.__sheets);
+
+  context.__alertAnswers.push('YES');
+  vm.runInContext('restorePropagationValues()', context);
+
+  assert.strictEqual(JSON.stringify(context.__sheets), before);
+  assert.ok(context.__alerts.some((a) => a.includes('承認')));
+});
+
+test('戻す（書き戻す）: 承認の後は「版の値に戻す」の欄だけを panel_id で書き、印は1回で消える', () => {
+  const context = restoreContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__promptAnswers.push(COPY_URL);
+  vm.runInContext('comparePropagationRestore()', context);
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('PROPAGATION_RESTORE_APPROVED', 'TRUE')", context);
+  const rows = context.__sheet('panels').rows;
+  rows[6][col.NOTE - 1] = '分析者のメモ';
+
+  context.__alertAnswers.push('YES');
+  vm.runInContext('restorePropagationValues()', context);
+
+  assert.deepStrictEqual(rows.slice(5, 10).map((r) => r[col.SUBJECT - 1]), ['出久', '出久', '出久', '出久', '出久']);
+  assert.deepStrictEqual(rows.slice(5, 10).map((r) => r[col.SYNOPSIS - 1]),
+    ['第2話の元のあらすじ', '第2話の元のあらすじ', '第2話の元のあらすじ', '第2話の元のあらすじ', '研修医の夜']);
+  assert.deepStrictEqual(rows.slice(0, 5).map((r) => r[col.SYNOPSIS - 1]), Array(5).fill('研修医の夜'), '出どころの話は変えない');
+  assert.strictEqual(rows[6][col.NOTE - 1], '分析者のメモ');
+  assert.strictEqual(vm.runInContext("PropertiesService.getScriptProperties().getProperty('PROPAGATION_RESTORE_APPROVED')", context), null);
+
+  // 2回目は印が無いので書かない
+  rows[5][col.SUBJECT - 1] = '手で直した';
+  context.__alertAnswers.push('YES');
+  vm.runInContext('restorePropagationValues()', context);
+  assert.strictEqual(rows[5][col.SUBJECT - 1], '手で直した');
+});
+
+test('戻す（書き戻す）: 確かめる問いで「いいえ」なら書かず、印も残す', () => {
+  const context = restoreContext();
+  context.__promptAnswers.push(COPY_URL);
+  vm.runInContext('comparePropagationRestore()', context);
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('PROPAGATION_RESTORE_APPROVED', 'TRUE')", context);
+  const before = JSON.stringify(context.__sheets);
+  context.__alertAnswers.push('NO');
+  vm.runInContext('restorePropagationValues()', context);
+  assert.strictEqual(JSON.stringify(context.__sheets), before);
+  assert.strictEqual(vm.runInContext("PropertiesService.getScriptProperties().getProperty('PROPAGATION_RESTORE_APPROVED')", context), 'TRUE');
+});
+
+test('戻す: メニューの「確認」の並びに、比べる・書き戻すがある', () => {
+  const context = defaultContext();
+  vm.runInContext('onOpen()', context);
+  const top = context.__menus.find((menu) => menu.title === 'コマ注釈');
+  assert.ok(top.items.some((item) => item.handler === 'comparePropagationRestore'));
+  assert.ok(top.items.some((item) => item.handler === 'restorePropagationValues'));
+});
 
 // ---- 小説のビューワー（NovelViewer.gs） ----
 

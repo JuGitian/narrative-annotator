@@ -10,15 +10,19 @@
   header .status { margin-left: auto; color: #666; }
   main { padding: 8px 16px 40px; }
   .scene { border: 1px solid #ccc; border-radius: 6px; margin: 14px 0; }
+  /* 狭い画面では列の数を減らす（固定の 4 列だと右の欄が切れる） */
   .scene-head { background: #eef3fb; padding: 6px 8px; display: grid;
-                grid-template-columns: repeat(4, 1fr); gap: 4px 8px; }
-  .scene-head .wide { grid-column: span 4; }
-  .scene-head label { font-size: 12px; color: #555; display: flex; flex-direction: column; }
-  .scene-head input, .scene-head select, .scene-head textarea { font-size: 13px; }
-  .scene-title { grid-column: span 4; font-weight: bold; }
+                grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 4px 8px; }
+  .scene-head .wide { grid-column: 1 / -1; }
+  .scene-head label { font-size: 12px; color: #555; display: flex; flex-direction: column; min-width: 0; }
+  .scene-head input, .scene-head select, .scene-head textarea { font-size: 13px; width: 100%;
+                box-sizing: border-box; min-width: 0; }
+  .scene-head input[type=checkbox] { width: auto; align-self: flex-start; }
+  .scene-title { grid-column: 1 / -1; font-weight: bold; }
   .para { display: flex; gap: 8px; padding: 4px 8px; border-top: 1px dashed #e3e3e3; line-height: 1.9; }
   .para .num { color: #999; width: 32px; text-align: right; flex: none; font-size: 12px; }
   .para .who { color: #36c; width: 72px; flex: none; font-size: 12px; }
+  .para .body { flex: 1; min-width: 0; }
   .para.kind-会話 .body { border-left: 3px solid #69c; padding-left: 6px; }
   .para.kind-心の声 .body { font-style: italic; color: #555; border-left: 3px dotted #999; padding-left: 6px; }
   .cut { flex: none; font-size: 11px; cursor: pointer; border: 1px solid #bbb; background: #fff;
@@ -132,8 +136,10 @@
     flash.onchange = function () { edit(index, 'flashback', flash.checked); };
     head.appendChild(labeled('回想', flash));
     head.appendChild(labeled('シーンの登場人物（「,」区切り）', textField(index, 'sceneChars', row.sceneChars)));
-    head.appendChild(labeled('シーンの感情（主体:感情:客体。語彙: ' + state.emotions.join('・') + '）',
-      textField(index, 'sceneEmotion', row.sceneEmotion)));
+    var emotion = textField(index, 'sceneEmotion', row.sceneEmotion);
+    emotion.placeholder = '主体:感情:客体（' + state.emotions.join('・') + '）';
+    emotion.title = '感情の語彙: ' + state.emotions.join('・');
+    head.appendChild(labeled('シーンの感情', emotion));
     head.appendChild(labeled('あらすじ', textField(index, 'synopsis', row.synopsis, true), true));
     return head;
   }

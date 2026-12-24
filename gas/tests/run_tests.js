@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -1959,6 +1959,90 @@ test('小説のビューワー: ルビを読みつきの区切りに分ける（
 });
 
 // ---- 実行 ----
+
+// ---- 伝播の影響を戻す（PropagationRestoreLogic.gs） ----
+
+test('戻す: コピーの URL・ID から、スプレッドシートの ID を取り出す', () => {
+  assert.strictEqual(context.spreadsheetIdFromText('https://docs.google.com/spreadsheets/d/abcDEF_123-xyz456789012/edit#gid=0'), 'abcDEF_123-xyz456789012');
+  assert.strictEqual(context.spreadsheetIdFromText('  abcDEF_123-xyz456789012 '), 'abcDEF_123-xyz456789012');
+  assert.strictEqual(context.spreadsheetIdFromText('https://example.com/'), '');
+  assert.strictEqual(context.spreadsheetIdFromText(''), '');
+});
+
+test('戻す: 版のコピーの行を、見出しの名前で読み、panel_id で引けるようにする（列の位置が今と違ってもよい）', () => {
+  const headers = ['panel_id', 'タイトル', 'あらすじ', '主語', '作品'];
+  const values = [
+    ['p1', '第2話', '元のあらすじ', '出久', '作品A'],
+    ['p2', '第2話', '別作品', '某', '作品B'],
+    ['', '第2話', 'ID なし', '某', '作品A'],
+  ];
+  const byPanel = norm(context.oldRowsByPanel(headers, values, '作品A'));
+  assert.deepStrictEqual(Object.keys(byPanel), ['p1']);
+  assert.strictEqual(byPanel.p1.synopsis, '元のあらすじ');
+  assert.strictEqual(byPanel.p1.subject, '出久');
+  assert.strictEqual(byPanel.p1.midCat, '');
+  // 作品の列が無い古い版は、全ての行を使う
+  const old = norm(context.oldRowsByPanel(['panel_id', '主語'], [['p9', '某']], '作品A'));
+  assert.deepStrictEqual(Object.keys(old), ['p9']);
+});
+
+function curRow(panelId, title, scene, values) {
+  return Object.assign(dmgRow('1巻', title, scene, values), { panelId });
+}
+
+test('戻す: 怪しいシーンの、怪しい列だけを、コマごとに「今の値・版の値」で並べて判定する', () => {
+  const current = [
+    curRow('a1', '第1話', 1, { subject: '斉藤', synopsis: '研修医の夜' }),
+    curRow('b1', '第2話', 1, { subject: '斉藤', synopsis: '研修医の夜' }),
+    curRow('b2', '第2話', 1, { subject: '斉藤', synopsis: '研修医の夜' }),
+    curRow('b3', '第2話', 1, { subject: '斉藤', synopsis: '研修医の夜' }),
+    curRow('b4', '第2話', 1, { subject: '斉藤', synopsis: '研修医の夜' }),
+    curRow('c1', '第2話', 2, { subject: '出久', synopsis: '関係ない' }),
+  ];
+  const items = context.findPropagationDamage(current);
+  const old = {
+    a1: { subject: '斉藤', synopsis: '研修医の夜' },
+    b1: { subject: '出久', synopsis: '元の夜' },
+    b2: { subject: '斉藤', synopsis: '' },
+    b3: { subject: '斉藤', synopsis: '研修医の夜' },
+    c1: { subject: '出久', synopsis: '関係ない' },
+  };
+  const plan = norm(context.planPropagationRestore(items, current, old));
+  const pick = (id, field) => plan.entries.find((e) => e.panelId === id && e.field === field);
+  assert.deepStrictEqual(pick('b1', 'synopsis'), {
+    volume: '1巻', title: '第2話', scene: 1, panelId: 'b1', field: 'synopsis', label: 'あらすじ',
+    current: '研修医の夜', old: '元の夜', status: 'restore'
+  });
+  assert.strictEqual(pick('b1', 'subject').status, 'restore');
+  assert.strictEqual(pick('b2', 'synopsis').status, 'old-empty');
+  assert.strictEqual(pick('b2', 'subject').status, 'same');
+  assert.strictEqual(pick('b3', 'synopsis').status, 'same');
+  assert.strictEqual(pick('b4', 'synopsis').status, 'missing');
+  // 出どころの話と、怪しくないシーンは並べない
+  assert.ok(!plan.entries.some((e) => e.panelId === 'a1' || e.panelId === 'c1'));
+  assert.deepStrictEqual(plan.counts, { restore: 2, same: 3, 'old-empty': 1, missing: 2 });
+});
+
+test('戻す: 比べた表は、表計算に貼れるタブ区切りで、判定は日本語で出す', () => {
+  const tsv = context.propagationRestoreTsv('作品A', [{
+    volume: '1巻', title: '第2話', scene: 1, panelId: 'b1', field: 'synopsis', label: 'あらすじ',
+    current: '研修医の夜', old: '元の\t夜', status: 'restore'
+  }]);
+  const lines = tsv.split('\n');
+  assert.strictEqual(lines[0], '作品\t巻\t話\tシーン\tpanel_id\t列\t今の値\t版の値\t判定');
+  assert.strictEqual(lines[1], '作品A\t1巻\t第2話\t1\tb1\tあらすじ\t研修医の夜\t元の 夜\t版の値に戻す');
+});
+
+test('戻す: 書き戻すのは「版の値に戻す」の行だけで、panel_id ごとにまとめる', () => {
+  const writes = norm(context.propagationRestoreWrites([
+    { panelId: 'b1', field: 'synopsis', old: '元の夜', status: 'restore' },
+    { panelId: 'b1', field: 'subject', old: '出久', status: 'restore' },
+    { panelId: 'b2', field: 'synopsis', old: '', status: 'old-empty' },
+    { panelId: 'b3', field: 'synopsis', old: 'x', status: 'same' },
+  ]));
+  assert.deepStrictEqual(writes, { b1: { synopsis: '元の夜', subject: '出久' } });
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
