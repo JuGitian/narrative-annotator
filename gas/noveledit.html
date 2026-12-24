@@ -1,0 +1,158 @@
+<script>
+/**
+ * 小説のビューワー（novelviewer.html）の画面の操作の純粋関数。
+ *
+ * 1つの章の段落の行（読む順）を受け取り、新しい行の配列を返す。元の配列は
+ * 変えない（保存の前に画面を閉じれば、シートは元のまま）。
+ * テスト: node gas/tests/run_tests.js（<script> を剥がして読み込む）
+ */
+
+// シーン単位の項目（同じシーンの全段落にそろえる）
+var NOVEL_EDIT_SCENE_FIELDS = [
+  'subject', 'midCat', 'subCat', 'object', 'synopsis',
+  'sceneChars', 'sceneEmotion', 'viewpoint', 'flashback'
+];
+
+/** 行を写す（元の行を変えないため）。 */
+function novelEditCopy_(rows) {
+  return rows.map(function (row) {
+    var copy = {};
+    Object.keys(row).forEach(function (key) { copy[key] = row[key]; });
+    return copy;
+  });
+}
+
+/**
+ * 各行がどのシーンのまとまりに入るかを返す。
+ * まだシーンの無い段落は、前の段落のシーンの続きとして扱う。
+ */
+function novelEditSegments_(rows) {
+  var segments = [];
+  var current = -1;
+  var previous = null;
+  rows.forEach(function (row, index) {
+    var scene = String(row.scene == null ? '' : row.scene);
+    if (index === 0 || (scene !== '' && scene !== previous)) current += 1;
+    if (scene !== '') previous = scene;
+    segments.push(current);
+  });
+  return segments;
+}
+
+/** まとまりの順に、シーン番号を 1 から振る。 */
+function novelEditRenumber_(rows, segments) {
+  var number = 0;
+  var last = null;
+  rows.forEach(function (row, index) {
+    if (segments[index] !== last) { number += 1; last = segments[index]; }
+    row.scene = number;
+  });
+  return rows;
+}
+
+/** from の行のシーン単位の項目を to の行へ写す。 */
+function novelEditCopyFields_(from, to) {
+  NOVEL_EDIT_SCENE_FIELDS.forEach(function (field) { to[field] = from[field]; });
+}
+
+/**
+ * index の段落の前の区切りを、置く・外す。
+ *
+ * 置くと、その段落からシーンの終わりまでが新しいシーンになり、元のシーンの
+ * 値が複製される。外すと、前のシーンに入り、前のシーンの値がそろう。
+ * どちらの場合も、章の中でシーン番号を振り直す。章の先頭の区切りは外せない。
+ *
+ * @param {Array<Object>} rows 1つの章の段落の行（読む順）
+ * @param {number} index 段落の位置（0 から）
+ * @return {Array<Object>} 新しい行
+ */
+function novelEditToggleBreak(rows, index) {
+  var out = novelEditCopy_(rows);
+  if (index <= 0 || index >= out.length) return out;
+
+  var segments = novelEditSegments_(out);
+  var before = segments[index - 1];
+  var here = segments[index];
+  var firstOf = function (segment) { return out[segments.indexOf(segment)]; };
+
+  if (before !== here) {
+    var source = firstOf(before);
+    out.forEach(function (row, i) {
+      if (segments[i] !== here) return;
+      novelEditCopyFields_(source, row);
+      segments[i] = before;
+    });
+  } else {
+    var original = firstOf(here);
+    var split = Math.max.apply(null, segments) + 1;
+    for (var i = index; i < out.length && segments[i] === here; i++) {
+      novelEditCopyFields_(original, out[i]);
+      segments[i] = split;
+    }
+  }
+  return novelEditRenumber_(out, segments);
+}
+
+/**
+ * シーン単位の項目を直す。同じシーンの全段落に同じ値を入れる。
+ * @param {Array<Object>} rows 1つの章の段落の行
+ * @param {number} index シーンの中のどれかの段落の位置
+ * @param {string} field NOVEL_EDIT_SCENE_FIELDS のどれか
+ * @param {*} value 新しい値
+ * @return {Array<Object>} 新しい行
+ */
+function novelEditSetSceneField(rows, index, field, value) {
+  var out = novelEditCopy_(rows);
+  if (NOVEL_EDIT_SCENE_FIELDS.indexOf(field) < 0) return out;
+  var segments = novelEditSegments_(out);
+  out.forEach(function (row, i) {
+    if (segments[i] === segments[index]) row[field] = value;
+  });
+  return out;
+}
+
+/**
+ * 保存する差分を作る。変わった段落の、変わった項目だけを送る。
+ * @param {Array<Object>} original 画面を開いたときの行
+ * @param {Array<Object>} rows 今の行
+ * @return {Array<{paragraph_id: string, values: Object}>} 差分
+ */
+function novelEditChanges(original, rows) {
+  var before = {};
+  original.forEach(function (row) { before[row.paragraph_id] = row; });
+  var changes = [];
+  rows.forEach(function (row) {
+    var old = before[row.paragraph_id];
+    if (!old) return;
+    var values = {};
+    ['scene'].concat(NOVEL_EDIT_SCENE_FIELDS).forEach(function (field) {
+      if (String(old[field]) !== String(row[field])) values[field] = row[field];
+    });
+    if (Object.keys(values).length > 0) changes.push({ paragraph_id: row.paragraph_id, values: values });
+  });
+  return changes;
+}
+
+/**
+ * 本文をルビの付く所で区切る（画面で <ruby> にするため）。
+ * 位置が本文と合わないルビは付けない。
+ * @param {string} text 本文
+ * @param {Array<{base: string, reading: string, start: number}>} rubies ルビ
+ * @return {Array<{text: string, reading: (string|undefined)}>} 区切り
+ */
+function novelEditRubyParts(text, rubies) {
+  var valid = (rubies || []).filter(function (ruby) {
+    return ruby && ruby.base && text.substr(ruby.start, ruby.base.length) === ruby.base;
+  }).sort(function (a, b) { return a.start - b.start; });
+  var parts = [];
+  var cursor = 0;
+  valid.forEach(function (ruby) {
+    if (ruby.start < cursor) return;
+    if (ruby.start > cursor) parts.push({ text: text.slice(cursor, ruby.start) });
+    parts.push({ text: ruby.base, reading: ruby.reading });
+    cursor = ruby.start + ruby.base.length;
+  });
+  if (cursor < text.length || parts.length === 0) parts.push({ text: text.slice(cursor) });
+  return parts;
+}
+</script>

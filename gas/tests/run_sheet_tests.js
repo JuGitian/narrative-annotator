@@ -33,6 +33,7 @@ const GS_FILES = [
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'Batch.gs', 'Distribute.gs',
   'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs',
+  'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'NovelViewer.gs',
   'Code.gs'
 ];
 
@@ -202,6 +203,8 @@ function makeContext(shape) {
   // 表示した警告を記録する（止めたかどうか・何を案内したかを確かめる）
   const alerts = [];
   const menus = [];
+  // 表示したダイアログ（題と中身）
+  const dialogs = [];
   // サブメニューも含め、作ったメニューをすべて記録する
   const allMenus = [];
   // ui.prompt に返す答え（テストが積む）。尋ねた文も記録する
@@ -269,9 +272,16 @@ function makeContext(shape) {
           };
           return builder;
         },
+        showModalDialog: (output, title) => { dialogs.push({ title, html: output.getContent() }); },
         ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL', YES_NO_CANCEL: 'YES_NO_CANCEL' },
         Button: { OK: 'OK', CANCEL: 'CANCEL', YES: 'YES', NO: 'NO' }
       })
+    },
+    HtmlService: {
+      createHtmlOutput: (html) => {
+        const output = { getContent: () => html, setWidth: () => output, setHeight: () => output };
+        return output;
+      }
     },
     PropertiesService: {
       getScriptProperties: () => propertyStore,
@@ -349,6 +359,7 @@ function makeContext(shape) {
   context.__sheets = sheets;
   context.__alerts = alerts;
   context.__menus = menus;
+  context.__dialogs = dialogs;
   context.__allMenus = allMenus;
   context.__promptAnswers = promptAnswers;
   context.__alertAnswers = alertAnswers;
@@ -1760,7 +1771,7 @@ test('小説: メニューに追加・取り込み・分析がある', () => {
   assert.ok(top.items.some((item) => item.submenu === '小説'), 'コマ注釈の下にある');
   assert.ok(novel, '小説のメニューがある');
   assert.deepStrictEqual(novel.items.filter((i) => i.handler).map((i) => i.handler),
-    ['addNovelWork', 'ingestNovel', 'runTextAnnotation']);
+    ['addNovelWork', 'ingestNovel', 'runTextAnnotation', 'openNovelViewer']);
 });
 
 test('小説: 作品を消すと段落のシートも消える（作品ごとのシートの種類に入っている）', () => {
@@ -1913,6 +1924,122 @@ test('小説の取り込み（PDF）: 続きを破棄すると、最初から取
   const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.page_range);
   assert.deepStrictEqual(sent, [[1, 8], [1, 8], [9, 16], [17, 20]]);
   assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b', 'p9a', 'p9b', 'p17a', 'p17b']);
+});
+
+
+// ---- 伝播の影響を調べる（読むだけ） ----
+
+function damagedContext() {
+  const context = makeContext({ panelPages: [4, 5, 6], allPages: [4, 5, 6] });
+  const col = vm.runInContext('PANELS_COL', context);
+  const rows = context.__sheet('panels').rows;
+  // 第1話のシーン1（5コマ）の値が、第2話のシーン1（5コマ）に写った状態
+  rows.forEach((row, i) => {
+    row[col.TITLE - 1] = i < 5 ? '第1話' : (i < 10 ? '第2話' : '第3話');
+    row[col.SCENE - 1] = 1;
+    if (i < 10) {
+      row[col.SUBJECT - 1] = '斉藤';
+      row[col.MID_CAT - 1] = '葛藤';
+      row[col.SYNOPSIS - 1] = '研修医の夜';
+    } else {
+      row[col.SUBJECT - 1] = '出久';
+      row[col.SYNOPSIS - 1] = '別の夜';
+    }
+  });
+  return context;
+}
+
+test('伝播の影響: 怪しいシーンの一覧を出し、シートの値は変えない', () => {
+  const context = damagedContext();
+  const before = JSON.stringify(context.__sheets);
+
+  vm.runInContext('checkPropagationDamage()', context);
+
+  assert.strictEqual(JSON.stringify(context.__sheets), before, 'シートは変わらない');
+  assert.strictEqual(context.__dialogs.length, 1);
+  const html = context.__dialogs[0].html;
+  assert.ok(html.includes('確度高 1'), html);
+  assert.ok(html.includes(WORK + '\t' + VOLUME + '\t第2話\t1\t主語・中カテゴリ・あらすじ\t高\t5\t' + VOLUME + ' 第1話'));
+  assert.ok(!html.includes('第3話\t1'));
+});
+
+test('伝播の影響: 怪しいシーンが無ければ、そう伝える', () => {
+  const context = makeContext({ panelPages: [4], allPages: [4] });
+  vm.runInContext('checkPropagationDamage()', context);
+  assert.ok(context.__alerts.some((a) => a.includes('見つかりませんでした')));
+});
+
+test('伝播の影響: メニューの「確認」の並びにある', () => {
+  const context = defaultContext();
+  vm.runInContext('onOpen()', context);
+  const top = context.__menus.find((menu) => menu.title === 'コマ注釈');
+  assert.ok(top.items.some((item) => item.handler === 'checkPropagationDamage'));
+});
+
+
+// ---- 小説のビューワー（NovelViewer.gs） ----
+
+// vm の別レルムの値を比べられる形にする
+const norm = (value) => JSON.parse(JSON.stringify(value));
+
+function viewerContext() {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext('runTextAnnotation()', context);
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ', ''], [['甲', '衝突', '口論', '決闘']]);
+  return context;
+}
+
+test('小説のビューワー: 章の段落を、JSON の本文とシートの値を合わせて返す', () => {
+  const context = viewerContext();
+  const data = norm(vm.runInContext("getNovelViewerData('', '')", context));
+
+  assert.strictEqual(data.work, NOVEL);
+  assert.deepStrictEqual(data.chapters, [
+    { volume: 'hashire_merosu', title: '試しの話' }, { volume: 'hashire_merosu', title: '二' }
+  ]);
+  assert.deepStrictEqual(data.rows.map((r) => r.paragraph_id), ['ta', 'tb', 'tc']);
+  assert.strictEqual(data.rows[0].text, 'メロスは激怒した。');
+  assert.strictEqual(data.rows[1].kind, '会話');
+  assert.strictEqual(data.rows[1].speaker, 'メロス');
+  assert.strictEqual(data.rows[0].midCat, '衝突');
+  assert.deepStrictEqual(data.categories, [{ domain: '甲', mid: '衝突', subs: ['口論', '決闘'] }]);
+
+  const second = norm(vm.runInContext("getNovelViewerData('hashire_merosu', '二')", context));
+  assert.deepStrictEqual(second.rows.map((r) => r.paragraph_id), ['td']);
+});
+
+test('小説のビューワー: 開いて読むだけなら、シートは変わらない', () => {
+  const context = viewerContext();
+  const before = JSON.stringify(context.__novelSheet().rows);
+  vm.runInContext("getNovelViewerData('', '')", context);
+  assert.strictEqual(JSON.stringify(context.__novelSheet().rows), before);
+});
+
+test('小説のビューワー: 保存は paragraph_id で突き合わせ、決まった列だけに書く', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  rows[2][col.NOTE - 1] = '分析者のメモ';
+
+  const result = norm(vm.runInContext(`saveNovelViewerChanges(${JSON.stringify(NOVEL)}, [
+    { paragraph_id: 'tc', values: { scene: 3, synopsis: '走り出す', midCat: '到来', NOTE: '書かない', flashback: true } },
+    { paragraph_id: 'zz', values: { scene: 9 } }
+  ])`, context));
+
+  assert.strictEqual(result.updated, 1);
+  assert.strictEqual(rows[2][col.SCENE - 1], 3);
+  assert.strictEqual(rows[2][col.SYNOPSIS - 1], '走り出す');
+  assert.strictEqual(rows[2][col.MID_CAT - 1], '到来');
+  assert.strictEqual(rows[2][col.FLASHBACK - 1], true);
+  assert.strictEqual(rows[2][col.NOTE - 1], '分析者のメモ');
+  assert.strictEqual(rows[0][col.SCENE - 1], 1);
+});
+
+test('小説のビューワー: 開いた後に作業中の作品が変わっていたら、保存しない', () => {
+  const context = viewerContext();
+  assert.throws(() => vm.runInContext("saveNovelViewerChanges('別の作品', [])", context), /作品/);
 });
 
 

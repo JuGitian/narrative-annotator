@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; font-size: 14px; margin: 0; color: #222; }
+  header { position: sticky; top: 0; background: #f6f6f6; border-bottom: 1px solid #ccc;
+           padding: 8px 12px; display: flex; gap: 8px; align-items: center; z-index: 2; }
+  header .status { margin-left: auto; color: #666; }
+  main { padding: 8px 16px 40px; }
+  .scene { border: 1px solid #ccc; border-radius: 6px; margin: 14px 0; }
+  .scene-head { background: #eef3fb; padding: 6px 8px; display: grid;
+                grid-template-columns: repeat(4, 1fr); gap: 4px 8px; }
+  .scene-head .wide { grid-column: span 4; }
+  .scene-head label { font-size: 12px; color: #555; display: flex; flex-direction: column; }
+  .scene-head input, .scene-head select, .scene-head textarea { font-size: 13px; }
+  .scene-title { grid-column: span 4; font-weight: bold; }
+  .para { display: flex; gap: 8px; padding: 4px 8px; border-top: 1px dashed #e3e3e3; line-height: 1.9; }
+  .para .num { color: #999; width: 32px; text-align: right; flex: none; font-size: 12px; }
+  .para .who { color: #36c; width: 72px; flex: none; font-size: 12px; }
+  .para.kind-会話 .body { border-left: 3px solid #69c; padding-left: 6px; }
+  .para.kind-心の声 .body { font-style: italic; color: #555; border-left: 3px dotted #999; padding-left: 6px; }
+  .cut { flex: none; font-size: 11px; cursor: pointer; border: 1px solid #bbb; background: #fff;
+         border-radius: 4px; height: 22px; }
+  .cut:hover { background: #ffe9c7; }
+  rt { font-size: 9px; color: #777; }
+  .dirty { color: #c60; font-weight: bold; }
+</style>
+</head>
+<body>
+<header>
+  <select id="chapter"></select>
+  <button id="save" disabled>保存</button>
+  <span class="status" id="status">読み込み中…</span>
+</header>
+<main id="main"></main>
+
+<?!= include('noveledit'); ?>
+<script>
+  // 画面の状態。編集中はサーバーを呼ばない（保存のときにまとめて送る）
+  var state = { work: '', chapters: [], volume: '', title: '', original: [], rows: [],
+                categories: [], emotions: [] };
+
+  function isDirty() { return novelEditChanges(state.original, state.rows).length > 0; }
+
+  function setStatus(text, dirty) {
+    var el = document.getElementById('status');
+    el.textContent = text;
+    el.className = 'status' + (dirty ? ' dirty' : '');
+    document.getElementById('save').disabled = !dirty;
+  }
+
+  function load(volume, title) {
+    setStatus('読み込み中…');
+    google.script.run
+      .withSuccessHandler(function (data) {
+        state.work = data.work; state.chapters = data.chapters;
+        state.volume = data.volume; state.title = data.title;
+        state.original = data.rows; state.rows = novelEditCopy_(data.rows);
+        state.categories = data.categories; state.emotions = data.emotions;
+        renderChapters(); render();
+        setStatus(data.rows.length + ' 段落');
+      })
+      .withFailureHandler(function (error) { setStatus('読み込めませんでした: ' + error.message); })
+      .getNovelViewerData(volume || '', title || '');
+  }
+
+  function renderChapters() {
+    var select = document.getElementById('chapter');
+    select.innerHTML = '';
+    state.chapters.forEach(function (c, i) {
+      var option = document.createElement('option');
+      option.value = i;
+      option.textContent = c.volume + ' / ' + c.title;
+      if (c.volume === state.volume && c.title === state.title) option.selected = true;
+      select.appendChild(option);
+    });
+  }
+
+  function el(tag, attrs, text) {
+    var node = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (key) { node.setAttribute(key, attrs[key]); });
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function subsOf(mid) {
+    var found = state.categories.filter(function (c) { return c.mid === mid; })[0];
+    return found ? found.subs : [];
+  }
+
+  function selectField(index, field, value, options) {
+    var select = el('select');
+    var list = options.indexOf(value) >= 0 || value === '' ? options : [value].concat(options);
+    [''].concat(list).forEach(function (option) {
+      var o = el('option', { value: option }, option || '（未選択）');
+      if (option === value) o.selected = true;
+      select.appendChild(o);
+    });
+    select.onchange = function () { edit(index, field, select.value); };
+    return select;
+  }
+
+  function textField(index, field, value, multiline) {
+    var input = multiline ? el('textarea', { rows: 2 }) : el('input', { type: 'text' });
+    input.value = value;
+    input.onchange = function () { edit(index, field, input.value); };
+    return input;
+  }
+
+  function labeled(text, control, wide) {
+    var label = el('label', wide ? { 'class': 'wide' } : {});
+    label.appendChild(document.createTextNode(text));
+    label.appendChild(control);
+    return label;
+  }
+
+  function sceneHead(index) {
+    var row = state.rows[index];
+    var head = el('div', { 'class': 'scene-head' });
+    head.appendChild(el('div', { 'class': 'scene-title' },
+      'シーン ' + (row.scene === '' ? '（未分析）' : row.scene)));
+    head.appendChild(labeled('主語', textField(index, 'subject', row.subject)));
+    head.appendChild(labeled('中カテゴリ', selectField(index, 'midCat', row.midCat,
+      state.categories.map(function (c) { return c.mid; }))));
+    head.appendChild(labeled('小カテゴリ', selectField(index, 'subCat', row.subCat, subsOf(row.midCat))));
+    head.appendChild(labeled('目的語', textField(index, 'object', row.object)));
+    head.appendChild(labeled('視点', textField(index, 'viewpoint', row.viewpoint)));
+    var flash = el('input', { type: 'checkbox' });
+    flash.checked = Boolean(row.flashback);
+    flash.onchange = function () { edit(index, 'flashback', flash.checked); };
+    head.appendChild(labeled('回想', flash));
+    head.appendChild(labeled('シーンの登場人物（「,」区切り）', textField(index, 'sceneChars', row.sceneChars)));
+    head.appendChild(labeled('シーンの感情（主体:感情:客体。語彙: ' + state.emotions.join('・') + '）',
+      textField(index, 'sceneEmotion', row.sceneEmotion)));
+    head.appendChild(labeled('あらすじ', textField(index, 'synopsis', row.synopsis, true), true));
+    return head;
+  }
+
+  function paragraph(index) {
+    var row = state.rows[index];
+    var line = el('div', { 'class': 'para kind-' + row.kind });
+    line.appendChild(el('span', { 'class': 'num' }, row.number));
+    line.appendChild(el('span', { 'class': 'who' }, row.kind === '会話' ? (row.speaker || '（話者？）') : row.kind));
+    var body = el('span', { 'class': 'body' });
+    novelEditRubyParts(row.text, row.rubies).forEach(function (part) {
+      if (!part.reading) { body.appendChild(document.createTextNode(part.text)); return; }
+      var ruby = el('ruby');
+      ruby.appendChild(document.createTextNode(part.text));
+      ruby.appendChild(el('rt', {}, part.reading));
+      body.appendChild(ruby);
+    });
+    line.appendChild(body);
+    if (index > 0) {
+      var cut = el('button', { 'class': 'cut', title: 'この段落の前で、シーンを分ける・つなぐ' },
+        isSceneStart(index) ? 'ここで分けない' : 'ここで分ける');
+      cut.onclick = function () { state.rows = novelEditToggleBreak(state.rows, index); render(); };
+      line.appendChild(cut);
+    }
+    return line;
+  }
+
+  // 区切りの操作（noveledit.html）と同じまとまりで判定する。シーンの無い
+  // 段落は、前のシーンの続きとして同じ箱に入る
+  function isSceneStart(index) {
+    var segments = novelEditSegments_(state.rows);
+    return index === 0 || segments[index] !== segments[index - 1];
+  }
+
+  function render() {
+    var main = document.getElementById('main');
+    main.innerHTML = '';
+    var box = null;
+    state.rows.forEach(function (row, index) {
+      if (isSceneStart(index)) {
+        box = el('div', { 'class': 'scene' });
+        box.appendChild(sceneHead(index));
+        main.appendChild(box);
+      }
+      box.appendChild(paragraph(index));
+    });
+    var count = novelEditChanges(state.original, state.rows).length;
+    setStatus(count ? '保存していない変更: ' + count + ' 段落' : state.rows.length + ' 段落', count > 0);
+  }
+
+  function edit(index, field, value) {
+    state.rows = novelEditSetSceneField(state.rows, index, field, value);
+    // 中カテゴリを変えたら、合わない小カテゴリを外す
+    if (field === 'midCat' && subsOf(value).indexOf(state.rows[index].subCat) < 0) {
+      state.rows = novelEditSetSceneField(state.rows, index, 'subCat', '');
+    }
+    render();
+  }
+
+  document.getElementById('chapter').onchange = function (event) {
+    var chosen = state.chapters[Number(event.target.value)];
+    if (isDirty() && !confirm('保存していない変更を捨てて、章を切り替えますか？')) {
+      renderChapters();
+      return;
+    }
+    load(chosen.volume, chosen.title);
+  };
+
+  document.getElementById('save').onclick = function () {
+    var changes = novelEditChanges(state.original, state.rows);
+    if (changes.length === 0) return;
+    setStatus('保存中…');
+    document.getElementById('save').disabled = true;
+    google.script.run
+      .withSuccessHandler(function (result) {
+        state.original = novelEditCopy_(state.rows);
+        render();
+        setStatus(result.updated + ' 段落を保存しました');
+      })
+      .withFailureHandler(function (error) { setStatus('保存できませんでした: ' + error.message, true); })
+      .saveNovelViewerChanges(state.work, changes);
+  };
+
+  window.onbeforeunload = function () { return isDirty() ? '保存していない変更があります' : undefined; };
+
+  load('', '');
+</script>
+</body>
+</html>

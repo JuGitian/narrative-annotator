@@ -15,9 +15,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
-const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html'];
+const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
 const context = vm.createContext({ console });
 
@@ -1821,6 +1821,141 @@ test('小説の取り込み: 1つだけならそのまま（TXT と同じ形）'
   const doc = partDoc('t', [['一', ['a']]]);
   const merged = norm(context.mergeNovelDocs([doc]));
   assert.deepStrictEqual(merged.chapters, norm(doc.chapters));
+});
+
+// ---- 伝播の影響を調べる（#74 の不具合。読むだけ） ----
+
+function dmgRow(volume, title, scene, values) {
+  return Object.assign({ volume, title, scene, subject: '', midCat: '', subCat: '', object: '',
+    synopsis: '', sceneChars: '', sceneEmotion: '' }, values || {});
+}
+
+test('伝播の影響: 別の話の同じシーン番号で、最初に出た値と全く同じなら怪しい', () => {
+  const rows = [
+    dmgRow('1巻', '第1話', 1, { subject: '斉藤', midCat: '葛藤', synopsis: '研修医の夜' }),
+    dmgRow('1巻', '第1話', 1, { subject: '斉藤', midCat: '葛藤', synopsis: '研修医の夜' }),
+    dmgRow('1巻', '第2話', 1, { subject: '斉藤', midCat: '葛藤', synopsis: '研修医の夜' }),
+    dmgRow('1巻', '第2話', 2, { subject: '出久', midCat: '到来', synopsis: '別の話' }),
+  ];
+  const result = norm(context.findPropagationDamage(rows));
+  assert.deepStrictEqual(result, [{
+    volume: '1巻', title: '第2話', scene: 1, sourceVolume: '1巻', sourceTitle: '第1話',
+    fields: ['主語', '中カテゴリ', 'あらすじ'], sure: true, rows: 1
+  }]);
+});
+
+test('伝播の影響: あらすじが違えば「確度低」（カテゴリが同じなのは普通にある）', () => {
+  const rows = [
+    dmgRow('1巻', '第1話', 1, { midCat: '葛藤', synopsis: 'A' }),
+    dmgRow('1巻', '第2話', 1, { midCat: '葛藤', synopsis: 'B' }),
+  ];
+  const result = norm(context.findPropagationDamage(rows));
+  assert.strictEqual(result.length, 1);
+  assert.deepStrictEqual(result[0].fields, ['中カテゴリ']);
+  assert.strictEqual(result[0].sure, false);
+});
+
+test('伝播の影響: 値が違う・空・シーンが空なら数えない。同じ話の中は数えない', () => {
+  const rows = [
+    dmgRow('1巻', '第1話', 1, { subject: '斉藤' }),
+    dmgRow('1巻', '第1話', 1, { subject: '斉藤' }),
+    dmgRow('1巻', '第2話', 1, { subject: '出久' }),
+    dmgRow('1巻', '第3話', 1, {}),
+    dmgRow('1巻', '第3話', '', { subject: '斉藤' }),
+  ];
+  assert.deepStrictEqual(norm(context.findPropagationDamage(rows)), []);
+});
+
+test('伝播の影響: 値の出どころは、項目ごとにシートの上から最初の空でない値（巻をまたいでも）', () => {
+  const rows = [
+    dmgRow('1巻', '第1話', 3, { subject: '' , synopsis: 'X' }),
+    dmgRow('1巻', '第2話', 3, { subject: '王', synopsis: 'Y' }),
+    dmgRow('2巻', '第9話', 3, { subject: '王', synopsis: 'X' }),
+  ];
+  const result = norm(context.findPropagationDamage(rows));
+  assert.deepStrictEqual(result.map((r) => [r.volume, r.title, r.fields, r.sure]), [
+    ['2巻', '第9話', ['主語', 'あらすじ'], true]
+  ]);
+});
+
+test('伝播の影響: 一覧を、作品・巻・話・シーン・列・確度の表にする', () => {
+  const lines = context.propagationDamageTsv([{ work: 'BJ', items: [{
+    volume: '1巻', title: '第2話', scene: 1, sourceVolume: '1巻', sourceTitle: '第1話',
+    fields: ['主語', 'あらすじ'], sure: true, rows: 5 }] }]).split('\n');
+  assert.strictEqual(lines[0], '作品\t巻\t話\tシーン\t同じだった列\t確度\tコマ数\t値の出どころ');
+  assert.strictEqual(lines[1], 'BJ\t1巻\t第2話\t1\t主語・あらすじ\t高\t5\t1巻 第1話');
+});
+
+// ---- 小説のビューワー: 区切りの置き直しとシーン単位の項目（noveledit.html） ----
+
+function vrow(id, scene, values) {
+  return Object.assign({ paragraph_id: id, scene, subject: '', midCat: '', subCat: '', object: '',
+    synopsis: '', sceneChars: '', sceneEmotion: '', viewpoint: '', flashback: false }, values || {});
+}
+
+function viewerRows() {
+  return [
+    vrow('a', 1, { subject: 'メロス', midCat: '衝突', synopsis: '激怒する' }),
+    vrow('b', 1, { subject: 'メロス', midCat: '衝突', synopsis: '激怒する' }),
+    vrow('c', 1, { subject: 'メロス', midCat: '衝突', synopsis: '激怒する' }),
+    vrow('d', 2, { subject: '王', midCat: '秩序', synopsis: '王と対峙' }),
+    vrow('e', 2, { subject: '王', midCat: '秩序', synopsis: '王と対峙' })
+  ];
+}
+
+test('小説のビューワー: 区切りを置くと、シーンが分かれて後ろの番号が振り直される', () => {
+  const rows = norm(context.novelEditToggleBreak(viewerRows(), 2));
+  assert.deepStrictEqual(rows.map((r) => r.scene), [1, 1, 2, 3, 3]);
+  // 新しいシーンには、元のシーンの値が複製される（そのあと直す）
+  assert.strictEqual(rows[2].synopsis, '激怒する');
+  assert.strictEqual(rows[3].synopsis, '王と対峙');
+});
+
+test('小説のビューワー: 区切りを外すと、前のシーンに入り、前のシーンの値がそろう', () => {
+  const rows = norm(context.novelEditToggleBreak(viewerRows(), 3));
+  assert.deepStrictEqual(rows.map((r) => r.scene), [1, 1, 1, 1, 1]);
+  assert.deepStrictEqual(rows.map((r) => r.subject), ['メロス', 'メロス', 'メロス', 'メロス', 'メロス']);
+  assert.strictEqual(rows[4].synopsis, '激怒する');
+});
+
+test('小説のビューワー: 章の先頭の区切りは外せない', () => {
+  assert.deepStrictEqual(norm(context.novelEditToggleBreak(viewerRows(), 0)), norm(viewerRows()));
+});
+
+test('小説のビューワー: 元の配列は変えない（保存前に閉じてもシートの値は元のまま）', () => {
+  const original = viewerRows();
+  context.novelEditToggleBreak(original, 2);
+  assert.deepStrictEqual(norm(original), norm(viewerRows()));
+});
+
+test('小説のビューワー: シーン単位の項目の修正は、同じシーンの全段落に入る', () => {
+  const rows = norm(context.novelEditSetSceneField(viewerRows(), 4, 'midCat', '到来'));
+  assert.deepStrictEqual(rows.map((r) => r.midCat), ['衝突', '衝突', '衝突', '到来', '到来']);
+});
+
+test('小説のビューワー: まだシーンの無い段落にも、区切りで番号が付く', () => {
+  const rows = [vrow('a', 1), vrow('b', ''), vrow('c', '')];
+  const result = norm(context.novelEditToggleBreak(rows, 1));
+  assert.deepStrictEqual(result.map((r) => r.scene), [1, 2, 2]);
+});
+
+test('小説のビューワー: 保存するのは、変わった段落の変わった項目だけ', () => {
+  const edited = context.novelEditSetSceneField(context.novelEditToggleBreak(viewerRows(), 2), 2, 'synopsis', '走り出す');
+  const changes = norm(context.novelEditChanges(viewerRows(), edited));
+  assert.deepStrictEqual(changes, [
+    { paragraph_id: 'c', values: { scene: 2, synopsis: '走り出す' } },
+    { paragraph_id: 'd', values: { scene: 3 } },
+    { paragraph_id: 'e', values: { scene: 3 } }
+  ]);
+});
+
+test('小説のビューワー: ルビを読みつきの区切りに分ける（付く字の位置は本文の何文字目か）', () => {
+  const parts = norm(context.novelEditRubyParts('メロスは激怒した。', [{ base: '激怒', reading: 'げきど', start: 4 }]));
+  assert.deepStrictEqual(parts, [
+    { text: 'メロスは' }, { text: '激怒', reading: 'げきど' }, { text: 'した。' }
+  ]);
+  // 位置が本文と合わないルビは付けない（壊れた JSON でも本文は出す）
+  assert.deepStrictEqual(norm(context.novelEditRubyParts('あいう', [{ base: 'x', reading: 'y', start: 1 }])), [{ text: 'あいう' }]);
 });
 
 // ---- 実行 ----

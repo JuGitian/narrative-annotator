@@ -27,7 +27,8 @@ function onOpen() {
   var novel = ui.createMenu('小説')
     .addItem('分析対象を追加（小説）', 'addNovelWork')
     .addItem('小説を取り込む（TXT・PDF・画像）', 'ingestNovel')
-    .addItem('AIで物語構造を分析（小説）', 'runTextAnnotation');
+    .addItem('AIで物語構造を分析（小説）', 'runTextAnnotation')
+    .addItem('段落のビューワーを開く', 'openNovelViewer');
 
   var admin = ui.createMenu('管理')
     .addItem('初期セットアップ', 'setupSheets')
@@ -55,6 +56,7 @@ function onOpen() {
     .addSeparator()
     .addItem('処理の状況を確認', 'showDetectionStatus')
     .addItem('データの状況を確認', 'showDataDiagnosis')
+    .addItem('伝播の影響を調べる（読むだけ）', 'checkPropagationDamage')
     .addSeparator()
     .addItem('シーン値を伝播', 'propagateSceneValues')
     .addItem('データを整える', 'tidyData')
