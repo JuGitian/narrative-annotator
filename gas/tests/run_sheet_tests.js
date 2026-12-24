@@ -31,7 +31,7 @@ const GS_FILES = [
   'Structure.gs', 'StructureLogic.gs', 'Works.gs', 'SheetIO.gs',
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
-  'GoldSheetLogic.gs', 'GoldSheet.gs',
+  'GoldSheetLogic.gs', 'GoldSheet.gs', 'Batch.gs', 'Distribute.gs',
   'Code.gs'
 ];
 
@@ -203,6 +203,8 @@ function makeContext(shape) {
   const menus = [];
   // ui.prompt に返す答え（テストが積む）。尋ねた文も記録する
   const promptAnswers = [];
+  // ui.alert のボタンの答え（テストが積む。無ければ OK）
+  const alertAnswers = [];
   const prompts = [];
 
   // シートの列数は種類ごとに違う。定数を読んだあとで本物に差し替える
@@ -239,7 +241,10 @@ function makeContext(shape) {
         return builder;
       },
       getUi: () => ({
-        alert: (...args) => { alerts.push(args.join('\n')); return 'OK'; },
+        alert: (...args) => {
+          alerts.push(args.join('\n'));
+          return alertAnswers.length > 0 ? alertAnswers.shift() : 'OK';
+        },
         prompt: (...args) => {
           prompts.push(args.join('\n'));
           const answer = promptAnswers.length > 0 ? promptAnswers.shift() : null;
@@ -340,6 +345,7 @@ function makeContext(shape) {
   context.__alerts = alerts;
   context.__menus = menus;
   context.__promptAnswers = promptAnswers;
+  context.__alertAnswers = alertAnswers;
   context.__prompts = prompts;
   context.__sheet = (kind) => sheets[named(kind)];
   context.__makeSheet = makeSheet;
@@ -1320,6 +1326,38 @@ test('正解の入力シート: メニューにあり、移行前は入口で止
 test('正解の入力シート: 作品を消すと一緒に消える（作品ごとのシートの種類に入っている）', () => {
   const kinds = Array.from(vm.runInContext('WORK_SHEET_KINDS', defaultContext()));
   assert.ok(kinds.includes('_gold'));
+});
+
+/** 正解の入力シートを作ったあとの状態で、頒布用に初期化する。 */
+function distributeWithGold(button) {
+  const context = goldContext();
+  context.__promptAnswers.push('1');
+  vm.runInContext('createGoldEntrySheet()', context);
+  assert.ok(goldSheet(context), '前提: 正解の入力シートがある');
+  // トリガーの削除は ScriptApp を使うので、ここでは何もしないものに替える
+  vm.runInContext('removeResumeTriggers_ = function () {};', context);
+  context.__alertAnswers.push(button);
+  vm.runInContext('prepareForDistribution()', context);
+  return context;
+}
+
+test('頒布用に初期化: データを渡すときも、正解の入力シートは配らない', () => {
+  const context = distributeWithGold('YES');
+
+  assert.strictEqual(goldSheet(context), undefined, '研究室の正解は消える');
+  assert.ok(context.__sheet('panels'), 'コマは残る');
+});
+
+test('頒布用に初期化: 空にして渡すときも、正解の入力シートは消える', () => {
+  const context = distributeWithGold('NO');
+
+  assert.strictEqual(goldSheet(context), undefined);
+});
+
+test('頒布用に初期化: キャンセルなら正解の入力シートは残る', () => {
+  const context = distributeWithGold('CANCEL');
+
+  assert.ok(goldSheet(context));
 });
 
 // ---- 手順書の通し（偽のシート）で見つかったつまずき --------------------
