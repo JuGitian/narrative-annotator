@@ -51,14 +51,23 @@ def log_usage(model_id: str, endpoint: str, response: object) -> dict:
 
     input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
     output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+    # キャッシュから読まれた分。prompt_token_count の内数で、無ければ None が入る
+    cached_tokens = int(getattr(usage, "cached_content_token_count", 0) or 0)
+    # 思考の分。candidates_token_count に含まれないが、出力の単価で課金される
+    thinking_tokens = int(getattr(usage, "thoughts_token_count", 0) or 0)
     record = {
         "event": "llm_usage",
         "endpoint": endpoint,
         "model": model_id,
         "input_tokens": input_tokens,
+        "cached_tokens": cached_tokens,
         "output_tokens": output_tokens,
+        "thinking_tokens": thinking_tokens,
         "cost_usd": round(
-            estimate_cost_usd(model_id, input_tokens, output_tokens), 6
+            estimate_cost_usd(
+                model_id, input_tokens, output_tokens + thinking_tokens, cached_tokens
+            ),
+            6,
         ),
     }
     logger.info(json.dumps(record, ensure_ascii=False))

@@ -36,19 +36,25 @@ class ModelInfo:
         input_usd_per_mtok: 入力100万トークンあたりの USD。
         output_usd_per_mtok: 出力100万トークンあたりの USD。
         note: 選定の目安。
+        cached_input_usd_per_mtok: キャッシュ済み入力100万トークンあたりの USD。
+            None は未確認（割り引かずに計算し、安く見積もらない）。
     """
 
     model_id: str
     input_usd_per_mtok: float
     output_usd_per_mtok: float
     note: str = ""
+    cached_input_usd_per_mtok: float | None = None
 
 
 # 価格は 2026-09-13 時点の公式ページ実測（docs/PHASE2_DESIGN.md §3.2）。
-# 単価はモデルの追加・改定に追従して更新すること
+# 単価はモデルの追加・改定に追従して更新すること。
+# gemini-3.5-flash-lite は 2026-12-24 に再確認し、キャッシュ済み入力の単価を足した
+# （Global の Standard。https://cloud.google.com/vertex-ai/generative-ai/pricing ）
 KNOWN_MODELS: dict[str, ModelInfo] = {
     "gemini-3.5-flash-lite": ModelInfo(
-        "gemini-3.5-flash-lite", 0.30, 2.50, "最安。まずここから試す"
+        "gemini-3.5-flash-lite", 0.30, 2.50, "最安。まずここから試す",
+        cached_input_usd_per_mtok=0.03,
     ),
     "gemini-3.8-flash": ModelInfo(
         "gemini-3.8-flash", 0.75, 3.75, "中位。2027-01-01 に倍額へ改定予定"
@@ -74,20 +80,28 @@ def model_info(model_id: str) -> ModelInfo:
     return KNOWN_MODELS.get(model_id, ModelInfo(model_id, 0.0, 0.0, "単価未登録"))
 
 
-def estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> float:
+def estimate_cost_usd(
+    model_id: str, input_tokens: int, output_tokens: int, cached_tokens: int = 0
+) -> float:
     """トークン数から費用を試算する。
 
     Args:
         model_id: モデル ID。
         input_tokens: 入力トークン数。
         output_tokens: 出力トークン数。
+        cached_tokens: 入力のうちキャッシュから読まれたトークン数（入力の内数）。
 
     Returns:
         USD での概算費用。
     """
     info = model_info(model_id)
+    cached_price = info.cached_input_usd_per_mtok
+    if cached_price is None:
+        cached_price = info.input_usd_per_mtok
+    cached = min(cached_tokens, input_tokens)
     return (
-        input_tokens / 1_000_000 * info.input_usd_per_mtok
+        (input_tokens - cached) / 1_000_000 * info.input_usd_per_mtok
+        + cached / 1_000_000 * cached_price
         + output_tokens / 1_000_000 * info.output_usd_per_mtok
     )
 

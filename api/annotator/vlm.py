@@ -11,8 +11,10 @@ HybridSceneAnnotator（知覚は汎用 VLM、分類は自前）に置き換え�
 
 import io
 import json
+import os
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from PIL import ImageDraw, ImageFont
 
@@ -28,6 +30,11 @@ from api.annotator.vertex import DEFAULT_MODEL, create_client
 # 二重に処理してしまう
 MAX_ATTEMPTS = 2
 RETRY_WAIT_SECONDS = 3
+
+TEMPERATURE = 0.2
+
+# 暗黙のキャッシュが効きやすい並びにする環境変数。既定（未設定）は今までの並び
+CACHE_FRIENDLY_ENV_VAR = "ANNOTATOR_CACHE_FRIENDLY"
 
 SYSTEM_PROMPT = """\
 あなたは物語構造分析の専門家です。日本の漫画を読み、研究室で定義された
@@ -87,6 +94,108 @@ SYSTEM_PROMPT = """\
 """
 
 
+@dataclass(frozen=True)
+class SceneRequest:
+    """モデルに送る1回分の内容。同期の呼び出しと Batch で共有する。
+
+    Attributes:
+        contents: 送る順に並べた本文。文字列は文、bytes は PNG 画像。
+        schema: 構造化出力の JSON Schema。
+        system_prompt: システムへの指示。
+        temperature: 生成の温度。
+    """
+
+    contents: tuple[str | bytes, ...]
+    schema: dict
+    system_prompt: str = SYSTEM_PROMPT
+    temperature: float = TEMPERATURE
+
+
+def cache_friendly_from_env() -> bool:
+    """暗黙のキャッシュが効きやすい並びを使うか（既定は使わない）。"""
+    value = os.environ.get(CACHE_FRIENDLY_ENV_VAR, "")
+    return value.strip().lower() in ("1", "true", "on", "yes")
+
+
+def build_scene_request(
+    pages: Sequence[dict],
+    taxonomy: Taxonomy,
+    characters: Sequence[str],
+    context: str,
+    start_scene: int,
+    emotions: EmotionTaxonomy | None = None,
+    cache_friendly: bool = False,
+) -> SceneRequest:
+    """ページ群から、モデルに送る内容を組み立てる。
+
+    暗黙のキャッシュは、呼び出しをまたいで先頭から一致する部分にだけ効く。
+    cache_friendly では、変わらない文（体系・感情の語彙・識別子の例）を画像より
+    前に出す。並べ替えるだけで、文は足しも落としもしない。
+
+    Args:
+        pages: `{"page", "image"(PIL), "panels":[{"koma","bbox"}]}` の列。
+        taxonomy: カテゴリ体系。
+        characters: 登場人物の名簿。
+        context: 直前までの流れ。
+        start_scene: シーン番号の開始値。
+        emotions: 感情の体系。
+        cache_friendly: 変わらない文を先頭に置くか。
+
+    Returns:
+        送る内容。
+    """
+    images = [_burn_panel_numbers(page["image"], page["panels"]) for page in pages]
+    koma_numbers = [panel["koma"] for page in pages for panel in page["panels"]]
+
+    # 作品と体系が同じなら変わらない文
+    vocabulary = f"【カテゴリ体系】\n{_taxonomy_text(taxonomy)}\n\n"
+    if emotions and emotions.representatives:
+        vocabulary += f"【感情の語彙】\n{_emotion_text(emotions)}\n\n"
+    identifiers = (
+        f"【名前が読み取れない人物に使う識別子の例】\n"
+        f"{', '.join(build_person_options([]))}\n\n"
+    )
+    # 呼び出しごとに変わる文
+    roster = (
+        f"【既に登場が確認できている人物】\n"
+        f"{', '.join(characters) or '（まだいません。あなたが読み取ってください）'}\n"
+        f"※同じ人物ならこの表記をそのまま使ってください\n\n"
+    )
+    current = (
+        f"【直前までの流れ】\n{context or '（ここが話の冒頭です）'}\n\n"
+        f"【今回の画像】{len(pages)}枚（読む順に並んでいます）\n"
+        f"含まれるコマ番号: {', '.join(map(str, koma_numbers))}\n"
+        f"シーン番号は {start_scene} から続けてください。"
+    )
+
+    if cache_friendly:
+        contents = (vocabulary + identifiers, *images, roster + current)
+    else:
+        contents = (*images, vocabulary + roster + identifiers + current)
+    schema = _build_schema(
+        taxonomy, emotions or EmotionTaxonomy.from_dict({"emotions": []})
+    )
+    return SceneRequest(contents=contents, schema=schema)
+
+
+def parse_scenes(text: str, characters: Sequence[str]) -> list[dict]:
+    """モデルの回答（JSON）をシーンの列にする。
+
+    Args:
+        text: 回答の JSON。
+        characters: 登場人物の名簿。
+
+    Returns:
+        シーン単位のアノテーション。
+    """
+    scenes = json.loads(text)["scenes"]
+    # 表記ゆれのまま返すと名簿が「斉藤」「斉藤さん」に分かれてしまう
+    for scene in scenes:
+        for key in ("subject", "object"):
+            scene[key] = normalize_person(scene.get(key, ""), characters)
+    return scenes
+
+
 class VlmSceneAnnotator:
     """Vertex AI の VLM でシーン分割とアノテーションを行う。"""
 
@@ -127,66 +236,36 @@ class VlmSceneAnnotator:
         Returns:
             シーン単位のアノテーション（panel_numbers を含む）。
         """
-        from google.genai import types
-
         if self._client is None:
             self._client = create_client()
 
-        parts = [
-            types.Part.from_bytes(
-                data=_burn_panel_numbers(page["image"], page["panels"]),
-                mime_type="image/png",
-            )
-            for page in pages
-        ]
-        koma_numbers = [
-            panel["koma"] for page in pages for panel in page["panels"]
-        ]
-        instruction = (
-            f"【カテゴリ体系】\n{_taxonomy_text(taxonomy)}\n\n"
-            + (f"【感情の語彙】\n{_emotion_text(emotions)}\n\n" if emotions and
-               emotions.representatives else "") +
-            f"【既に登場が確認できている人物】\n"
-            f"{', '.join(characters) or '（まだいません。あなたが読み取ってください）'}\n"
-            f"※同じ人物ならこの表記をそのまま使ってください\n\n"
-            f"【名前が読み取れない人物に使う識別子の例】\n"
-            f"{', '.join(build_person_options([]))}\n\n"
-            f"【直前までの流れ】\n{context or '（ここが話の冒頭です）'}\n\n"
-            f"【今回の画像】{len(pages)}枚（読む順に並んでいます）\n"
-            f"含まれるコマ番号: {', '.join(map(str, koma_numbers))}\n"
-            f"シーン番号は {start_scene} から続けてください。"
+        request = build_scene_request(
+            pages, taxonomy, characters, context, start_scene, emotions,
+            cache_friendly=cache_friendly_from_env(),
         )
+        response = self._generate_with_retry(request)
+        return parse_scenes(response.text, characters)
 
-        response = self._generate_with_retry(
-            parts, instruction, taxonomy, characters, emotions
-        )
-        scenes = json.loads(response.text)["scenes"]
-        # 表記ゆれのまま返すと名簿が「斉藤」「斉藤さん」に分かれてしまう
-        for scene in scenes:
-            for key in ("subject", "object"):
-                scene[key] = normalize_person(scene.get(key, ""), characters)
-        return scenes
-
-    def _generate_with_retry(
-        self, parts, instruction, taxonomy, characters, emotions=None
-    ):
+    def _generate_with_retry(self, request: SceneRequest):
         """一時的な失敗を再試行しながら生成する。"""
         from google.genai import types
 
-        schema = _build_schema(
-            taxonomy, emotions or EmotionTaxonomy.from_dict({"emotions": []})
-        )
+        contents = [
+            types.Part.from_bytes(data=part, mime_type="image/png")
+            if isinstance(part, bytes) else part
+            for part in request.contents
+        ]
         last_error: Exception | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
                 response = self._client.models.generate_content(
                     model=self._model_id,
-                    contents=[*parts, instruction],
+                    contents=contents,
                     config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
+                        system_instruction=request.system_prompt,
                         response_mime_type="application/json",
-                        response_schema=schema,
-                        temperature=0.2,
+                        response_schema=request.schema,
+                        temperature=request.temperature,
                     ),
                 )
                 log_usage(self._model_id, "annotate", response)

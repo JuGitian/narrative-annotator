@@ -338,6 +338,21 @@ API_KEY="$(openssl rand -hex 32)" ./scripts/deploy_cloud_run.sh   # 新規作成
   `gcloud run services update manga-panel-api --project <PROJECT_ID> --region asia-northeast1 --update-env-vars LLM_DAILY_CALL_LIMIT=<回数>`
   を実行します（0 で上限なし）。デプロイスクリプトは環境変数を `--update-env-vars` で足すだけなので、再デプロイしても設定した回数は残ります
 
+### AI 分析の費用を下げる（切り替え・効果は未確認）
+
+環境変数 `ANNOTATOR_CACHE_FRIENDLY=1` で、AI に送る内容の並びを Vertex AI の暗黙のキャッシュが
+効きやすい形に変えます。既定（未設定）は今までの並びです。
+
+```bash
+gcloud run services update <サービス名> --project <PROJECT_ID> --region <リージョン> \
+  --update-env-vars ANNOTATOR_CACHE_FRIENDLY=1      # 戻すときは --remove-env-vars ANNOTATOR_CACHE_FRIENDLY
+python3 scripts/estimate_cost.py --chapters 3.6 --volumes 13 --hit-rate 0.3   # 費用の見込み（API は呼ばない）
+```
+
+効いているかは、ログの `llm_usage` の `cached_tokens` で分かります（0 のままなら効いていません）。
+精度への影響は測っていないので、切り替えたら結果を見比べてください。Batch 推論はまだ使えません。
+詳しくは [docs/PHASE2_DESIGN.md](docs/PHASE2_DESIGN.md) §3.6。
+
 ### テスト
 
 ```bash
