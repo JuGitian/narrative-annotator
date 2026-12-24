@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html'];
 
@@ -1505,6 +1505,80 @@ test('接尾辞: 切り詰めたあとで衝突しても連番が付く', () => 
   const second = context.workSheetSuffix(long, [first]);
   assert.notStrictEqual(second, first);
   assert.strictEqual(context.workSheetName('_characters', second).length <= 100, true);
+});
+
+// ---- 正解の入力シート（GoldSheetLogic） ----
+// 入力: コマの一覧 [{volume, title, scene, page, koma, panelId, deleted}]
+// 出力: シーンごとに1行。AI や人が入力済みの値は写さない
+
+function goldPanel(scene, page, koma, extra) {
+  return Object.assign({
+    volume: '1巻', title: '第1話', scene: scene, page: page, koma: koma,
+    panelId: 'p' + page + '-' + koma, deleted: false
+  }, extra || {});
+}
+
+test('正解の入力シート: シーンごとに1行で、コマの範囲と panel_ids を持つ', () => {
+  const rows = norm(context.buildGoldEntryRows([
+    goldPanel(1, 4, 1), goldPanel(1, 4, 2), goldPanel(1, 5, 3), goldPanel(2, 5, 4)
+  ], '架空作品', '1巻', '第1話'));
+  const col = (name) => context.GOLD_HEADERS.indexOf(name);
+
+  assert.strictEqual(rows.length, 2);
+  assert.strictEqual(rows[0][col('シーン')], 1);
+  assert.strictEqual(rows[0][col('ページ')], '4〜5');
+  assert.strictEqual(rows[0][col('コマ')], '1〜3');
+  assert.strictEqual(rows[0][col('panel_ids')], 'p4-1,p4-2,p5-3');
+  assert.strictEqual(rows[0][col('作品')], '架空作品');
+  assert.strictEqual(rows[1][col('ページ')], '5');
+  assert.strictEqual(rows[1][col('コマ')], '4');
+});
+
+test('正解の入力シート: 入力欄は空で、確認済は FALSE（AI の結果を見せない）', () => {
+  const rows = norm(context.buildGoldEntryRows([
+    goldPanel(1, 4, 1, { midCat: 'AIの値', subject: 'AIの主語' })
+  ], '架空作品', '1巻', '第1話'));
+  const col = (name) => context.GOLD_HEADERS.indexOf(name);
+
+  ['主語', '中カテゴリ', '小カテゴリ', '目的語', '備考'].forEach((name) => {
+    assert.strictEqual(rows[0][col(name)], '', name);
+  });
+  assert.strictEqual(rows[0][col('確認済')], false);
+});
+
+test('正解の入力シート: 別の話・別の巻・削除済み・シーン番号の無いコマは入れない', () => {
+  const rows = norm(context.buildGoldEntryRows([
+    goldPanel(1, 4, 1),
+    goldPanel(1, 4, 2, { title: '第2話' }),
+    goldPanel(1, 4, 3, { volume: '2巻' }),
+    goldPanel(1, 4, 4, { deleted: true }),
+    goldPanel('', 4, 5)
+  ], '架空作品', '1巻', '第1話'));
+
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0][context.GOLD_HEADERS.indexOf('panel_ids')], 'p4-1');
+});
+
+test('正解の入力シート: シーン番号の順に並ぶ（文字列の 10 が 2 より前に来ない）', () => {
+  const rows = norm(context.buildGoldEntryRows([
+    goldPanel('10', 9, 1), goldPanel('2', 3, 1)
+  ], '架空作品', '1巻', '第1話'));
+  const scene = context.GOLD_HEADERS.indexOf('シーン');
+
+  assert.deepStrictEqual(rows.map((row) => row[scene]), [2, 10]);
+});
+
+test('正解の入力シート: 話の一覧は、シーン番号のあるコマの（巻, タイトル）を出た順に返す', () => {
+  const titles = norm(context.goldEntryTitles([
+    goldPanel(1, 4, 1), goldPanel(1, 4, 2),
+    goldPanel(1, 30, 1, { title: '第2話' }),
+    goldPanel('', 60, 1, { title: '第3話' })
+  ]));
+
+  assert.deepStrictEqual(titles, [
+    { volume: '1巻', title: '第1話', scenes: 1 },
+    { volume: '1巻', title: '第2話', scenes: 1 }
+  ]);
 });
 
 // ---- 実行 ----

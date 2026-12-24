@@ -95,6 +95,8 @@ function prepareForDistribution() {
     // 作品の登録は残すが、フォルダ ID は配布者の Drive を指しているので消す。
     // 次に取り込むときに、使う人の Drive へ作り直される
     clearWorkFolderIds_();
+    // 評価セットの正解は研究室の資産なので、データを渡す場合も配らない
+    eachWorkSheet_('_gold', function (sheet) { spreadsheet.deleteSheet(sheet); });
   }
 
   var scriptProps = PropertiesService.getScriptProperties();

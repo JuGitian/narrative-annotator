@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from api.annotator.taxonomy import Taxonomy  # noqa: E402
 from api.eval.annotation import (  # noqa: E402
-    DEFAULT_FIELDS, UNITS, evaluate, format_report, read_table,
+    DEFAULT_FIELDS, UNITS, evaluate, format_report, read_gold_table, read_table,
 )
 
 
@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         if aliases is not None and not isinstance(aliases, dict):
             raise ValueError("--aliases は {\"別名\": \"正式名\"} の形の JSON にしてください")
         report = evaluate(
-            read_table(args.gold),
+            read_gold_table(args.gold),
             read_table(args.pred),
             unit=args.unit,
             fields=[name.strip() for name in args.fields.split(",") if name.strip()],

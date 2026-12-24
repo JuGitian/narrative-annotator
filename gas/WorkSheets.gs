@@ -16,7 +16,9 @@
  */
 
 // 作品ごとに分けるシートの種類。値はシート名の先頭に付く
-var WORK_SHEET_KINDS = ['panels', 'pages', 'chapters', '_characters'];
+// _gold は評価セットの正解の入力シート（GoldSheet.gs）。作品を消す・頒布用に初期化する
+// ときに一緒に消えるよう、作品ごとのシートとして扱う
+var WORK_SHEET_KINDS = ['panels', 'pages', 'chapters', '_characters', '_gold'];
 
 var CHARACTERS_HEADERS = ['名前', '別名', '特徴', '初出ページ'];
 
@@ -158,6 +160,12 @@ function initializeWorkSheet_(kind, sheet) {
     writeHeaders_(sheet, CHARACTERS_HEADERS);
     ensureDataRows_(sheet, 1);
     sheet.setFrozenRows(1);
+  } else if (kind === '_gold') {
+    writeHeaders_(sheet, GOLD_HEADERS);
+    ensureDataRows_(sheet, 1);
+    sheet.setFrozenRows(1);
+    // panel_ids は評価の突き合わせ用。分析者は触らないので隠す
+    sheet.hideColumns(GOLD_HEADERS.indexOf('panel_ids') + 1);
   }
 }
 

@@ -226,6 +226,51 @@ def read_table(path: Path | str, delimiter: str | None = None) -> list[dict[str,
     return parse_table(path.read_text(encoding="utf-8-sig"), delimiter=delimiter)
 
 
+SCENE_PANELS_COLUMN = "panel_ids"
+
+
+def expand_scene_rows(rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
+    """正解の入力シート（シーンごとに1行）を、コマごとの行に広げる。
+
+    GAS の「正解の入力シートを作る」で作ったシートは、シーンのコマを
+    `panel_ids` 列に「,」区切りで持つ。評価と検査は panel_id で突き合わせる
+    ので、シーンの値を各コマの行に写す。`panel_id` 列がある表（panels
+    シートの書き出し）は、そのまま返す。
+
+    Args:
+        rows: 読み込んだ行。
+
+    Returns:
+        コマごとの行。コマの無いシーンは落とす。
+    """
+    if not rows or "panel_id" in rows[0] or SCENE_PANELS_COLUMN not in rows[0]:
+        return [dict(row) for row in rows]
+
+    expanded: list[dict[str, str]] = []
+    for row in rows:
+        panel_ids = [
+            panel_id.strip()
+            for panel_id in str(row.get(SCENE_PANELS_COLUMN) or "").split(",")
+            if panel_id.strip()
+        ]
+        for panel_id in panel_ids:
+            expanded.append({**row, "panel_id": panel_id})
+    return expanded
+
+
+def read_gold_table(path: Path | str, delimiter: str | None = None) -> list[dict[str, str]]:
+    """正解のファイルを読む。正解の入力シートの書き出しなら、コマごとに広げる。
+
+    Args:
+        path: ファイルのパス。
+        delimiter: 区切り文字（read_table と同じ）。
+
+    Returns:
+        コマごとの行。
+    """
+    return expand_scene_rows(read_table(path, delimiter=delimiter))
+
+
 # ---------------------------------------------------------------------------
 # 評価
 # ---------------------------------------------------------------------------

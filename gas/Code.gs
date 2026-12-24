@@ -53,6 +53,8 @@ function onOpen() {
     .addItem('シーン値を伝播', 'propagateSceneValues')
     .addItem('データを整える', 'tidyData')
     .addSeparator()
+    .addItem('評価セット: 正解の入力シートを作る', 'createGoldEntrySheet')
+    .addSeparator()
     .addSubMenu(admin)
     .addSeparator()
     .addItem('このツールについて（ライセンス・ソース）', 'showAbout')

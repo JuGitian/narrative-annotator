@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from api.annotator.taxonomy import Taxonomy  # noqa: E402
-from api.eval.annotation import read_table  # noqa: E402
+from api.eval.annotation import read_gold_table  # noqa: E402
 from api.eval.gold_check import DEFAULT_MIN_SCENES, check_gold, format_check  # noqa: E402
 
 
@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         taxonomy = Taxonomy.load(args.taxonomy) if args.taxonomy else None
-        result = check_gold(read_table(args.gold), taxonomy=taxonomy, min_scenes=args.min_scenes)
+        result = check_gold(read_gold_table(args.gold), taxonomy=taxonomy, min_scenes=args.min_scenes)
     except (OSError, ValueError, KeyError) as error:
         print(f"エラー: {error}", file=sys.stderr)
         return 2

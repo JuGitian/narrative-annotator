@@ -13,7 +13,8 @@
 
 ## 絶対に守ること
 - 作品固有のデータは作品ごとのシートに分ける（`panels_<作品名>` /
-  `pages_<作品名>` / `chapters_<作品名>` / `_characters_<作品名>`）。
+  `pages_<作品名>` / `chapters_<作品名>` / `_characters_<作品名>` /
+  `_gold_<作品名>`（評価セットの正解の入力シート。頒布では配らない））。
   シートの取得は必ず解決層を通す（`panelsSheetFor_` /
   `existingWorkSheet_`）。固定のシート名で引いてはいけない
 - `_categories`・`_category_notes`・`_emotions` は作品をまたいで1つ。作品間比較の土台なので

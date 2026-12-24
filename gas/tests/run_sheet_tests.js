@@ -31,6 +31,7 @@ const GS_FILES = [
   'Structure.gs', 'StructureLogic.gs', 'Works.gs', 'SheetIO.gs',
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
+  'GoldSheetLogic.gs', 'GoldSheet.gs',
   'Code.gs'
 ];
 
@@ -83,6 +84,8 @@ function makeSheet(name, width, rows) {
         setBackground() { return this; },
         setFontWeight() { return this; },
         insertCheckboxes() { return this; },
+        // 入力規則（選択肢）を記録する。正解の入力シートの選択肢を確かめる
+        setDataValidation(rule) { (sheet.validations = sheet.validations || []).push({ col, rule }); return this; },
         getA1Notation() {
           let n = col, letters = '';
           while (n > 0) {
@@ -198,6 +201,9 @@ function makeContext(shape) {
   // 表示した警告を記録する（止めたかどうか・何を案内したかを確かめる）
   const alerts = [];
   const menus = [];
+  // ui.prompt に返す答え（テストが積む）。尋ねた文も記録する
+  const promptAnswers = [];
+  const prompts = [];
 
   // シートの列数は種類ごとに違う。定数を読んだあとで本物に差し替える
   let widthForName = () => 12;
@@ -214,6 +220,15 @@ function makeContext(shape) {
         deleteSheet: (sheet) => { delete sheets[sheet.getName()]; },
         toast: () => {}
       }),
+      newDataValidation: () => {
+        const rule = { values: null };
+        const builder = {
+          requireValueInList: (values) => { rule.values = Array.from(values); return builder; },
+          setAllowInvalid: () => builder,
+          build: () => rule
+        };
+        return builder;
+      },
       newConditionalFormatRule: () => {
         const builder = {
           whenFormulaSatisfied: () => builder,
@@ -225,6 +240,14 @@ function makeContext(shape) {
       },
       getUi: () => ({
         alert: (...args) => { alerts.push(args.join('\n')); return 'OK'; },
+        prompt: (...args) => {
+          prompts.push(args.join('\n'));
+          const answer = promptAnswers.length > 0 ? promptAnswers.shift() : null;
+          return {
+            getSelectedButton: () => (answer === null ? 'CANCEL' : 'OK'),
+            getResponseText: () => (answer === null ? '' : answer)
+          };
+        },
         // メニューの項目を記録する（onOpen が何を出すかを確かめる）
         createMenu: (title) => {
           const menu = { title, items: [] };
@@ -316,6 +339,8 @@ function makeContext(shape) {
   context.__sheets = sheets;
   context.__alerts = alerts;
   context.__menus = menus;
+  context.__promptAnswers = promptAnswers;
+  context.__prompts = prompts;
   context.__sheet = (kind) => sheets[named(kind)];
   context.__makeSheet = makeSheet;
   return context;
@@ -1188,6 +1213,113 @@ test('初期セットアップの簡略化: 旧い形式のシートが残れば
   assert.match(text, /panels/);
   assert.match(text, /分析対象 → 追加/);
   assert.doesNotMatch(text, /移行は完了/);
+});
+
+// ---- 評価セット: 正解の入力シート（GoldSheet.gs） ----------------------
+//
+// 分析者が AI の結果を見ずに正解を付けるための、シーンごとに1行の空欄の
+// シート。書き出した CSV を scripts/check_gold.py がそのまま読む。
+
+/** p.4〜6 の15コマに、5コマずつシーン 1〜3 を付けた作品。シーン2には AI の値がある。 */
+function goldContext() {
+  const context = makeContext({ panelPages: range(4, 6), allPages: range(1, 10) });
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__sheet('panels').rows.forEach((row, index) => {
+    row[col.SCENE - 1] = Math.floor(index / 5) + 1;
+    if (row[col.SCENE - 1] === 2) {
+      row[col.SUBJECT - 1] = 'AIの主語';
+      row[col.MID_CAT - 1] = '到来';
+      row[col.SUB_CAT - 1] = '初出';
+    }
+  });
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ', ''], [['甲', '到来', '初出', '再来'], ['乙', '衝突', '口論', '']]);
+  return context;
+}
+
+function goldSheet(context) {
+  return context.__sheets['_gold_' + WORK];
+}
+
+test('正解の入力シート: 話を選ぶと、シーンごとに1行の空欄のシートができる', () => {
+  const context = goldContext();
+  context.__promptAnswers.push('1');
+
+  vm.runInContext('createGoldEntrySheet()', context);
+
+  const headers = Array.from(vm.runInContext('GOLD_HEADERS', context));
+  const sheet = goldSheet(context);
+  assert.ok(sheet, '_gold_<作品> シートができる');
+  const rows = sheet.rows.filter((row) => String(row[headers.indexOf('panel_ids')] || '') !== '');
+  assert.strictEqual(rows.length, 3);
+  assert.strictEqual(rows[0][headers.indexOf('ページ')], '4');
+  assert.strictEqual(rows[0][headers.indexOf('panel_ids')].split(',').length, 5);
+  // AI の値は写さない
+  assert.strictEqual(rows[1][headers.indexOf('主語')], '');
+  assert.strictEqual(rows[1][headers.indexOf('中カテゴリ')], '');
+  // 尋ねる画面に話の一覧が出て、完了の画面に書き出し方と注意が出る
+  assert.match(context.__prompts[0], /1\. 1巻 第1話 研修医の夜（3 シーン）/);
+  assert.match(context.__alerts[0], /ダウンロード/);
+  assert.match(context.__alerts[0], /AI か人の入力が既にあります/);
+});
+
+test('正解の入力シート: 中・小カテゴリに _categories の語の選択肢が付く', () => {
+  const context = goldContext();
+  context.__promptAnswers.push('1');
+
+  vm.runInContext('createGoldEntrySheet()', context);
+
+  const headers = Array.from(vm.runInContext('GOLD_HEADERS', context));
+  const byColumn = {};
+  goldSheet(context).validations.forEach((v) => { byColumn[v.col] = v.rule.values; });
+  assert.deepStrictEqual(byColumn[headers.indexOf('中カテゴリ') + 1], ['到来', '衝突']);
+  assert.deepStrictEqual(byColumn[headers.indexOf('小カテゴリ') + 1], ['初出', '再来', '口論']);
+});
+
+test('正解の入力シート: 同じ話をもう一度選んでも、行を二重にしない', () => {
+  const context = goldContext();
+  context.__promptAnswers.push('1', '1');
+
+  vm.runInContext('createGoldEntrySheet()', context);
+  vm.runInContext('createGoldEntrySheet()', context);
+
+  const headers = Array.from(vm.runInContext('GOLD_HEADERS', context));
+  const rows = goldSheet(context).rows
+    .filter((row) => String(row[headers.indexOf('panel_ids')] || '') !== '');
+  assert.strictEqual(rows.length, 3);
+  assert.match(context.__alerts[1], /既にあります/);
+});
+
+test('正解の入力シート: シーン番号が無ければ作らず、ビューワーで区切るよう案内する', () => {
+  const context = makeContext({ panelPages: range(4, 6), allPages: range(1, 10) });
+
+  vm.runInContext('createGoldEntrySheet()', context);
+
+  assert.strictEqual(goldSheet(context), undefined);
+  assert.match(context.__alerts[0], /シーンの区切りがありません/);
+  assert.strictEqual(context.__prompts.length, 0);
+});
+
+test('正解の入力シート: 一覧に無い番号・キャンセルではシートを作らない', () => {
+  const context = goldContext();
+  context.__promptAnswers.push('9');
+
+  vm.runInContext('createGoldEntrySheet()', context);
+  vm.runInContext('createGoldEntrySheet()', context); // 答えが無い = キャンセル
+
+  assert.strictEqual(goldSheet(context), undefined);
+  assert.match(context.__alerts[0], /番号が違います/);
+  assert.strictEqual(context.__alerts.length, 1);
+});
+
+test('正解の入力シート: メニューにあり、移行前は入口で止まる', () => {
+  const items = topMenuItems(contextWithLegacyPanels());
+  assert.ok(items.some((item) => item.handler === 'createGoldEntrySheet'));
+});
+
+test('正解の入力シート: 作品を消すと一緒に消える（作品ごとのシートの種類に入っている）', () => {
+  const kinds = Array.from(vm.runInContext('WORK_SHEET_KINDS', defaultContext()));
+  assert.ok(kinds.includes('_gold'));
 });
 
 // ---- 手順書の通し（偽のシート）で見つかったつまずき --------------------
