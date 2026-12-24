@@ -246,9 +246,19 @@ class VlmSceneAnnotator:
         response = self._generate_with_retry(request)
         return parse_scenes(response.text, characters)
 
-    def _generate_with_retry(self, request: SceneRequest):
-        """一時的な失敗を再試行しながら生成する。"""
+    def _generate_with_retry(
+        self, request: SceneRequest, model_id: str | None = None, endpoint: str = "annotate"
+    ):
+        """一時的な失敗を再試行しながら生成する。
+
+        Args:
+            request: 送る内容。
+            model_id: この呼び出しだけ使うモデル（作品ごとの指定）。省略時は既定。
+            endpoint: 使用量のログに残す呼び出し元。
+        """
         from google.genai import types
+
+        model = model_id or self._model_id
 
         contents = [
             types.Part.from_bytes(data=part, mime_type="image/png")
@@ -259,7 +269,7 @@ class VlmSceneAnnotator:
         for attempt in range(MAX_ATTEMPTS):
             try:
                 response = self._client.models.generate_content(
-                    model=self._model_id,
+                    model=model,
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=request.system_prompt,
@@ -268,7 +278,7 @@ class VlmSceneAnnotator:
                         temperature=request.temperature,
                     ),
                 )
-                log_usage(self._model_id, "annotate", response)
+                log_usage(model, endpoint, response)
                 return response
             except Exception as error:  # noqa: BLE001
                 last_error = error

@@ -24,6 +24,7 @@ from api.structure import PageInfo, build_chapters, cross_check_with_toc
 from api.detector import PanelDetector
 from api.drive_io import download_drive_file, upload_png_to_drive
 from api.llm_quota import DailyCallLimiter, LlmQuotaExceededError, limit_from_env
+from api.novel.ingest import UnsupportedNovelFormat, document_to_dict, ingest_bytes
 from api.order import estimate_reading_order
 from api.pdf_split import render_pdf_pages
 from api.quality import page_coverage
@@ -118,6 +119,23 @@ def get_annotator():
 
         _annotator_singleton = VlmSceneAnnotator()
     return _annotator_singleton
+
+
+_text_annotator_singleton = None
+
+
+def get_text_annotator():
+    """文字だけの分析（小説）のアノテーターを返す（テストで差し替えるための注入点）。
+
+    モデルは用途ごとに選ぶ（ANNOTATOR_TEXT_MODEL。未設定なら ANNOTATOR_MODEL）。
+    """
+    global _text_annotator_singleton
+    if _text_annotator_singleton is None:
+        from api.annotator.models import model_for_purpose
+        from api.annotator.text_llm import TextSceneAnnotator
+
+        _text_annotator_singleton = TextSceneAnnotator(model_for_purpose("text"))
+    return _text_annotator_singleton
 
 
 _llm_limiter_singleton: DailyCallLimiter | None = None
@@ -715,6 +733,177 @@ def page_images(
             image_mime=VIEWER_IMAGE_MIME,
         ))
     return PageImagesResponse(pages=pages)
+
+
+class NovelIngestRequest(BaseModel):
+    """小説の取り込みの依頼。"""
+
+    drive_file_id: str = Field(min_length=1)
+    # 拡張子で形式を決める（TXT は青空文庫の形として読む）
+    filename: str = Field(min_length=1)
+
+
+@app.post("/novel/ingest", dependencies=[Depends(require_api_key)])
+def novel_ingest(
+    request: NovelIngestRequest,
+    drive_download: Annotated[DriveDownloader, Depends(get_drive_downloader)],
+) -> dict:
+    """利用者が Drive に置いた小説のファイルを、章と段落に分けて返す。
+
+    AI は呼ばない（費用はかからない）。URL からの取り込みはしない
+    （docs/NOVEL_DESIGN.md §1）。保存と、シートへの書き込みは GAS が行う。
+    """
+    data = download_pdf_or_404(drive_download, request.drive_file_id)
+    try:
+        doc = ingest_bytes(data, request.filename)
+    except UnsupportedNovelFormat as error:
+        raise HTTPException(status_code=415, detail=str(error)) from None
+    return document_to_dict(doc)
+
+
+class TextParagraphIn(BaseModel):
+    """分析する段落（シートの paragraphs_<作品名> の1行）。"""
+
+    paragraph_id: str = Field(min_length=1)
+    number: int
+    text: str
+    kind: str = ""
+    break_before: bool = False
+
+
+class AnnotateTextRequest(BaseModel):
+    """文字だけの分析の依頼。1回分（約 6,000 字）の段落を送る。"""
+
+    taxonomy: dict
+    emotions: dict = Field(default_factory=dict)
+    characters: list[str] = Field(default_factory=list)
+    paragraphs: list[TextParagraphIn]
+    context: str = ""
+    start_scene: int = 1
+    # 作品ごとのモデルの指定（works の「モデル」列）。空なら用途の既定
+    model: str = ""
+
+
+class AnnotatedParagraphOut(BaseModel):
+    """段落ごとの結果。シーン単位の項目は同じシーンの全段落に複製する。"""
+
+    paragraph_id: str
+    number: int
+    scene: int | None
+    subject: str
+    mid_category: str
+    sub_category: str
+    object: str
+    summary: str
+    reason: str
+    confidence: float | None
+    category_status: str
+    scene_characters: str = ""
+    paragraph_characters: str = ""
+    scene_emotions: str = ""
+    paragraph_emotions: str = ""
+    viewpoint: str = ""
+    flashback: bool = False
+    speaker: str = ""
+
+
+class AnnotateTextResponse(BaseModel):
+    """文字だけの分析の結果。"""
+
+    model: str
+    scene_count: int
+    next_scene: int
+    context: str
+    characters: list[str]
+    paragraphs: list[AnnotatedParagraphOut]
+
+
+@app.post(
+    "/annotate-text",
+    dependencies=[Depends(require_api_key), Depends(require_llm_quota)],
+)
+def annotate_text(
+    request: AnnotateTextRequest,
+    annotator: Annotated[object, Depends(get_text_annotator)],
+) -> AnnotateTextResponse:
+    """小説の段落をシーンに分け、漫画と同じ体系でアノテーションして返す。
+
+    段落を漫画のコマに見立て、コマへの展開（expand_scenes_to_panels）と補正を
+    共有する。小説に固有の視点・回想はシーンから、話者は段落ごとに付ける。
+    """
+    from api.annotator.models import model_for_purpose
+
+    try:
+        model = model_for_purpose("text", request.model) if request.model else None
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+
+    taxonomy = Taxonomy.from_dict(request.taxonomy)
+    emotions = EmotionTaxonomy.from_dict(request.emotions)
+    paragraphs = [paragraph.model_dump() for paragraph in request.paragraphs]
+    scenes = annotator.annotate_paragraphs(
+        paragraphs, taxonomy, request.characters, request.context,
+        request.start_scene, emotions, model=model,
+    )
+
+    # 段落の番号は、送った順の 1 から（build_text_request の [番号]）
+    refs = [
+        PanelRef(panel_id=paragraph.paragraph_id, koma=index, page=0)
+        for index, paragraph in enumerate(request.paragraphs, start=1)
+    ]
+    rows = expand_scenes_to_panels(scenes, refs, taxonomy, emotions, request.characters)
+    by_scene = {scene.get("scene"): scene for scene in scenes}
+    speakers = {
+        int(entry.get("panel")): str(entry.get("speaker") or "")
+        for scene in scenes
+        for entry in scene.get("paragraph_speakers") or []
+        if str(entry.get("panel", "")).lstrip("-").isdigit()
+    }
+    numbers = {paragraph.paragraph_id: paragraph.number for paragraph in request.paragraphs}
+
+    out = []
+    for row in rows:
+        scene = by_scene.get(row["scene"], {})
+        out.append(AnnotatedParagraphOut(
+            paragraph_id=row["panel_id"],
+            number=numbers[row["panel_id"]],
+            scene=row["scene"],
+            subject=row["subject"],
+            mid_category=row["mid_category"],
+            sub_category=row["sub_category"],
+            object=row["object"],
+            summary=row["summary"],
+            reason=row["reason"],
+            confidence=row["confidence"],
+            category_status=row["category_status"],
+            scene_characters=row.get("scene_characters", ""),
+            paragraph_characters=row.get("panel_characters", ""),
+            scene_emotions=row.get("scene_emotions", ""),
+            paragraph_emotions=row.get("panel_emotions", ""),
+            viewpoint=str(scene.get("viewpoint") or ""),
+            flashback=bool(scene.get("flashback")),
+            speaker=speakers.get(row["koma"], ""),
+        ))
+
+    scene_numbers = [row.scene for row in out if row.scene is not None]
+    context = "\n".join(
+        f"S{scene.get('scene')}: {scene.get('summary', '')}"
+        f"（{scene.get('mid_category', '')}/{scene.get('sub_category', '')}）"
+        for scene in scenes[-3:]
+    )
+    new_characters = collect_new_characters(
+        [name for scene in scenes for name in (scene.get("subject", ""), scene.get("object", ""))],
+        request.characters,
+    )
+    return AnnotateTextResponse(
+        # どのモデルで付けたかを残す（作品ごとの指定 → 既定の順）
+        model=model or getattr(annotator, "model_id", "unknown"),
+        scene_count=len(scenes),
+        next_scene=max(scene_numbers) + 1 if scene_numbers else request.start_scene,
+        context=context,
+        characters=new_characters,
+        paragraphs=out,
+    )
 
 
 @app.post("/warmup", dependencies=[Depends(require_api_key)])
