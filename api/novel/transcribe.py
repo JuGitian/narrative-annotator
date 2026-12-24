@@ -10,6 +10,7 @@
 
 import io
 import json
+import re
 import threading
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -332,9 +333,14 @@ def _can_continue(previous: str, text: str) -> bool:
     return not dialogue_ended and not text.startswith("「")
 
 
+# ｜ の前にも付く字を書いた形（「駄賃｜駄賃《だちん》」）。2026-12-25 の測定で 19 か所
+_RUBY_BASE_TWICE = re.compile(r"([^｜《》\s]{1,20})｜\1《")
+
+
 def _one_line(text: str) -> str:
-    """改行を除き、青空文庫の注記と読まれる記号を外す。"""
-    return "".join(text.splitlines()).replace("［＃", "［").strip()
+    """改行を除き、青空文庫の注記と読まれる記号を外し、二重に書いたルビの付く字を1つにする。"""
+    line = "".join(text.splitlines()).replace("［＃", "［").strip()
+    return _RUBY_BASE_TWICE.sub(r"｜\1《", line)
 
 
 def transcribe_document(

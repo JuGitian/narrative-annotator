@@ -196,6 +196,21 @@ class TestPagesToAozora:
 
         assert text.split("\n") == ["題 名", "", "山の［上］"]
 
+    @pytest.mark.parametrize(("written", "expected"), [
+        # モデルはルビの付く字を ｜ の前にも書くことがある（2026-12-25 の測定で 19 か所）
+        ("巳之助は駄賃｜駄賃《だちん》の十五銭", "巳之助は｜駄賃《だちん》の十五銭"),
+        ("椿｜椿《つばき》の花", "｜椿《つばき》の花"),
+        # ｜ の前が付く字と違えば触らない
+        ("大野｜原《はら》", "大野｜原《はら》"),
+        ("｜駄賃《だちん》", "｜駄賃《だちん》"),
+        # 本文に同じ語が続くだけ（ルビではない）なら触らない
+        ("先生先生のおかげ", "先生先生のおかげ"),
+    ])
+    def test_ruby_base_written_twice_is_kept_once(self, written: str, expected: str) -> None:
+        text = pages_to_aozora([PageText((Block("body", written),))], "題")
+
+        assert text.split("\n")[2] == expected
+
 
 class FakeModels:
     """google.genai の client.models の偽物。順に答えを返す。"""
