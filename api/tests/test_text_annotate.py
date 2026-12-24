@@ -208,3 +208,33 @@ class TestAnnotateTextEndpoint:
         response = client.post("/annotate-text", json={"taxonomy": TAXONOMY, "paragraphs": PARAGRAPHS})
 
         assert response.status_code == 401
+
+
+class TestCategoryGuidance:
+    """カテゴリの選び方の指示（2026-12-25 の質の測定で見つかった誤りへの対策）。
+
+    セロ弾きのゴーシュ・おじいさんのランプの 17 シーンのうち 5 つで、来訪・移動などの
+    入口の出来事にカテゴリが付き、場面の中心の出来事が落ちていた。
+    """
+
+    def test_選ぶのは場面の中心の出来事で入口の登場や移動ではない(self) -> None:
+        from api.annotator.text_llm import TEXT_SYSTEM_PROMPT
+
+        assert "【カテゴリの選び方】" in TEXT_SYSTEM_PROMPT
+        assert "中心の出来事" in TEXT_SYSTEM_PROMPT
+        assert "入口" in TEXT_SYSTEM_PROMPT
+
+    def test_主語と目的語も中心の出来事に合わせる(self) -> None:
+        from api.annotator.text_llm import TEXT_SYSTEM_PROMPT
+
+        assert "subject / object も" in TEXT_SYSTEM_PROMPT
+
+    def test_一段落だけのシーンを作らない(self) -> None:
+        from api.annotator.text_llm import TEXT_SYSTEM_PROMPT
+
+        assert "1つの段落だけのシーン" in TEXT_SYSTEM_PROMPT
+
+    def test_物語の外枠はプロローグとエピローグを考える(self) -> None:
+        from api.annotator.text_llm import TEXT_SYSTEM_PROMPT
+
+        assert "プロローグ" in TEXT_SYSTEM_PROMPT and "エピローグ" in TEXT_SYSTEM_PROMPT
