@@ -204,3 +204,125 @@ function applyTextResults(rows, results) {
   });
   return { rows: rows, updated: updated };
 }
+
+// ---- 画像・PDF の取り込み ----
+
+// 1回の取り込みで送る PDF のページ数。見開きは分けると 2 ページになり、
+// API の上限（24 ページ）と UrlFetchApp の約 60 秒に収まる大きさにする
+// （18 ページを 4 ページずつ並行に起こして約 25 秒。JUL-603 の測定）
+var PDF_PAGES_PER_CALL = 8;
+
+// 画像をまとめて取り込むときの巻の名前
+var IMAGE_VOLUME_NAME = '画像';
+
+/**
+ * ファイル名から、取り込める形式を返す。
+ * @param {string} filename ファイル名
+ * @return {string} 'txt' / 'pdf' / 'image'。取り込めなければ空文字
+ */
+function novelSourceKind(filename) {
+  var name = String(filename || '').toLowerCase();
+  if (/\.txt$/.test(name)) return 'txt';
+  if (/\.pdf$/.test(name)) return 'pdf';
+  if (/\.(png|jpe?g|webp)$/.test(name)) return 'image';
+  return '';
+}
+
+/**
+ * 元データフォルダのファイルから、取り込みの選択肢を作る。
+ *
+ * TXT と PDF は1ファイルを1巻とする。画像は名前の順に並べて、まとめて
+ * 1巻とする（ページごとに1枚、見開きは1枚で2ページ）。
+ *
+ * @param {Array<{id: string, name: string}>} files フォルダのファイル
+ * @return {Array<{label: string, kind: string, volume: string,
+ *     files: Array<{id: string, name: string}>}>} 選択肢
+ */
+function novelIngestChoices(files) {
+  var sorted = files.slice().sort(function (a, b) { return a.name < b.name ? -1 : 1; });
+  var choices = [];
+  ['txt', 'pdf'].forEach(function (kind) {
+    sorted.forEach(function (file) {
+      if (novelSourceKind(file.name) !== kind) return;
+      choices.push({
+        label: file.name, kind: kind,
+        volume: String(file.name).replace(/\.[^.]+$/, ''), files: [file]
+      });
+    });
+  });
+  var images = sorted.filter(function (file) { return novelSourceKind(file.name) === 'image'; });
+  if (images.length > 0) {
+    choices.push({
+      label: '画像 ' + images.length + ' 枚（' + images[0].name + ' から名前の順に1巻として）',
+      kind: 'image', volume: IMAGE_VOLUME_NAME, files: images
+    });
+  }
+  return choices;
+}
+
+/**
+ * PDF を何ページずつ取り込むかを決める。
+ * @param {number} total PDF の全ページ数
+ * @param {number} perCall 1回のページ数
+ * @return {Array<Array<number>>} [開始, 終了]（両端を含み、1 から）の並び
+ */
+function pdfPageRanges(total, perCall) {
+  var ranges = [];
+  for (var start = 1; start <= total; start += perCall) {
+    ranges.push([start, Math.min(start + perCall - 1, total)]);
+  }
+  return ranges;
+}
+
+/**
+ * 分けて取り込んだ結果を、1つの本文にまとめる。
+ *
+ * 後の結果の先頭の章に題が無ければ、前の結果の最後の章の続きとする
+ * （ページの途中で切っても章が分かれない）。段落の番号は章の中で振り直し、
+ * 同じ paragraph_id が出たら「-2」「-3」を付けて分ける。
+ * 分け目をまたぐ段落は、つながずに別の段落のままにする。
+ *
+ * @param {Array<Object>} docs /novel/ingest の応答（読む順）
+ * @return {Object} まとめた本文（同じ形）
+ */
+function mergeNovelDocs(docs) {
+  var chapters = [];
+  var seen = {};
+  var uniqueId = function (id) {
+    if (!seen[id]) { seen[id] = 1; return id; }
+    var n = seen[id];
+    var candidate;
+    do { n += 1; candidate = id + '-' + n; } while (seen[candidate]);
+    seen[id] = n;
+    seen[candidate] = 1;
+    return candidate;
+  };
+  docs.forEach(function (doc) {
+    (doc.chapters || []).forEach(function (chapter, index) {
+      var target;
+      if (index === 0 && !chapter.title && chapters.length > 0) {
+        target = chapters[chapters.length - 1];
+      } else {
+        target = { title: chapter.title || '', paragraphs: [] };
+        chapters.push(target);
+      }
+      (chapter.paragraphs || []).forEach(function (paragraph) {
+        var copy = {};
+        Object.keys(paragraph).forEach(function (key) { copy[key] = paragraph[key]; });
+        copy.paragraph_id = uniqueId(paragraph.paragraph_id);
+        copy.number = target.paragraphs.length + 1;
+        target.paragraphs.push(copy);
+      });
+    });
+  });
+  var first = docs[0] || {};
+  var colophons = docs.map(function (doc) { return doc.colophon || ''; })
+    .filter(function (text, i, all) { return text && all.indexOf(text) === i; });
+  return {
+    title: first.title || '',
+    author: first.author || '',
+    colophon: colophons.join('\n'),
+    paragraph_count: chapters.reduce(function (sum, c) { return sum + c.paragraphs.length; }, 0),
+    chapters: chapters
+  };
+}

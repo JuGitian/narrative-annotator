@@ -26,7 +26,7 @@ function onOpen() {
   // 日々の分析で触る項目と混ざっていると誤操作を招く
   var novel = ui.createMenu('小説')
     .addItem('分析対象を追加（小説）', 'addNovelWork')
-    .addItem('小説を取り込む（TXT）', 'ingestNovel')
+    .addItem('小説を取り込む（TXT・PDF・画像）', 'ingestNovel')
     .addItem('AIで物語構造を分析（小説）', 'runTextAnnotation');
 
   var admin = ui.createMenu('管理')

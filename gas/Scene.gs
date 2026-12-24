@@ -26,7 +26,10 @@ var SCENE_CONTIGUOUS_FIELDS = ['subject', 'midCat', 'subCat', 'object'];
  * 複製する。同一シーン内に異なる非空値があれば競合として報告する
  * （先勝ちで揃える）。シーンが空の行は対象外。
  *
- * @param {Array<{scene: (string|number), subject: string, midCat: string,
+ * シーン番号は話（章）ごとに 1 から振り直すので、`group`（巻と話）が
+ * 違えば同じ番号でも別のシーンとして扱う。group を省くと1つのまとまり。
+ *
+ * @param {Array<{group: (string|undefined), scene: (string|number), subject: string, midCat: string,
  *     subCat: string, object: string}>} rows 行順の配列
  * @return {{values: Array<Object>, conflicts: Array<{scene: *, field: string}>}}
  *     伝播後の4項目の配列（入力と同じ長さ・同じ順）と競合一覧
@@ -37,7 +40,7 @@ function computeScenePropagation(rows) {
   var conflicts = [];
 
   rows.forEach(function (row) {
-    var key = sceneKey_(row.scene);
+    var key = groupedSceneKey_(row);
     if (key === null) return;
     if (!adopted[key]) adopted[key] = {};
 
@@ -53,7 +56,7 @@ function computeScenePropagation(rows) {
   });
 
   var values = rows.map(function (row) {
-    var key = sceneKey_(row.scene);
+    var key = groupedSceneKey_(row);
     var result = {};
     SCENE_FIELDS.forEach(function (field) {
       var original = String(row[field] == null ? '' : row[field]).trim();
@@ -67,6 +70,18 @@ function computeScenePropagation(rows) {
   });
 
   return { values: values, conflicts: conflicts };
+}
+
+/**
+ * まとまり（巻と話）とシーン値を組にしたキー。シーンが空なら null。
+ * @param {{group: (string|undefined), scene: *}} row 行
+ * @return {string|null} キー
+ * @private
+ */
+function groupedSceneKey_(row) {
+  var scene = sceneKey_(row.scene);
+  if (scene === null) return null;
+  return String(row.group == null ? '' : row.group) + '\u0000' + scene;
 }
 
 /**
@@ -141,30 +156,39 @@ function renumberScenesPerChapter(rows) {
 
 /**
  * メニュー「シーン値を伝播」。
- * panels シート全体を対象に、シーン単位項目を同一シーンの全行へ複製する。
+ * 作業中の作品のコマのシート（小説なら段落のシート）全体を対象に、
+ * シーン単位項目を同一シーンの全行へ複製する。
  */
 function propagateSceneValues() {
   if (stopIfNotMigrated_()) return;
   var ui = SpreadsheetApp.getUi();
-  var sheet = panelsSheetFor_(null);
+  // 小説の作品なら段落のシート、漫画ならコマのシート。列の名前は同じなので
+  // 列の位置の表だけを取り替える
+  var work = findWork_(getActiveWork());
+  var novel = isNovelWork(work);
+  var COL = novel ? PARAGRAPHS_COL : PANELS_COL;
+  var width = novel ? PARAGRAPHS_HEADERS.length : PANELS_COLUMN_COUNT;
+  var sheet = novel ? paragraphsSheetFor_(work.name) : panelsSheetFor_(null);
   if (!sheet || sheet.getLastRow() < 2) {
     ui.alert('伝播対象の行がありません');
     return;
   }
 
   var lastRow = sheet.getLastRow();
-  var data = sheet.getRange(2, 1, lastRow - 1, PANELS_COLUMN_COUNT).getValues();
+  var data = sheet.getRange(2, 1, lastRow - 1, width).getValues();
 
   var rows = data.map(function (row) {
     return {
-      scene: row[PANELS_COL.SCENE - 1],
-      subject: row[PANELS_COL.SUBJECT - 1],
-      midCat: row[PANELS_COL.MID_CAT - 1],
-      subCat: row[PANELS_COL.SUB_CAT - 1],
-      object: row[PANELS_COL.OBJECT - 1],
-      synopsis: row[PANELS_COL.SYNOPSIS - 1],
-      sceneChars: row[PANELS_COL.SCENE_CHARS - 1],
-      sceneEmotion: row[PANELS_COL.SCENE_EMOTION - 1]
+      // シーン番号は話ごとに振り直すので、巻と話で見分ける
+      group: row[COL.VOLUME - 1] + '\t' + row[COL.TITLE - 1],
+      scene: row[COL.SCENE - 1],
+      subject: row[COL.SUBJECT - 1],
+      midCat: row[COL.MID_CAT - 1],
+      subCat: row[COL.SUB_CAT - 1],
+      object: row[COL.OBJECT - 1],
+      synopsis: row[COL.SYNOPSIS - 1],
+      sceneChars: row[COL.SCENE_CHARS - 1],
+      sceneEmotion: row[COL.SCENE_EMOTION - 1]
     };
   });
 
@@ -175,15 +199,15 @@ function propagateSceneValues() {
     return [value.subject, value.midCat, value.subCat, value.object];
   });
   sheet
-    .getRange(2, PANELS_COL.SUBJECT, output.length, SCENE_CONTIGUOUS_FIELDS.length)
+    .getRange(2, COL.SUBJECT, output.length, SCENE_CONTIGUOUS_FIELDS.length)
     .setValues(output);
 
   // あらすじ（K列）・シーンの登場人物（L列）・シーンの感情（N列）は
   // 備考（J列）を挟んで離れているので個別に書く
   [
-    { column: PANELS_COL.SYNOPSIS, field: 'synopsis' },
-    { column: PANELS_COL.SCENE_CHARS, field: 'sceneChars' },
-    { column: PANELS_COL.SCENE_EMOTION, field: 'sceneEmotion' }
+    { column: COL.SYNOPSIS, field: 'synopsis' },
+    { column: COL.SCENE_CHARS, field: 'sceneChars' },
+    { column: COL.SCENE_EMOTION, field: 'sceneEmotion' }
   ].forEach(function (target) {
     sheet.getRange(2, target.column, output.length, 1).setValues(
       result.values.map(function (value) { return [value[target.field]]; })

@@ -11,6 +11,7 @@ import io
 import os
 import secrets
 from collections.abc import Callable
+from pathlib import PurePosixPath
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -25,6 +26,12 @@ from api.detector import PanelDetector
 from api.drive_io import download_drive_file, upload_png_to_drive
 from api.llm_quota import DailyCallLimiter, LlmQuotaExceededError, limit_from_env
 from api.novel.ingest import UnsupportedNovelFormat, document_to_dict, ingest_bytes
+from api.novel.transcribe import (
+    TranscriptionError,
+    load_page_images,
+    needs_transcription,
+    transcribe_document,
+)
 from api.order import estimate_reading_order
 from api.pdf_split import render_pdf_pages
 from api.quality import page_coverage
@@ -136,6 +143,23 @@ def get_text_annotator():
 
         _text_annotator_singleton = TextSceneAnnotator(model_for_purpose("text"))
     return _text_annotator_singleton
+
+
+_novel_transcriber_singleton = None
+
+
+def get_novel_transcriber():
+    """小説のページ画像の文字起こしの器を返す（テストで差し替えるための注入点）。
+
+    モデルは用途ごとに選ぶ（ANNOTATOR_VISION_MODEL。未設定なら ANNOTATOR_MODEL）。
+    """
+    global _novel_transcriber_singleton
+    if _novel_transcriber_singleton is None:
+        from api.annotator.models import model_for_purpose
+        from api.novel.transcribe import PageTranscriber
+
+        _novel_transcriber_singleton = PageTranscriber(model_for_purpose("vision"))
+    return _novel_transcriber_singleton
 
 
 _llm_limiter_singleton: DailyCallLimiter | None = None
@@ -739,26 +763,53 @@ class NovelIngestRequest(BaseModel):
     """小説の取り込みの依頼。"""
 
     drive_file_id: str = Field(min_length=1)
-    # 拡張子で形式を決める（TXT は青空文庫の形として読む）
+    # 拡張子で形式を決める（TXT は青空文庫の形として読み、画像・PDF は文字に起こす）
     filename: str = Field(min_length=1)
+    # PDF の（開始, 終了）ページ。両端を含み、1 から数える
+    page_range: tuple[int, int] | None = None
 
 
 @app.post("/novel/ingest", dependencies=[Depends(require_api_key)])
 def novel_ingest(
     request: NovelIngestRequest,
     drive_download: Annotated[DriveDownloader, Depends(get_drive_downloader)],
+    transcriber: Annotated[object, Depends(get_novel_transcriber)],
+    limiter: Annotated[DailyCallLimiter, Depends(get_llm_limiter)],
 ) -> dict:
     """利用者が Drive に置いた小説のファイルを、章と段落に分けて返す。
 
-    AI は呼ばない（費用はかからない）。URL からの取り込みはしない
+    TXT では AI を呼ばない（費用はかからない）。画像・PDF はページごとに1回
+    AI を呼び、その回数を1日の上限に数える。URL からの取り込みはしない
     （docs/NOVEL_DESIGN.md §1）。保存と、シートへの書き込みは GAS が行う。
     """
     data = download_pdf_or_404(drive_download, request.drive_file_id)
+    if needs_transcription(request.filename):
+        try:
+            images = load_page_images(data, request.filename, request.page_range)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        for _ in images:
+            require_llm_quota(limiter)
+        try:
+            doc = transcribe_document(images, PurePosixPath(request.filename).stem, transcriber)
+        except TranscriptionError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from None
+        # PDF は GAS が page_range で分けて呼ぶので、全ページ数を返す
+        return {**document_to_dict(doc), "source_pages": _pdf_page_count(data, request.filename)}
     try:
         doc = ingest_bytes(data, request.filename)
     except UnsupportedNovelFormat as error:
         raise HTTPException(status_code=415, detail=str(error)) from None
-    return document_to_dict(doc)
+    return {**document_to_dict(doc), "source_pages": None}
+
+
+def _pdf_page_count(data: bytes, filename: str) -> int | None:
+    """PDF の全ページ数（見開きは 1 と数える）。PDF でなければ None。"""
+    if PurePosixPath(filename).suffix.lower() != ".pdf":
+        return None
+    import pypdfium2 as pdfium
+
+    return len(pdfium.PdfDocument(data))
 
 
 class TextParagraphIn(BaseModel):
@@ -891,8 +942,14 @@ def annotate_text(
         f"（{scene.get('mid_category', '')}/{scene.get('sub_category', '')}）"
         for scene in scenes[-3:]
     )
+    # 小説では目的語に場所や出来事が入るので（「村」「妹の結婚式」）、名簿には
+    # 主語とシーンの登場人物だけを足す
     new_characters = collect_new_characters(
-        [name for scene in scenes for name in (scene.get("subject", ""), scene.get("object", ""))],
+        [
+            name
+            for scene in scenes
+            for name in [scene.get("subject", ""), *(scene.get("characters") or [])]
+        ],
         request.characters,
     )
     return AnnotateTextResponse(

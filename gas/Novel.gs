@@ -14,6 +14,12 @@ var TEXT_ANNOTATE_DEADLINE_MS = 4.5 * 60 * 1000;
 
 var NOVEL_JSON_SUFFIX = '.paragraphs.json';
 
+// 取り込みを続ける時間。PDF・画像は1回 20 秒前後かかる
+var NOVEL_INGEST_DEADLINE_MS = 4.5 * 60 * 1000;
+
+// 取り込みの途中の記録（作品・巻・呼び出しの単位・済んだ数）
+var NOVEL_INGEST_PROGRESS_KEY = 'NOVEL_INGEST_PROGRESS';
+
 /**
  * メニュー「分析対象を追加（小説）」。
  *
@@ -46,23 +52,26 @@ function addNovelWork() {
 
   ui.alert(
     '追加しました: ' + name + '（小説）',
-    '分析する TXT（青空文庫の形も可）を次のフォルダに入れてください。\n\n' +
+    '分析する TXT（青空文庫の形も可）・PDF・画像を次のフォルダに入れてください。\n\n' +
     'https://drive.google.com/drive/folders/' + registered.folders.sourceFolderId + '\n\n' +
     (registered.sharedWith
       ? 'このフォルダは解析用アカウント（' + registered.sharedWith + '）と共有しました。\n'
       : '【注意】解析用アカウントとの共有ができませんでした。取り込みで\n' +
         'Drive の読み取りに失敗する場合は、上のフォルダを手動で共有してください。\n') +
     '\n出典（図書カードの URL）と底本は、works の「出典URL」「備考」に書いてください。\n' +
-    '入れたらメニュー「小説」→「小説を取り込む（TXT）」を選んでください。',
+    '入れたらメニュー「小説」→「小説を取り込む（TXT・PDF・画像）」を選んでください。',
     ui.ButtonSet.OK
   );
 }
 
 /**
- * メニュー「小説を取り込む（TXT）」。
+ * メニュー「小説を取り込む」。
  *
- * 元データフォルダの TXT を API で章と段落に分け、段落の行をシートに足す。
- * 取り込み直しても、同じ段落（同じ paragraph_id）の行は増えない。
+ * 元データフォルダの TXT・PDF・画像を API で章と段落に分け、段落の行を
+ * シートに足す。取り込み直しても、同じ段落（同じ paragraph_id）の行は増えない。
+ *
+ * PDF は 8 ページずつ、画像は 1 枚ずつ文字に起こし（1ページ約 0.3 円）、
+ * 1つの本文にまとめる。時間切れで止まったら、次の実行で続きから進む。
  */
 function ingestNovel() {
   if (stopIfNotMigrated_()) return;
@@ -72,33 +81,103 @@ function ingestNovel() {
 
   var folderId = ensureSourceFolder_(work.name);
   var folder = DriveApp.getFolderById(folderId);
-  var files = listNovelSourceFiles_(folder);
-  if (files.length === 0) {
-    ui.alert('元データフォルダに TXT がありません。\n\n' +
-      'https://drive.google.com/drive/folders/' + folderId);
+
+  var progress = resumableNovelIngest_(ui, work.name);
+  if (progress && progress.cancelled) return;
+  if (!progress) {
+    var choices = novelIngestChoices(listFolderFiles_(folder));
+    if (choices.length === 0) {
+      ui.alert('元データフォルダに、取り込める TXT・PDF・画像がありません。\n\n' +
+        'https://drive.google.com/drive/folders/' + folderId);
+      return;
+    }
+    var choice = choices.length === 1 ? choices[0] : chooseNovelSource_(ui, choices);
+    if (!choice) return;
+    progress = startNovelIngest_(work.name, choice);
+  }
+
+  var startedAt = Date.now();
+  var done = false;
+  for (;;) {
+    var unit = progress.units[progress.next];
+    var part = callNovelApi_('/novel/ingest', unit);
+    // PDF は最初の応答で全ページ数が分かるので、残りの範囲を足す
+    if (progress.kind === 'pdf' && progress.next === 0 && part.source_pages) {
+      progress.units = pdfPageRanges(part.source_pages, PDF_PAGES_PER_CALL).map(function (range) {
+        return { drive_file_id: unit.drive_file_id, filename: unit.filename, page_range: range };
+      });
+    }
+    var doc = mergeNovelDocs(progress.next === 0 ? [part] : [readNovelJson_(folder, progress.volume), part]);
+    saveNovelJson_(folder, progress.volume, doc);
+    var sheet = paragraphsSheetFor_(work.name);
+    appendParagraphRows_(sheet, buildParagraphRows(doc, {
+      work: work.name, volume: progress.volume, existingIds: existingParagraphIds_(sheet)
+    }));
+    progress.next += 1;
+    if (progress.next >= progress.units.length) { done = true; break; }
+    saveNovelIngestProgress_(progress);
+    if (Date.now() - startedAt >= NOVEL_INGEST_DEADLINE_MS) break;
+  }
+
+  if (!done) {
+    ui.alert('時間切れで一時停止しました',
+      progress.next + ' / ' + progress.units.length + ' 回分を取り込みました。\n' +
+      'もう一度「小説を取り込む」を選ぶと、続きから進みます。', ui.ButtonSet.OK);
     return;
   }
-  var file = files.length === 1 ? files[0] : chooseNovelFile_(ui, files);
-  if (!file) return;
-
-  var doc = callNovelApi_('/novel/ingest', { drive_file_id: file.id, filename: file.name });
-  var volume = novelVolumeName_(file.name);
-  saveNovelJson_(folder, volume, doc);
-
-  var sheet = paragraphsSheetFor_(work.name);
-  var rows = buildParagraphRows(doc, {
-    work: work.name, volume: volume, existingIds: existingParagraphIds_(sheet)
-  });
-  appendParagraphRows_(sheet, rows);
-
+  clearNovelIngestProgress_();
   ui.alert(
-    '取り込みました: ' + (doc.title || file.name),
-    '段落 ' + doc.paragraph_count + '（新しく足した行 ' + rows.length + '）\n' +
-    '章 ' + (doc.chapters || []).length + '\n' +
+    '取り込みました: ' + (doc.title || progress.volume),
+    '段落 ' + doc.paragraph_count + '\n章 ' + (doc.chapters || []).length + '\n' +
+    (progress.kind === 'txt' ? '' :
+      '\n文字起こしの結果です。ルビの読みは誤りが多いので、分析には本文だけを使います。\n') +
     (doc.colophon ? '\n底本などの記載:\n' + String(doc.colophon).slice(0, 200) + '\n' : '') +
     '\n次にメニュー「小説」→「AIで物語構造を分析（小説）」を選んでください。',
     ui.ButtonSet.OK
   );
+}
+
+/**
+ * 取り込みの途中の記録があれば、続けるかを尋ねる。
+ * @return {?Object} 続ける記録。無い・破棄したなら null。キャンセルなら {cancelled: true}
+ * @private
+ */
+function resumableNovelIngest_(ui, workName) {
+  var saved = PropertiesService.getDocumentProperties().getProperty(NOVEL_INGEST_PROGRESS_KEY);
+  if (!saved) return null;
+  var progress = JSON.parse(saved);
+  if (progress.work !== workName) return null;
+  var answer = ui.alert('取り込みの続きがあります',
+    progress.volume + ': ' + progress.next + ' / ' + progress.units.length + ' 回分まで済んでいます。\n' +
+    '「はい」で続きから、「いいえ」で破棄して選び直します。', ui.ButtonSet.YES_NO_CANCEL);
+  if (answer === ui.Button.YES) return progress;
+  if (answer === ui.Button.NO) {
+    clearNovelIngestProgress_();
+    return null;
+  }
+  // キャンセル: 記録は残したまま、何もしない
+  return { cancelled: true };
+}
+
+/** 選んだ取り込み元から、呼び出しの単位の一覧を作る。 @private */
+function startNovelIngest_(workName, choice) {
+  var units = choice.files.map(function (file) {
+    var unit = { drive_file_id: file.id, filename: file.name };
+    if (choice.kind === 'pdf') unit.page_range = [1, PDF_PAGES_PER_CALL];
+    return unit;
+  });
+  return { work: workName, kind: choice.kind, volume: choice.volume, units: units, next: 0 };
+}
+
+/** 取り込みの途中の記録を残す。 @private */
+function saveNovelIngestProgress_(progress) {
+  PropertiesService.getDocumentProperties()
+    .setProperty(NOVEL_INGEST_PROGRESS_KEY, JSON.stringify(progress));
+}
+
+/** 取り込みの途中の記録を消す。 @private */
+function clearNovelIngestProgress_() {
+  PropertiesService.getDocumentProperties().deleteProperty(NOVEL_INGEST_PROGRESS_KEY);
 }
 
 /**
@@ -119,7 +198,7 @@ function runTextAnnotation() {
   var rows = readParagraphRows_(sheet);
   var volumes = readNovelVolumes_(work.name, rows);
   if (rows.length === 0 || volumes.length === 0) {
-    ui.alert('まだ段落がありません。先にメニュー「小説」→「小説を取り込む（TXT）」を選んでください。');
+    ui.alert('まだ段落がありません。先にメニュー「小説」→「小説を取り込む（TXT・PDF・画像）」を選んでください。');
     return;
   }
 
@@ -196,44 +275,42 @@ function activeNovelWork_() {
   return null;
 }
 
-/**
- * 元データフォルダの TXT を名前の順に返す。
- * @private
- */
-function listNovelSourceFiles_(folder) {
+/** フォルダのファイルの一覧。 @private */
+function listFolderFiles_(folder) {
   var list = [];
   var files = folder.getFiles();
   while (files.hasNext()) {
     var file = files.next();
-    if (/\.txt$/i.test(file.getName())) list.push({ id: file.getId(), name: file.getName() });
+    list.push({ id: file.getId(), name: file.getName() });
   }
-  list.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
   return list;
 }
 
 /**
- * TXT が複数あるときに、番号で選んでもらう。
+ * 取り込み元が複数あるときに、番号で選んでもらう。
  * @private
  */
-function chooseNovelFile_(ui, files) {
+function chooseNovelSource_(ui, choices) {
   var response = ui.prompt(
-    '取り込む TXT を選ぶ',
-    files.map(function (file, index) { return (index + 1) + ': ' + file.name; }).join('\n') +
-    '\n\n番号を入力してください',
+    '取り込むものを選ぶ',
+    choices.map(function (choice, index) { return (index + 1) + ': ' + choice.label; }).join('\n') +
+    '\n\n番号を入力してください（画像と PDF は文字に起こすので、1ページ約 0.3 円かかります）',
     ui.ButtonSet.OK_CANCEL
   );
   if (response.getSelectedButton() !== ui.Button.OK) return null;
   var index = Number(response.getResponseText().trim()) - 1;
-  if (!(index >= 0 && index < files.length)) {
+  if (!(index >= 0 && index < choices.length)) {
     ui.alert('一覧に無い番号です');
     return null;
   }
-  return files[index];
+  return choices[index];
 }
 
-/** ファイル名から巻の名前を作る（拡張子を外す）。 @private */
-function novelVolumeName_(filename) {
-  return String(filename).replace(/\.[^.]+$/, '');
+/** 保存した本文の JSON を読む。 @private */
+function readNovelJson_(folder, volume) {
+  var files = folder.getFilesByName(volume + NOVEL_JSON_SUFFIX);
+  if (!files.hasNext()) throw new Error('取り込みの途中の本文が見つかりません: ' + volume);
+  return JSON.parse(files.next().getBlob().getDataAsString());
 }
 
 /**

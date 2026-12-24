@@ -110,6 +110,8 @@ function prepareForDistribution() {
     userProps.deleteProperty(key);
   });
   removeResumeTriggers_();
+  // 小説の取り込みの途中の記録は、配布者の Drive のファイルを指すので消す
+  PropertiesService.getDocumentProperties().deleteProperty(NOVEL_INGEST_PROGRESS_KEY);
   clearViewerCache();
 
   var hasApi = Boolean(scriptProps.getProperty('API_URL')) &&

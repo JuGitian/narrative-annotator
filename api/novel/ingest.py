@@ -1,7 +1,7 @@
 """小説のファイルを、形式に応じて段落の形にする。
 
-形式は拡張子で決める。今は TXT（青空文庫の形）だけを読む。画像・PDF・EPUB は
-docs/NOVEL_DESIGN.md §1 の順に足す（JUL-603・JUL-604）。
+形式は拡張子で決める。ここでは TXT（青空文庫の形）だけを読む。画像と PDF は AI を
+呼ぶため transcribe.py に分けた。EPUB は docs/NOVEL_DESIGN.md §1 の順に足す（JUL-604）。
 URL からの取り込みは作らない（同 §1）。
 """
 
@@ -36,7 +36,7 @@ def ingest_bytes(data: bytes, filename: str) -> NovelDocument:
     raise UnsupportedNovelFormat(
         f"この形式（{suffix or '拡張子なし'}）の小説はまだ読めません。"
         f"読める形式: {', '.join(SUPPORTED_SUFFIXES)}"
-        "（EPUB・PDF・画像は対応を進めています）"
+        "（画像・PDF は文字起こしで読みます。EPUB は対応を進めています）"
     )
 
 

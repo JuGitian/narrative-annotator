@@ -1752,6 +1752,77 @@ test('小説: 種別が「小説」の作品だけを小説として扱う（空
   assert.strictEqual(context.isNovelWork(null), false);
 });
 
+// ---- 伝播: 話ごとに振り直したシーン番号を混ぜない ----
+
+test('伝播: 別の話の同じシーン番号には波及しない（group で見分ける）', () => {
+  const rows = [
+    { group: '1巻\t第1話', scene: 1, subject: '斉藤', midCat: '葛藤', subCat: '', object: '' },
+    { group: '1巻\t第2話', scene: 1, subject: '出久', midCat: '到来', subCat: '', object: '' },
+    { group: '1巻\t第2話', scene: 1, subject: '', midCat: '', subCat: '', object: '' },
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.deepStrictEqual(result.values.map((v) => v.subject), ['斉藤', '出久', '出久']);
+  assert.deepStrictEqual(norm(result.conflicts), []);
+});
+
+// ---- 小説: 画像・PDF の取り込み（NovelLogic.gs） ----
+
+test('小説の取り込み: 拡張子で形式を見分ける', () => {
+  assert.deepStrictEqual(['a.txt', 'b.PDF', 'c.png', 'd.jpeg', 'e.webp', 'f.paragraphs.json', 'g.docx']
+    .map((name) => context.novelSourceKind(name)), ['txt', 'pdf', 'image', 'image', 'image', '', '']);
+});
+
+test('小説の取り込み: 選択肢は TXT・PDF は1つずつ、画像はまとめて1つ（名前の順）', () => {
+  const choices = norm(context.novelIngestChoices([
+    { id: '1', name: 'b.png' }, { id: '2', name: 'melos.txt' }, { id: '3', name: 'a.png' },
+    { id: '4', name: 'melos.pdf' }, { id: '5', name: 'melos.paragraphs.json' }
+  ]));
+  assert.deepStrictEqual(choices.map((c) => [c.kind, c.volume, c.files.map((f) => f.name)]), [
+    ['txt', 'melos', ['melos.txt']],
+    ['pdf', 'melos', ['melos.pdf']],
+    ['image', '画像', ['a.png', 'b.png']]
+  ]);
+  assert.ok(choices[2].label.includes('2 枚'));
+});
+
+test('小説の取り込み: PDF は決まったページ数ずつに分ける（最後は端数）', () => {
+  assert.deepStrictEqual(norm(context.pdfPageRanges(20, 8)), [[1, 8], [9, 16], [17, 20]]);
+  assert.deepStrictEqual(norm(context.pdfPageRanges(8, 8)), [[1, 8]]);
+  assert.deepStrictEqual(norm(context.pdfPageRanges(0, 8)), []);
+});
+
+function partDoc(title, chapters) {
+  return { title, author: '', colophon: '', chapters: chapters.map(([t, ids]) => ({
+    title: t, paragraphs: ids.map((id, i) => ({ paragraph_id: id, number: i + 1, text: id, kind: '地の文', break_before: false }))
+  })) };
+}
+
+test('小説の取り込み: 分けて起こした結果を1つにまとめる（題の無い章は前の章の続き）', () => {
+  const merged = norm(context.mergeNovelDocs([
+    partDoc('走れメロス', [['一', ['a', 'b']]]),
+    partDoc('走れメロス', [['', ['c']], ['二', ['d']]])
+  ]));
+  assert.deepStrictEqual(merged.chapters.map((c) => [c.title, c.paragraphs.map((p) => [p.paragraph_id, p.number])]), [
+    ['一', [['a', 1], ['b', 2], ['c', 3]]],
+    ['二', [['d', 1]]]
+  ]);
+  assert.strictEqual(merged.paragraph_count, 4);
+  assert.strictEqual(merged.title, '走れメロス');
+});
+
+test('小説の取り込み: まとめるときに同じ paragraph_id が出たら、番号を付けて分ける', () => {
+  const merged = norm(context.mergeNovelDocs([
+    partDoc('t', [['', ['x']]]), partDoc('t', [['', ['x']]]), partDoc('t', [['', ['x']]])
+  ]));
+  assert.deepStrictEqual(merged.chapters[0].paragraphs.map((p) => p.paragraph_id), ['x', 'x-2', 'x-3']);
+});
+
+test('小説の取り込み: 1つだけならそのまま（TXT と同じ形）', () => {
+  const doc = partDoc('t', [['一', ['a']]]);
+  const merged = norm(context.mergeNovelDocs([doc]));
+  assert.deepStrictEqual(merged.chapters, norm(doc.chapters));
+});
+
 // ---- 実行 ----
 let failed = 0;
 for (const { name, fn } of tests) {

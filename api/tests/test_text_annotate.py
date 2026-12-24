@@ -172,6 +172,26 @@ class TestAnnotateTextEndpoint:
         assert body["characters"] == ["次郎"]
         assert "S6: 次郎が怒る" in body["context"]
 
+    def test_new_names_come_from_scene_characters_not_objects(
+        self, client: TestClient, fake: FakeTextAnnotator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """小説では目的語に場所や出来事が入る（走れメロスで「村」「妹の結婚式」）。
+
+        名簿には、シーンの登場人物と主語だけを足す。目的語からは足さない。
+        """
+        original = fake.annotate_paragraphs
+
+        def with_place(*args, **kwargs):
+            scenes = original(*args, **kwargs)
+            scenes[0]["object"] = "村"
+            scenes[1]["characters"] = ["次郎", "三郎"]
+            return scenes
+
+        monkeypatch.setattr(fake, "annotate_paragraphs", with_place)
+        body = _post(client).json()
+
+        assert body["characters"] == ["次郎", "三郎"]
+
     def test_model_override_is_passed_and_reported(self, client: TestClient, fake: FakeTextAnnotator) -> None:
         body = _post(client, model="gemini-3.8-flash").json()
 

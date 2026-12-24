@@ -1562,7 +1562,9 @@ function novelContext(options) {
   vm.runInContext('setActiveWork(' + JSON.stringify(NOVEL) + ')', context);
 
   // Drive: 元データフォルダのファイルと、保存した JSON
-  const files = { 'txt-1': { id: 'txt-1', name: 'hashire_merosu.txt', content: '本文' } };
+  const files = opts.files
+    ? Object.fromEntries(opts.files.map((f) => [f.id, f]))
+    : { 'txt-1': { id: 'txt-1', name: 'hashire_merosu.txt', content: '本文' } };
   (opts.extraFiles || []).forEach((f) => { files[f.id] = f; });
   const fileObject = (f) => ({
     getId: () => f.id, getName: () => f.name,
@@ -1594,7 +1596,7 @@ function novelContext(options) {
       const payload = params && params.payload ? JSON.parse(params.payload) : null;
       calls.push({ url, payload });
       let body;
-      if (url.endsWith('/novel/ingest')) body = ingestResponse();
+      if (url.endsWith('/novel/ingest')) body = context.__ingestFor ? context.__ingestFor(payload) : ingestResponse();
       else if (url.endsWith('/annotate-text')) body = fakeAnnotateText(payload);
       else body = {};
       return { getResponseCode: () => 200, getContentText: () => JSON.stringify(body) };
@@ -1789,6 +1791,128 @@ test('works の列移行: 種別とモデルの無い古い works は、見出�
   assert.strictEqual(works[0].name, WORK);
   assert.strictEqual(works[0].sourceFolderId, 'src');
   assert.strictEqual(works[0].kind, '');
+});
+
+
+test('伝播: 漫画で、別の話の同じシーン番号の値を上書きしない', () => {
+  const context = makeContext({ panelPages: [4, 5], allPages: [4, 5] });
+  const col = vm.runInContext('PANELS_COL', context);
+  const rows = context.__sheet('panels').rows;
+  rows.forEach((row, i) => {
+    row[col.TITLE - 1] = i < 5 ? '第1話' : '第2話';
+    row[col.SCENE - 1] = 1;
+  });
+  rows[0][col.SUBJECT - 1] = '斉藤';
+  rows[5][col.SUBJECT - 1] = '出久';
+
+  vm.runInContext('propagateSceneValues()', context);
+
+  assert.deepStrictEqual(rows.map((r) => r[col.SUBJECT - 1]),
+    ['斉藤', '斉藤', '斉藤', '斉藤', '斉藤', '出久', '出久', '出久', '出久', '出久']);
+});
+
+test('伝播: 小説の作品では、段落のシートでシーン単位の項目をそろえる', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  rows.forEach((row) => { row[col.SCENE - 1] = 1; });
+  rows[1][col.MID_CAT - 1] = '衝突';
+  rows[1][col.SYNOPSIS - 1] = '人が書いたあらすじ';
+
+  vm.runInContext('propagateSceneValues()', context);
+
+  // 章（タイトル）が違う 4 段落目には波及しない
+  assert.deepStrictEqual(rows.map((r) => r[col.MID_CAT - 1]), ['衝突', '衝突', '衝突', '']);
+  assert.strictEqual(rows[0][col.SYNOPSIS - 1], '人が書いたあらすじ');
+  assert.ok(context.__panels === undefined);
+});
+
+
+// ---- 小説: 画像・PDF の取り込み ----
+
+/** PDF のページの範囲ごとに、2段落ずつ返す偽の取り込み。全 20 ページ。 */
+function pdfIngest(payload) {
+  const start = payload.page_range ? payload.page_range[0] : 1;
+  return {
+    title: 'melos', author: '', colophon: '', paragraph_count: 2, source_pages: 20,
+    chapters: [{ title: start === 1 ? '一' : '', paragraphs: ['a', 'b'].map((x, i) => ({
+      paragraph_id: 'p' + start + x, number: i + 1, text: 'ページ' + start + 'の' + x, kind: '地の文', rubies: [], break_before: false
+    })) }]
+  };
+}
+
+test('小説の取り込み（PDF）: 8 ページずつ分けて起こし、1つの本文にまとめる', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = pdfIngest;
+
+  vm.runInContext('ingestNovel()', context);
+
+  const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.page_range);
+  assert.deepStrictEqual(sent, [[1, 8], [9, 16], [17, 20]]);
+  assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b', 'p9a', 'p9b', 'p17a', 'p17b']);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  assert.deepStrictEqual(rows.map((r) => r[col.PARAGRAPH - 1]), [1, 2, 3, 4, 5, 6]);
+  assert.strictEqual(rows[5][col.TITLE - 1], '一');
+  assert.strictEqual(rows[0][col.VOLUME - 1], 'melos');
+  const json = Object.values(context.__files).find((f) => f.name === 'melos.paragraphs.json');
+  assert.strictEqual(JSON.parse(json.content).chapters[0].paragraphs.length, 6);
+});
+
+test('小説の取り込み（画像）: 画像は名前の順に1枚ずつ起こし、まとめて「画像」の巻にする', () => {
+  const context = novelContext({ files: [
+    { id: 'img-2', name: 'p002.png', content: '' }, { id: 'img-1', name: 'p001.png', content: '' }
+  ] });
+  context.__ingestFor = (payload) => ({
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1,
+    chapters: [{ title: '', paragraphs: [{ paragraph_id: 'i-' + payload.drive_file_id, number: 1, text: payload.filename, kind: '地の文', rubies: [], break_before: false }] }]
+  });
+
+  vm.runInContext('ingestNovel()', context);
+
+  const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.filename);
+  assert.deepStrictEqual(sent, ['p001.png', 'p002.png']);
+  assert.deepStrictEqual(paragraphIds(context), ['i-img-1', 'i-img-2']);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  assert.strictEqual(context.__novelSheet().rows[0][col.VOLUME - 1], '画像');
+  assert.ok(Object.values(context.__files).some((f) => f.name === '画像.paragraphs.json'));
+});
+
+test('小説の取り込み（PDF）: 時間切れで止まっても、次の実行で続きから進み、行は重ならない', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = pdfIngest;
+  // 1回の実行で 1 回分だけ進むようにする
+  vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 0;', context);
+
+  vm.runInContext('ingestNovel()', context);
+  assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b']);
+  assert.ok(context.__alerts.some((a) => a.includes('一時停止')));
+
+  context.__alertAnswers.push('YES');
+  vm.runInContext('ingestNovel()', context);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('ingestNovel()', context);
+
+  const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.page_range);
+  assert.deepStrictEqual(sent, [[1, 8], [9, 16], [17, 20]]);
+  assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b', 'p9a', 'p9b', 'p17a', 'p17b']);
+  assert.ok(context.__alerts[context.__alerts.length - 1].includes('取り込みました'));
+});
+
+test('小説の取り込み（PDF）: 続きを破棄すると、最初から取り込み直す', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = pdfIngest;
+  vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 0;', context);
+  vm.runInContext('ingestNovel()', context);
+
+  vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 60000;', context);
+  context.__alertAnswers.push('NO');
+  vm.runInContext('ingestNovel()', context);
+
+  const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.page_range);
+  assert.deepStrictEqual(sent, [[1, 8], [1, 8], [9, 16], [17, 20]]);
+  assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b', 'p9a', 'p9b', 'p17a', 'p17b']);
 });
 
 
