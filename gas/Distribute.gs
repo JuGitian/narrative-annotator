@@ -97,6 +97,8 @@ function prepareForDistribution() {
     clearWorkFolderIds_();
     // 評価セットの正解は研究室の資産なので、データを渡す場合も配らない
     eachWorkSheet_('_gold', function (sheet) { spreadsheet.deleteSheet(sheet); });
+    // 小説の段落のシートは本文の冒頭を含むので、データを渡す場合も配らない
+    eachWorkSheet_('paragraphs', function (sheet) { spreadsheet.deleteSheet(sheet); });
   }
 
   var scriptProps = PropertiesService.getScriptProperties();

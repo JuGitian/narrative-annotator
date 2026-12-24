@@ -32,6 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'Batch.gs', 'Distribute.gs',
+  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs',
   'Code.gs'
 ];
 
@@ -201,6 +202,8 @@ function makeContext(shape) {
   // 表示した警告を記録する（止めたかどうか・何を案内したかを確かめる）
   const alerts = [];
   const menus = [];
+  // サブメニューも含め、作ったメニューをすべて記録する
+  const allMenus = [];
   // ui.prompt に返す答え（テストが積む）。尋ねた文も記録する
   const promptAnswers = [];
   // ui.alert のボタンの答え（テストが積む。無ければ OK）
@@ -256,6 +259,7 @@ function makeContext(shape) {
         // メニューの項目を記録する（onOpen が何を出すかを確かめる）
         createMenu: (title) => {
           const menu = { title, items: [] };
+          allMenus.push(menu);
           const builder = {
             addItem: (label, handler) => { menu.items.push({ label, handler }); return builder; },
             addSeparator: () => { menu.items.push({ separator: true }); return builder; },
@@ -317,6 +321,7 @@ function makeContext(shape) {
     if (name.indexOf('pages_') === 0) return pagesCount;
     if (name.indexOf('chapters_') === 0) return chaptersCount;
     if (name.indexOf('_characters_') === 0) return charactersCount;
+    if (name.indexOf('paragraphs_') === 0) return 23;
     return 12;
   };
 
@@ -344,6 +349,7 @@ function makeContext(shape) {
   context.__sheets = sheets;
   context.__alerts = alerts;
   context.__menus = menus;
+  context.__allMenus = allMenus;
   context.__promptAnswers = promptAnswers;
   context.__alertAnswers = alertAnswers;
   context.__prompts = prompts;
@@ -1495,6 +1501,296 @@ test('このツールについて: 移行前でも表示する（データに触
   assert.match(context.__alerts[0], /narrative-annotator/);
   assert.doesNotMatch(context.__alerts[0], /初期セットアップ/);
 });
+
+// ---- 小説: 作品の追加・取り込み・分析（Novel.gs） ----------------------
+//
+// API と Drive は偽物にする。有料の呼び出しはしない。
+
+const NOVEL = '試しの話';
+
+function ingestResponse() {
+  return {
+    title: '試しの話', author: '作者', colophon: '底本: 試し',
+    paragraph_count: 4,
+    chapters: [
+      { title: '', paragraphs: [
+        { paragraph_id: 'ta', number: 1, text: 'メロスは激怒した。', kind: '地の文', rubies: [], break_before: false },
+        { paragraph_id: 'tb', number: 2, text: '「待て」', kind: '会話', rubies: [], break_before: false },
+        { paragraph_id: 'tc', number: 3, text: '空は青い。', kind: '地の文', rubies: [], break_before: true }
+      ] },
+      { title: '二', paragraphs: [
+        { paragraph_id: 'td', number: 1, text: '次の朝。', kind: '地の文', rubies: [], break_before: false }
+      ] }
+    ]
+  };
+}
+
+/** 段落を受け取り、2段落ずつ1シーンにした偽の結果を返す。 */
+function fakeAnnotateText(payload) {
+  const rows = payload.paragraphs.map((p, i) => ({
+    paragraph_id: p.paragraph_id, number: p.number,
+    scene: payload.start_scene + Math.floor(i / 2),
+    subject: 'メロス', mid_category: '衝突', sub_category: '口論', object: '王',
+    summary: 'S' + (payload.start_scene + Math.floor(i / 2)) + 'のあらすじ', reason: '', confidence: 0.8,
+    category_status: 'ok', scene_characters: 'メロス,王', paragraph_characters: 'メロス',
+    scene_emotions: 'メロス:怒り:王', paragraph_emotions: '', viewpoint: '語り手',
+    flashback: false, speaker: p.kind === '会話' ? 'メロス' : ''
+  }));
+  const scenes = [...new Set(rows.map((r) => r.scene))];
+  return {
+    model: payload.model || 'gemini-3.5-flash-lite', scene_count: scenes.length,
+    next_scene: Math.max(...scenes) + 1, context: '', characters: ['メロス', '王'], paragraphs: rows
+  };
+}
+
+/**
+ * 小説の作品を登録した状態を作る。Drive の元データフォルダに TXT が1つある。
+ */
+function novelContext(options) {
+  const opts = options || {};
+  const context = defaultContext();
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  const worksCount = vm.runInContext('WORKS_HEADERS.length', context);
+  const row = new Array(worksCount).fill('');
+  row[worksCol.NAME - 1] = NOVEL;
+  row[worksCol.SUFFIX - 1] = NOVEL;
+  row[worksCol.SOURCE_FOLDER - 1] = 'novel-src';
+  row[worksCol.KIND - 1] = '小説';
+  row[worksCol.MODEL - 1] = opts.model || '';
+  context.__sheets.works.rows.push(row);
+  vm.runInContext('resetWorkSuffixCache_()', context);
+  vm.runInContext('setActiveWork(' + JSON.stringify(NOVEL) + ')', context);
+
+  // Drive: 元データフォルダのファイルと、保存した JSON
+  const files = { 'txt-1': { id: 'txt-1', name: 'hashire_merosu.txt', content: '本文' } };
+  (opts.extraFiles || []).forEach((f) => { files[f.id] = f; });
+  const fileObject = (f) => ({
+    getId: () => f.id, getName: () => f.name,
+    getBlob: () => ({ getDataAsString: () => f.content }),
+    setContent: (content) => { f.content = content; }
+  });
+  const iterator = (list) => {
+    let i = 0;
+    return { hasNext: () => i < list.length, next: () => fileObject(list[i++]) };
+  };
+  context.DriveApp = {
+    getFolderById: () => ({
+      getId: () => 'novel-src',
+      getFiles: () => iterator(Object.values(files)),
+      getFilesByName: (name) => iterator(Object.values(files).filter((f) => f.name === name)),
+      createFile: (name, content) => {
+        const f = { id: 'json-' + Object.keys(files).length, name, content };
+        files[f.id] = f;
+        return fileObject(f);
+      }
+    }),
+    getFileById: (id) => fileObject(files[id])
+  };
+
+  // API: 送ったものを記録し、偽の応答を返す
+  const calls = [];
+  context.UrlFetchApp = {
+    fetch: (url, params) => {
+      const payload = params && params.payload ? JSON.parse(params.payload) : null;
+      calls.push({ url, payload });
+      let body;
+      if (url.endsWith('/novel/ingest')) body = ingestResponse();
+      else if (url.endsWith('/annotate-text')) body = fakeAnnotateText(payload);
+      else body = {};
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify(body) };
+    }
+  };
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('API_URL', 'https://api.example');" +
+    "PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');", context);
+  context.__files = files;
+  context.__calls = calls;
+  context.__novelSheet = () => context.__sheets['paragraphs_' + NOVEL];
+  return context;
+}
+
+function paragraphIds(context) {
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  return context.__novelSheet().rows
+    .filter((row) => String(row[col.PARAGRAPH_ID - 1] || '') !== '')
+    .map((row) => row[col.PARAGRAPH_ID - 1]);
+}
+
+test('小説の追加: 種別を「小説」で登録し、段落と登場人物のシートを作る（コマのシートは作らない）', () => {
+  const context = defaultContext();
+  vm.runInContext("ensureWorkFolders_ = function () { return { sourceFolderId: 's', pagesFolderId: 'p' }; };" +
+    "shareFolderWithApi_ = function () { return 'api@example'; };", context);
+  context.__promptAnswers.push('走れメロス');
+
+  vm.runInContext('addNovelWork()', context);
+
+  const work = vm.runInContext("findWork_('走れメロス')", context);
+  assert.strictEqual(work.kind, '小説');
+  assert.ok(context.__sheets['paragraphs_走れメロス'], 'paragraphs_ シートがある');
+  assert.ok(context.__sheets['_characters_走れメロス'], '_characters_ シートがある');
+  assert.ok(!context.__sheets['panels_走れメロス'], 'panels_ シートは作らない');
+  assert.strictEqual(vm.runInContext('getActiveWork()', context), '走れメロス');
+});
+
+test('小説の追加: 漫画の「追加」は今までどおり種別を空にする（漫画とみなす）', () => {
+  const context = defaultContext();
+  const work = vm.runInContext('readWorks()[0]', context);
+  assert.strictEqual(work.kind, '');
+  assert.strictEqual(vm.runInContext('isNovelWork(readWorks()[0])', context), false);
+});
+
+test('小説の取り込み: TXT を API に送り、段落の行と JSON ができる', () => {
+  const context = novelContext();
+
+  vm.runInContext('ingestNovel()', context);
+
+  const ingest = context.__calls.find((c) => c.url.endsWith('/novel/ingest'));
+  assert.deepStrictEqual(ingest.payload, { drive_file_id: 'txt-1', filename: 'hashire_merosu.txt' });
+  assert.deepStrictEqual(paragraphIds(context), ['ta', 'tb', 'tc', 'td']);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const first = context.__novelSheet().rows[0];
+  assert.strictEqual(first[col.VOLUME - 1], 'hashire_merosu');
+  assert.strictEqual(first[col.TITLE - 1], '試しの話');
+  assert.strictEqual(first[col.WORK - 1], NOVEL);
+  // 本文の全文はシートに置かず、元データフォルダの JSON に置く
+  const json = Object.values(context.__files).find((f) => f.name === 'hashire_merosu.paragraphs.json');
+  assert.ok(json, 'JSON を保存した');
+  assert.strictEqual(JSON.parse(json.content).chapters[0].paragraphs[0].text, 'メロスは激怒した。');
+});
+
+test('小説の取り込み: 2回取り込んでも、行と JSON は増えない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext('ingestNovel()', context);
+
+  assert.deepStrictEqual(paragraphIds(context), ['ta', 'tb', 'tc', 'td']);
+  const jsons = Object.values(context.__files).filter((f) => f.name.endsWith('.paragraphs.json'));
+  assert.strictEqual(jsons.length, 1);
+});
+
+test('小説の取り込み: TXT が複数あれば番号で選ぶ', () => {
+  const context = novelContext({ extraFiles: [{ id: 'txt-2', name: 'ginga.txt', content: '本文' }] });
+  context.__promptAnswers.push('2');
+
+  vm.runInContext('ingestNovel()', context);
+
+  const ingest = context.__calls.find((c) => c.url.endsWith('/novel/ingest'));
+  assert.strictEqual(ingest.payload.filename, 'hashire_merosu.txt');
+  assert.ok(context.__prompts[0].includes('ginga.txt'));
+});
+
+test('小説の取り込み: 漫画の作品では止めて、小説の追加を案内する', () => {
+  const context = novelContext();
+  vm.runInContext('setActiveWork(' + JSON.stringify(WORK) + ')', context);
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.strictEqual(context.__calls.length, 0);
+  assert.ok(context.__alerts.some((a) => a.includes('小説の作品ではありません')));
+});
+
+test('小説の分析: 章ごとに送り、シーン・分類・感情・話者が段落の行に入る', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const sent = context.__calls.filter((c) => c.url.endsWith('/annotate-text'));
+  // 章が2つなので2回。本文は JSON から読んで送る
+  assert.strictEqual(sent.length, 2);
+  assert.deepStrictEqual(sent[0].payload.paragraphs.map((p) => p.paragraph_id), ['ta', 'tb', 'tc']);
+  assert.strictEqual(sent[0].payload.paragraphs[0].text, 'メロスは激怒した。');
+  assert.strictEqual(sent[0].payload.start_scene, 1);
+  assert.strictEqual(sent[1].payload.start_scene, 1);
+  assert.ok(Array.isArray(sent[0].payload.taxonomy.categories));
+
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  assert.deepStrictEqual(rows.map((r) => r[col.SCENE - 1]), [1, 1, 2, 1]);
+  assert.strictEqual(rows[0][col.MID_CAT - 1], '衝突');
+  assert.strictEqual(rows[0][col.SCENE_EMOTION - 1], 'メロス:怒り:王');
+  assert.strictEqual(rows[1][col.SPEAKER - 1], 'メロス');
+  assert.strictEqual(rows[0][col.VIEWPOINT - 1], '語り手');
+  // AI が読み取った人物は名簿に足す（2回目には名簿として送る）
+  assert.deepStrictEqual(sent[1].payload.characters, ['メロス', '王']);
+  assert.ok(context.__alerts.some((a) => a.includes('分析しました')));
+});
+
+test('小説の分析: もう一度実行すると、済んだ段落は送らない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext('runTextAnnotation()', context);
+  const before = context.__calls.length;
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, before);
+  assert.ok(context.__alerts.some((a) => a.includes('分析の済んでいない段落はありません')));
+});
+
+test('小説の分析: works の「モデル」列の指定を API に渡す', () => {
+  const context = novelContext({ model: 'gemini-3.8-flash' });
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext('runTextAnnotation()', context);
+
+  const sent = context.__calls.filter((c) => c.url.endsWith('/annotate-text'));
+  assert.strictEqual(sent[0].payload.model, 'gemini-3.8-flash');
+});
+
+test('小説の分析: 取り込む前なら、取り込みを案内して API を呼ばない', () => {
+  const context = novelContext();
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(context.__calls.length, 0);
+  assert.ok(context.__alerts.some((a) => a.includes('小説を取り込む')));
+});
+
+test('小説の分析: 漫画の「AIで物語構造を分析」は、小説の作品では止めて案内する', () => {
+  const context = novelContext();
+  vm.runInContext('runAnnotation()', context);
+  assert.strictEqual(context.__calls.length, 0);
+  assert.ok(context.__alerts.some((a) => a.includes('小説')));
+});
+
+test('小説: メニューに追加・取り込み・分析がある', () => {
+  const context = defaultContext();
+  vm.runInContext('onOpen()', context);
+  const novel = context.__allMenus.find((menu) => menu.title === '小説');
+  const top = context.__menus.find((menu) => menu.title === 'コマ注釈');
+  assert.ok(top.items.some((item) => item.submenu === '小説'), 'コマ注釈の下にある');
+  assert.ok(novel, '小説のメニューがある');
+  assert.deepStrictEqual(novel.items.filter((i) => i.handler).map((i) => i.handler),
+    ['addNovelWork', 'ingestNovel', 'runTextAnnotation']);
+});
+
+test('小説: 作品を消すと段落のシートも消える（作品ごとのシートの種類に入っている）', () => {
+  const context = defaultContext();
+  assert.ok(Array.from(vm.runInContext('WORK_SHEET_KINDS', context)).includes('paragraphs'));
+});
+
+test('頒布用に初期化: データを渡すときも、小説の段落のシートは配らない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  assert.ok(context.__novelSheet(), '前提: 段落のシートがある');
+  vm.runInContext('removeResumeTriggers_ = function () {};', context);
+  context.__alertAnswers.push('YES');
+
+  vm.runInContext('prepareForDistribution()', context);
+
+  assert.ok(!context.__novelSheet(), '段落のシートは消える');
+  assert.ok(context.__sheet('panels'), '漫画のコマのシートは残る');
+});
+
+test('works の列移行: 種別とモデルの無い古い works は、見出しの名前で移る', () => {
+  const context = defaultContext();
+  const old = ['作品名', '著作者名', '出典URL', '備考', '登録日', 'シート接尾辞', '元データフォルダID', 'ページ画像フォルダID'];
+  context.__sheets.works = makeSheetWithHeaders('works', old,
+    [[WORK, '著者', '', '', '2026-09-20', WORK, 'src', 'pages']]);
+  vm.runInContext('ensureWorksSheet_()', context);
+  const works = vm.runInContext('readWorks()', context);
+  assert.strictEqual(works[0].name, WORK);
+  assert.strictEqual(works[0].sourceFolderId, 'src');
+  assert.strictEqual(works[0].kind, '');
+});
+
 
 let failed = 0;
 for (const { name, fn } of tests) {

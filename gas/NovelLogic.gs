@@ -1,0 +1,206 @@
+/**
+ * 小説の段落のシート（paragraphs_<作品名>）の純粋関数。
+ *
+ * 漫画のコマに当たる単位を「段落」とする（docs/NOVEL_DESIGN.md §2）。
+ * 本文の全文はシートに置かず、作品の元データフォルダの JSON に置く。
+ * シートには位置を知るための冒頭だけを書く。
+ */
+
+var NOVEL_KIND = '小説';
+var MANGA_KIND = '漫画';
+
+// 分析者が見る列 → システム専用の列（既定で非表示）→ 作品 の順。
+// 名前は panels とそろえ、評価のスクリプトがそのまま読めるようにする
+var PARAGRAPHS_HEADERS = [
+  '巻数', 'タイトル', 'シーン', '段落', '種類', '話者', '冒頭',
+  '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考', 'あらすじ',
+  'シーンの登場人物', '段落の登場人物', 'シーンの感情', '段落の感情',
+  '視点', '回想', '確認済',
+  'paragraph_id', 'deleted', '作品'
+];
+
+var PARAGRAPHS_COL = {
+  VOLUME: 1, TITLE: 2, SCENE: 3, PARAGRAPH: 4, KIND: 5, SPEAKER: 6, OPENING: 7,
+  SUBJECT: 8, MID_CAT: 9, SUB_CAT: 10, OBJECT: 11, NOTE: 12, SYNOPSIS: 13,
+  SCENE_CHARS: 14, PARAGRAPH_CHARS: 15, SCENE_EMOTION: 16, PARAGRAPH_EMOTION: 17,
+  VIEWPOINT: 18, FLASHBACK: 19, CHECKED: 20,
+  PARAGRAPH_ID: 21, DELETED: 22, WORK: 23
+};
+
+// paragraph_id と deleted は分析者が触らないので隠す（作品の列は見せる）
+var PARAGRAPHS_HIDDEN_START_COLUMN = 21;
+var PARAGRAPHS_HIDDEN_COLUMN_COUNT = 2;
+
+// シートに置く本文の冒頭の字数（位置を知るためだけ）
+var PARAGRAPH_OPENING_CHARS = 40;
+
+// 1回の分析で送る字数の目安（API の DEFAULT_CHUNK_CHARS と同じ）
+var TEXT_CHUNK_CHARS = 6000;
+
+/**
+ * 小説の作品かを返す。種別が空の作品は漫画とみなす（今の作品はすべて漫画）。
+ * @param {?{kind: string}} work works の1件
+ * @return {boolean} 小説なら true
+ */
+function isNovelWork(work) {
+  return Boolean(work) && String(work.kind || '').trim() === NOVEL_KIND;
+}
+
+/**
+ * 取り込みの結果から、シートに足す段落の行を作る。
+ *
+ * もうシートにある段落（同じ paragraph_id）は足さない。取り込み直しても
+ * 分析の結果が残る。
+ *
+ * @param {{title: string, chapters: Array<Object>}} doc /novel/ingest の応答
+ * @param {{work: string, volume: string, existingIds: Object<string, boolean>}} options
+ * @return {Array<Array>} 行（PARAGRAPHS_HEADERS の並び）
+ */
+function buildParagraphRows(doc, options) {
+  var rows = [];
+  (doc.chapters || []).forEach(function (chapter) {
+    var title = chapter.title || doc.title || '';
+    (chapter.paragraphs || []).forEach(function (paragraph) {
+      if (options.existingIds[paragraph.paragraph_id]) return;
+      var row = new Array(PARAGRAPHS_HEADERS.length).fill('');
+      row[PARAGRAPHS_COL.VOLUME - 1] = options.volume;
+      row[PARAGRAPHS_COL.TITLE - 1] = title;
+      row[PARAGRAPHS_COL.PARAGRAPH - 1] = paragraph.number;
+      row[PARAGRAPHS_COL.KIND - 1] = paragraph.kind || '';
+      row[PARAGRAPHS_COL.OPENING - 1] =
+        String(paragraph.text || '').slice(0, PARAGRAPH_OPENING_CHARS);
+      row[PARAGRAPHS_COL.FLASHBACK - 1] = false;
+      row[PARAGRAPHS_COL.CHECKED - 1] = false;
+      row[PARAGRAPHS_COL.PARAGRAPH_ID - 1] = paragraph.paragraph_id;
+      row[PARAGRAPHS_COL.DELETED - 1] = false;
+      row[PARAGRAPHS_COL.WORK - 1] = options.work;
+      rows.push(row);
+    });
+  });
+  return rows;
+}
+
+/**
+ * 次に分析へ送る段落のまとまりを選ぶ。
+ *
+ * 進み具合はシートのシーン番号から読み直すので、途中で止まっても
+ * もう一度実行すれば続きから進む（進捗を別に覚えない）。
+ * シーン番号と直前の流れは章ごとに引き継ぎ、章が変われば 1 から振る。
+ *
+ * @param {Array<{volume: string, chapters: Array<{title: string,
+ *     paragraphs: Array<Object>}>}>} volumes 取り込んだ本文（巻の順）
+ * @param {Object<string, {scene: *, summary: string, mid: string, sub: string,
+ *     deleted: boolean}>} state シートの段落の状態（paragraph_id ごと）
+ * @param {number} maxChars 1回に送る字数の目安
+ * @return {?{volume: string, title: string, paragraphs: Array<Object>,
+ *     startScene: number, context: string}} 送るもの。すべて済めば null
+ */
+function nextTextChunk(volumes, state, maxChars) {
+  for (var v = 0; v < volumes.length; v++) {
+    var chapters = volumes[v].chapters || [];
+    for (var c = 0; c < chapters.length; c++) {
+      var chunk = nextChunkInChapter_(chapters[c], state, maxChars);
+      if (!chunk) continue;
+      chunk.volume = volumes[v].volume;
+      chunk.title = chapters[c].title;
+      return chunk;
+    }
+  }
+  return null;
+}
+
+/**
+ * 1つの章の中で、次に送る段落を選ぶ。
+ * @private
+ */
+function nextChunkInChapter_(chapter, state, maxChars) {
+  var paragraphs = (chapter.paragraphs || []).filter(function (paragraph) {
+    var entry = state[paragraph.paragraph_id];
+    return entry && !entry.deleted;
+  });
+  var isDone = function (paragraph) {
+    var scene = state[paragraph.paragraph_id].scene;
+    return scene !== '' && scene !== null && scene !== undefined;
+  };
+
+  var start = -1;
+  for (var i = 0; i < paragraphs.length; i++) {
+    if (!isDone(paragraphs[i])) { start = i; break; }
+  }
+  if (start < 0) return null;
+
+  var picked = [];
+  var size = 0;
+  for (var j = start; j < paragraphs.length && !isDone(paragraphs[j]); j++) {
+    var length = String(paragraphs[j].text || '').length;
+    if (picked.length > 0 && size + length > maxChars) break;
+    picked.push(paragraphs[j]);
+    size += length;
+  }
+
+  // 済んだ段落から、シーンの順に あらすじ（中/小）を集める
+  var scenes = [];
+  var seen = {};
+  paragraphs.slice(0, start).forEach(function (paragraph) {
+    var entry = state[paragraph.paragraph_id];
+    if (!isDone(paragraph) || seen[entry.scene]) return;
+    seen[entry.scene] = true;
+    scenes.push(entry);
+  });
+  var maxScene = scenes.reduce(function (max, entry) {
+    return Math.max(max, Number(entry.scene) || 0);
+  }, 0);
+
+  return {
+    paragraphs: picked,
+    startScene: maxScene + 1,
+    context: scenes.slice(-3).map(function (entry) {
+      return 'S' + entry.scene + ': ' + (entry.summary || '') +
+        '（' + (entry.mid || '') + '/' + (entry.sub || '') + '）';
+    }).join('\n')
+  };
+}
+
+// 結果の項目 → 段落の列。人が入力済みの値は上書きしない
+var TEXT_RESULT_FIELDS_ = [
+  ['subject', 'SUBJECT'], ['mid_category', 'MID_CAT'], ['sub_category', 'SUB_CAT'],
+  ['object', 'OBJECT'], ['summary', 'SYNOPSIS'],
+  ['scene_characters', 'SCENE_CHARS'], ['paragraph_characters', 'PARAGRAPH_CHARS'],
+  ['scene_emotions', 'SCENE_EMOTION'], ['paragraph_emotions', 'PARAGRAPH_EMOTION'],
+  ['viewpoint', 'VIEWPOINT'], ['speaker', 'SPEAKER']
+];
+
+/**
+ * /annotate-text の結果を段落の行へ書く。
+ *
+ * 照合は paragraph_id で行う（行の位置では識別しない）。シーン番号は
+ * 振り直すので常に書き、ほかは空欄だけを埋める。備考には書かない。
+ *
+ * @param {Array<Array>} rows シートの行（PARAGRAPHS_HEADERS の並び）
+ * @param {Array<Object>} results 応答の paragraphs
+ * @return {{rows: Array<Array>, updated: number}} 書いた後の行と、書いた行数
+ */
+function applyTextResults(rows, results) {
+  var index = {};
+  rows.forEach(function (row, i) {
+    index[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])] = i;
+  });
+
+  var updated = 0;
+  results.forEach(function (entry) {
+    var i = index[entry.paragraph_id];
+    if (i === undefined) return;
+    if (entry.scene === null || entry.scene === undefined) return;
+
+    var row = rows[i];
+    row[PARAGRAPHS_COL.SCENE - 1] = entry.scene;
+    TEXT_RESULT_FIELDS_.forEach(function (pair) {
+      var column = PARAGRAPHS_COL[pair[1]] - 1;
+      if (String(row[column] || '') === '') row[column] = entry[pair[0]] || '';
+    });
+    // 回想の印は付けるだけ（人が付けた印を AI で外さない）
+    if (entry.flashback) row[PARAGRAPHS_COL.FLASHBACK - 1] = true;
+    updated += 1;
+  });
+  return { rows: rows, updated: updated };
+}

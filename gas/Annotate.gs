@@ -26,6 +26,11 @@ var ANNOTATE_PAGES_PER_CALL = 4;
 function runAnnotation() {
   if (stopIfNotMigrated_()) return;
   var ui = SpreadsheetApp.getUi();
+  if (isNovelWork(findWork_(getActiveWork()))) {
+    ui.alert('「' + getActiveWork() + '」は小説の作品です。\n' +
+      'メニュー「小説」→「AIで物語構造を分析（小説）」を使ってください。');
+    return;
+  }
   var progress = getAnnotateProgress();
 
   if (progress) {

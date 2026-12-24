@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html'];
 
@@ -1579,6 +1579,177 @@ test('正解の入力シート: 話の一覧は、シーン番号のあるコマ
     { volume: '1巻', title: '第1話', scenes: 1 },
     { volume: '1巻', title: '第2話', scenes: 1 }
   ]);
+});
+
+// ---- 小説: 段落の行・次に送る分・結果の書き戻し（NovelLogic.gs） ----
+
+function novelDoc() {
+  return {
+    title: '試しの話',
+    chapters: [
+      {
+        title: '',
+        paragraphs: [
+          { paragraph_id: 'ta', number: 1, text: '太郎は怒った。'.repeat(10), kind: '地の文', break_before: false },
+          { paragraph_id: 'tb', number: 2, text: '「待て」', kind: '会話', break_before: false },
+          { paragraph_id: 'tc', number: 3, text: '空は青い。', kind: '地の文', break_before: true }
+        ]
+      },
+      {
+        title: '二',
+        paragraphs: [
+          { paragraph_id: 'td', number: 1, text: '次の朝。', kind: '地の文', break_before: false }
+        ]
+      }
+    ]
+  };
+}
+
+const NCOL = () => context.PARAGRAPHS_COL;
+
+test('小説: 取り込んだ段落が、1段落1行になる（本文は冒頭だけ）', () => {
+  const rows = norm(context.buildParagraphRows(novelDoc(), { work: '試し', volume: '上', existingIds: {} }));
+  const col = NCOL();
+  assert.strictEqual(rows.length, 4);
+  assert.strictEqual(rows[0].length, context.PARAGRAPHS_HEADERS.length);
+  assert.strictEqual(rows[0][col.VOLUME - 1], '上');
+  // 章の題が無ければ作品の題を使う
+  assert.strictEqual(rows[0][col.TITLE - 1], '試しの話');
+  assert.strictEqual(rows[3][col.TITLE - 1], '二');
+  assert.strictEqual(rows[1][col.PARAGRAPH - 1], 2);
+  assert.strictEqual(rows[1][col.KIND - 1], '会話');
+  assert.strictEqual(rows[0][col.OPENING - 1].length, 40);
+  assert.strictEqual(rows[0][col.PARAGRAPH_ID - 1], 'ta');
+  assert.strictEqual(rows[0][col.WORK - 1], '試し');
+  assert.strictEqual(rows[0][col.DELETED - 1], false);
+  assert.strictEqual(rows[0][col.CHECKED - 1], false);
+});
+
+test('小説: 取り込み直しでは、もうある段落の行を足さない', () => {
+  const rows = norm(context.buildParagraphRows(novelDoc(), { work: '試し', volume: '上', existingIds: { ta: true, tb: true } }));
+  assert.deepStrictEqual(rows.map((row) => row[NCOL().PARAGRAPH_ID - 1]), ['tc', 'td']);
+});
+
+test('小説: 段落の列は panels と同じ名前を使い、システムの列は末尾に置く', () => {
+  const headers = Array.from(context.PARAGRAPHS_HEADERS);
+  ['巻数', 'タイトル', 'シーン', '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考',
+   'あらすじ', 'シーンの登場人物', 'シーンの感情', '確認済', '作品'].forEach((name) => {
+    assert.ok(headers.includes(name), name);
+  });
+  assert.deepStrictEqual(headers.slice(-3), ['paragraph_id', 'deleted', '作品']);
+});
+
+function volumes() {
+  const doc = novelDoc();
+  return [{ volume: '上', chapters: doc.chapters.map((c) => ({ title: c.title || doc.title, paragraphs: c.paragraphs })) }];
+}
+
+function state(entries) {
+  const base = { ta: {}, tb: {}, tc: {}, td: {} };
+  return Object.assign(base, entries);
+}
+
+test('小説: 次に送る分は、まだシーンの無い最初の段落から、章の中で字数まで', () => {
+  const chunk = norm(context.nextTextChunk(volumes(), state({}), 6000));
+  assert.deepStrictEqual(chunk.paragraphs.map((p) => p.paragraph_id), ['ta', 'tb', 'tc']);
+  assert.strictEqual(chunk.volume, '上');
+  assert.strictEqual(chunk.title, '試しの話');
+  assert.strictEqual(chunk.startScene, 1);
+  assert.strictEqual(chunk.context, '');
+});
+
+test('小説: 字数を超えるなら段落の切れ目で切る（1段落は必ず送る）', () => {
+  const chunk = norm(context.nextTextChunk(volumes(), state({}), 10));
+  assert.deepStrictEqual(chunk.paragraphs.map((p) => p.paragraph_id), ['ta']);
+});
+
+test('小説: 済んだ段落の続きから送り、シーン番号と直前の流れを引き継ぐ', () => {
+  const chunk = norm(context.nextTextChunk(volumes(), state({
+    ta: { scene: 1, summary: '太郎が怒る', mid: '衝突', sub: '口論' },
+    tb: { scene: 2, summary: '呼び止める', mid: '到来', sub: '初出' }
+  }), 6000));
+  assert.deepStrictEqual(chunk.paragraphs.map((p) => p.paragraph_id), ['tc']);
+  assert.strictEqual(chunk.startScene, 3);
+  assert.strictEqual(chunk.context, 'S1: 太郎が怒る（衝突/口論）\nS2: 呼び止める（到来/初出）');
+});
+
+test('小説: 章が変わればシーン番号は 1 から、流れも引き継がない', () => {
+  const chunk = norm(context.nextTextChunk(volumes(), state({
+    ta: { scene: 1, summary: 'a' }, tb: { scene: 1, summary: 'a' }, tc: { scene: 2, summary: 'b' }
+  }), 6000));
+  assert.deepStrictEqual(chunk.paragraphs.map((p) => p.paragraph_id), ['td']);
+  assert.strictEqual(chunk.title, '二');
+  assert.strictEqual(chunk.startScene, 1);
+  assert.strictEqual(chunk.context, '');
+});
+
+test('小説: シートに無い段落と、消した段落は送らない', () => {
+  const s = state({ tb: { deleted: true } });
+  delete s.ta;
+  const chunk = norm(context.nextTextChunk(volumes(), s, 6000));
+  assert.deepStrictEqual(chunk.paragraphs.map((p) => p.paragraph_id), ['tc']);
+});
+
+test('小説: すべて済んでいれば null', () => {
+  const done = { scene: 1, summary: 'x' };
+  assert.strictEqual(context.nextTextChunk(volumes(), state({ ta: done, tb: done, tc: done, td: done }), 6000), null);
+});
+
+function paragraphRow(id, values) {
+  const col = NCOL();
+  const row = new Array(context.PARAGRAPHS_HEADERS.length).fill('');
+  row[col.PARAGRAPH_ID - 1] = id;
+  Object.keys(values || {}).forEach((key) => { row[col[key] - 1] = values[key]; });
+  return row;
+}
+
+function textResult(id, extra) {
+  return Object.assign({
+    paragraph_id: id, scene: 5, subject: 'メロス', mid_category: '衝突', sub_category: '口論',
+    object: '王', summary: '王に怒る', scene_characters: 'メロス,王', paragraph_characters: 'メロス',
+    scene_emotions: 'メロス:怒り:王', paragraph_emotions: '', viewpoint: '語り手', flashback: true, speaker: 'メロス'
+  }, extra || {});
+}
+
+test('小説: 結果を paragraph_id で突き合わせて、空欄に書く', () => {
+  const rows = [paragraphRow('ta'), paragraphRow('tb')];
+  const result = norm(context.applyTextResults(rows, [textResult('tb')]));
+  const col = NCOL();
+  assert.strictEqual(result.updated, 1);
+  const row = result.rows[1];
+  assert.strictEqual(row[col.SCENE - 1], 5);
+  assert.strictEqual(row[col.SUBJECT - 1], 'メロス');
+  assert.strictEqual(row[col.MID_CAT - 1], '衝突');
+  assert.strictEqual(row[col.SYNOPSIS - 1], '王に怒る');
+  assert.strictEqual(row[col.PARAGRAPH_CHARS - 1], 'メロス');
+  assert.strictEqual(row[col.SCENE_EMOTION - 1], 'メロス:怒り:王');
+  assert.strictEqual(row[col.VIEWPOINT - 1], '語り手');
+  assert.strictEqual(row[col.FLASHBACK - 1], true);
+  assert.strictEqual(row[col.SPEAKER - 1], 'メロス');
+  assert.strictEqual(result.rows[0][col.SCENE - 1], '');
+});
+
+test('小説: 人が入力済みの値は上書きしない。備考には書かない', () => {
+  const rows = [paragraphRow('ta', { SUBJECT: '人の主語', SPEAKER: '人の話者', NOTE: 'メモ' })];
+  const result = norm(context.applyTextResults(rows, [textResult('ta')]));
+  const col = NCOL();
+  assert.strictEqual(result.rows[0][col.SUBJECT - 1], '人の主語');
+  assert.strictEqual(result.rows[0][col.SPEAKER - 1], '人の話者');
+  assert.strictEqual(result.rows[0][col.NOTE - 1], 'メモ');
+  assert.strictEqual(result.rows[0][col.MID_CAT - 1], '衝突');
+});
+
+test('小説: シーンの無い結果と、知らない段落は飛ばす', () => {
+  const rows = [paragraphRow('ta')];
+  const result = norm(context.applyTextResults(rows, [textResult('ta', { scene: null }), textResult('zz')]));
+  assert.strictEqual(result.updated, 0);
+});
+
+test('小説: 種別が「小説」の作品だけを小説として扱う（空は漫画）', () => {
+  assert.strictEqual(context.isNovelWork({ kind: '小説' }), true);
+  assert.strictEqual(context.isNovelWork({ kind: '' }), false);
+  assert.strictEqual(context.isNovelWork({ kind: '漫画' }), false);
+  assert.strictEqual(context.isNovelWork(null), false);
 });
 
 // ---- 実行 ----

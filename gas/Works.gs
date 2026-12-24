@@ -22,12 +22,16 @@ var WORKS_SHEET_NAME = 'works';
 // シート接尾辞は作品ごとのシート名を決めるための記録（WorkSheetLogic.gs）
 var WORKS_HEADERS = [
   '作品名', '著作者名', '出典URL', '備考', '登録日',
-  'シート接尾辞', '元データフォルダID', 'ページ画像フォルダID'
+  'シート接尾辞', '元データフォルダID', 'ページ画像フォルダID',
+  '種別', 'モデル'
 ];
 
 var WORKS_COL = {
   NAME: 1, AUTHOR: 2, SOURCE_URL: 3, NOTE: 4, ADDED_AT: 5,
-  SUFFIX: 6, SOURCE_FOLDER: 7, PAGES_FOLDER: 8
+  SUFFIX: 6, SOURCE_FOLDER: 7, PAGES_FOLDER: 8,
+  // 種別は 漫画／小説（空は漫画）。モデルは作品ごとの AI のモデルの指定
+  // （空なら用途の既定）。どちらも分析者が見る列なので、隠す F〜H の後ろに置く
+  KIND: 9, MODEL: 10
 };
 
 // 分析者が見るのは A〜E 列。F〜H はシステムが使う
@@ -124,7 +128,9 @@ function readWorks() {
         suffix: String(row[WORKS_COL.SUFFIX - 1] || ''),
         sourceFolderId: String(row[WORKS_COL.SOURCE_FOLDER - 1] || ''),
         pagesFolderId: String(row[WORKS_COL.PAGES_FOLDER - 1] || ''),
-        note: String(row[WORKS_COL.NOTE - 1] || '')
+        note: String(row[WORKS_COL.NOTE - 1] || ''),
+        kind: String(row[WORKS_COL.KIND - 1] || '').trim(),
+        model: String(row[WORKS_COL.MODEL - 1] || '').trim()
       };
     });
 }
@@ -373,28 +379,9 @@ function addWork() {
     return;
   }
 
-  var folders = ensureWorkFolders_(name);
-  if (!folders) {
-    throw new Error('Drive にフォルダを作れませんでした。権限を確認してください');
-  }
-  // API（サービスアカウント）が PDF を読めるようにフォルダを共有する。
-  // 共有し忘れると Drive が 404 を返し、原因の分からない失敗になる
-  var sharedWith = shareFolderWithApi_(folders.sourceFolderId);
-
-  var sheet = ensureWorksSheet_();
-  var row = firstEmptyWorkRow_(sheet);
-  var values = new Array(WORKS_HEADERS.length).fill('');
-  values[WORKS_COL.NAME - 1] = name;
-  values[WORKS_COL.ADDED_AT - 1] =
-    Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-  values[WORKS_COL.SUFFIX - 1] = workSheetSuffix(name, usedSheetSuffixes_());
-  values[WORKS_COL.SOURCE_FOLDER - 1] = folders.sourceFolderId;
-  values[WORKS_COL.PAGES_FOLDER - 1] = folders.pagesFolderId;
-  sheet.getRange(row, 1, 1, WORKS_HEADERS.length).setValues([values]);
-
-  setActiveWork(name);
-
-  resetWorkSuffixCache_();
+  var registered = registerWork_(name, '');
+  var folders = registered.folders;
+  var sharedWith = registered.sharedWith;
 
   // 作品ごとにシートを分ける前のデータ（panels / pages / chapters /
   // _characters）が残っていれば、この作品のものとして引き取る
@@ -430,6 +417,43 @@ function addWork() {
     '\n入れたらメニュー「コマ検出を実行」を選んでください。',
     ui.ButtonSet.OK
   );
+}
+
+/**
+ * 作品を登録する（Drive のフォルダ一式・API との共有・works の行）。
+ *
+ * 漫画の「追加」と小説の「追加」で共有する。登録した作品を作業対象にする。
+ *
+ * @param {string} name 作品名（確かめ済み）
+ * @param {string} kind 種別（漫画は空のまま。今の作品と同じ扱い）
+ * @return {{folders: {sourceFolderId: string, pagesFolderId: string},
+ *     sharedWith: ?string}} 作ったフォルダと、共有した相手
+ * @private
+ */
+function registerWork_(name, kind) {
+  var folders = ensureWorkFolders_(name);
+  if (!folders) {
+    throw new Error('Drive にフォルダを作れませんでした。権限を確認してください');
+  }
+  // API（サービスアカウント）が元データを読めるようにフォルダを共有する。
+  // 共有し忘れると Drive が 404 を返し、原因の分からない失敗になる
+  var sharedWith = shareFolderWithApi_(folders.sourceFolderId);
+
+  var sheet = ensureWorksSheet_();
+  var row = firstEmptyWorkRow_(sheet);
+  var values = new Array(WORKS_HEADERS.length).fill('');
+  values[WORKS_COL.NAME - 1] = name;
+  values[WORKS_COL.ADDED_AT - 1] =
+    Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  values[WORKS_COL.SUFFIX - 1] = workSheetSuffix(name, usedSheetSuffixes_());
+  values[WORKS_COL.SOURCE_FOLDER - 1] = folders.sourceFolderId;
+  values[WORKS_COL.PAGES_FOLDER - 1] = folders.pagesFolderId;
+  values[WORKS_COL.KIND - 1] = kind;
+  sheet.getRange(row, 1, 1, WORKS_HEADERS.length).setValues([values]);
+
+  setActiveWork(name);
+  resetWorkSuffixCache_();
+  return { folders: folders, sharedWith: sharedWith };
 }
 
 /**

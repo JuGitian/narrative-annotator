@@ -24,6 +24,11 @@ function onOpen() {
 
   // 取り消せない操作と、初回・頒布時にしか使わない操作をまとめる。
   // 日々の分析で触る項目と混ざっていると誤操作を招く
+  var novel = ui.createMenu('小説')
+    .addItem('分析対象を追加（小説）', 'addNovelWork')
+    .addItem('小説を取り込む（TXT）', 'ingestNovel')
+    .addItem('AIで物語構造を分析（小説）', 'runTextAnnotation');
+
   var admin = ui.createMenu('管理')
     .addItem('初期セットアップ', 'setupSheets')
     .addItem('人手修正を破棄（AI検出値に戻す）', 'revertManualBboxes')
@@ -45,6 +50,7 @@ function onOpen() {
     .addItem('コマ検出を実行', 'runDetectionBatch')
     .addItem('AIで物語構造を分析', 'runAnnotation')
     .addItem('ページ画像を取り込む', 'importPageImages')
+    .addSubMenu(novel)
     .addItem('実行中の処理を中止', 'cancelAllProcesses')
     .addSeparator()
     .addItem('処理の状況を確認', 'showDetectionStatus')

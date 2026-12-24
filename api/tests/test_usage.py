@@ -99,9 +99,16 @@ class TestLogUsage:
 
 
 class TestEstimateCost:
-    def test_model_without_cached_price_is_not_discounted(self) -> None:
+    def test_model_without_cached_price_is_not_discounted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """キャッシュ済み単価を確認していないモデルは、安く見積もらない。"""
-        model = "gemini-3.1-pro-preview"
+        from api.annotator import vertex
+
+        model = "unchecked-model"
+        monkeypatch.setitem(
+            vertex.KNOWN_MODELS, model, vertex.ModelInfo(model, 1.0, 2.0)
+        )
         assert estimate_cost_usd(model, 1000, 200, 400) == estimate_cost_usd(
             model, 1000, 200
         )
