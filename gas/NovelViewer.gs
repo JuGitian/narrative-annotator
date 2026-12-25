@@ -41,10 +41,14 @@ function getNovelViewerData(volume, title) {
   var chapters = [];
   var seen = {};
   sheetRows.forEach(function (row) {
+    if (isNovelRowDeleted(row)) return;
     var key = row[PARAGRAPHS_COL.VOLUME - 1] + '\t' + row[PARAGRAPHS_COL.TITLE - 1];
-    if (seen[key]) return;
-    seen[key] = true;
-    chapters.push({ volume: String(row[PARAGRAPHS_COL.VOLUME - 1]), title: String(row[PARAGRAPHS_COL.TITLE - 1]) });
+    if (!seen[key]) {
+      seen[key] = { volume: String(row[PARAGRAPHS_COL.VOLUME - 1]), title: String(row[PARAGRAPHS_COL.TITLE - 1]) };
+      chapters.push(seen[key]);
+    }
+    // 本文を直した後に、まだ分析し直していない段落がある章
+    if (isNovelStale(row[PARAGRAPHS_COL.TEXT_EDIT - 1])) seen[key].stale = true;
   });
   var chosen = chapters.filter(function (c) { return c.volume === volume && c.title === title; })[0] ||
     chapters[0];
@@ -53,39 +57,76 @@ function getNovelViewerData(volume, title) {
   }
 
   var folder = DriveApp.getFolderById(ensureSourceFolder_(work.name));
-  var texts = {};
-  (readNovelJson_(folder, chosen.volume).chapters || []).forEach(function (chapter) {
-    (chapter.paragraphs || []).forEach(function (p) { texts[p.paragraph_id] = p; });
-  });
+  var docs = readNovelDocs_(folder, chosen.volume);
+  var texts = novelParagraphsById_(docs.current);
+  var originals = novelParagraphsById_(docs.original);
 
   var C = PARAGRAPHS_COL;
+  var inVolume = Object.create(null);
+  sheetRows.forEach(function (row) {
+    if (String(row[C.VOLUME - 1]) === chosen.volume) inVolume[String(row[C.PARAGRAPH_ID - 1])] = row;
+  });
+  // 読む順は本文の順。シートを並べ替えていても、前の段落とつなぐ相手を取り違えない
+  var order = Object.create(null);
+  Object.keys(texts).forEach(function (id, index) { order[id] = index; });
+  var orderOf = function (row) {
+    var index = order[row.paragraph_id];
+    return index === undefined ? Number.MAX_SAFE_INTEGER : index;
+  };
   var rows = sheetRows
     .filter(function (row) {
       return String(row[C.VOLUME - 1]) === chosen.volume && String(row[C.TITLE - 1]) === chosen.title &&
-        String(row[C.DELETED - 1]).toUpperCase() !== 'TRUE';
+        !isNovelRowDeleted(row);
     })
     .map(function (row) {
-      var id = String(row[C.PARAGRAPH_ID - 1]);
-      var source = texts[id] || {};
-      return {
-        paragraph_id: id, number: row[C.PARAGRAPH - 1], kind: String(row[C.KIND - 1] || ''),
-        speaker: String(row[C.SPEAKER - 1] || ''),
-        text: source.text || String(row[C.OPENING - 1] || ''), rubies: source.rubies || [],
-        scene: row[C.SCENE - 1], subject: String(row[C.SUBJECT - 1] || ''),
-        midCat: String(row[C.MID_CAT - 1] || ''), subCat: String(row[C.SUB_CAT - 1] || ''),
-        object: String(row[C.OBJECT - 1] || ''), synopsis: String(row[C.SYNOPSIS - 1] || ''),
-        sceneChars: String(row[C.SCENE_CHARS - 1] || ''),
-        sceneEmotion: String(row[C.SCENE_EMOTION - 1] || ''),
-        viewpoint: String(row[C.VIEWPOINT - 1] || ''),
-        flashback: row[C.FLASHBACK - 1] === true || String(row[C.FLASHBACK - 1]).toUpperCase() === 'TRUE'
-      };
-    });
+      var paragraph = texts[String(row[C.PARAGRAPH_ID - 1])] || {};
+      return novelViewerRow_(row, paragraph, originals, inVolume);
+    })
+    .sort(function (a, b) { return orderOf(a) - orderOf(b); });
 
   return {
     work: work.name, chapters: chapters, volume: chosen.volume, title: chosen.title, rows: rows,
+    revision: docs.revision, edited: docs.edited,
+    splitIds: novelSplitIds(sheetRows.map(function (row) { return String(row[C.PARAGRAPH_ID - 1]); }), docs.current),
     categories: readTaxonomy_().categories,
     emotions: readEmotions_().emotions.map(function (e) { return e.representative; })
   };
+}
+
+/**
+ * シートの1行と本文の段落から、画面に出す行を作る。
+ *
+ * つないだ段落は `merged` に入れる（画面の「つなぐ前に戻す」で使う）。
+ *
+ * @param {Array} row シートの行
+ * @param {Object} paragraph 本文の段落（無ければ空のオブジェクト）
+ * @param {Object<string, Object>} originals 元の取り込みの段落
+ * @param {Object<string, Array>} inVolume その巻のシートの行（論理削除した行も。ID ごと）
+ * @return {Object} 画面の行
+ * @private
+ */
+function novelViewerRow_(row, paragraph, originals, inVolume) {
+  var C = PARAGRAPHS_COL;
+  var view = {
+    paragraph_id: String(row[C.PARAGRAPH_ID - 1]), number: row[C.PARAGRAPH - 1],
+    kind: String(row[C.KIND - 1] || ''), speaker: String(row[C.SPEAKER - 1] || ''),
+    text: paragraph.text || String(row[C.OPENING - 1] || ''), rubies: paragraph.rubies || [],
+    scene: row[C.SCENE - 1], subject: String(row[C.SUBJECT - 1] || ''),
+    midCat: String(row[C.MID_CAT - 1] || ''), subCat: String(row[C.SUB_CAT - 1] || ''),
+    object: String(row[C.OBJECT - 1] || ''), synopsis: String(row[C.SYNOPSIS - 1] || ''),
+    sceneChars: String(row[C.SCENE_CHARS - 1] || ''),
+    sceneEmotion: String(row[C.SCENE_EMOTION - 1] || ''),
+    viewpoint: String(row[C.VIEWPOINT - 1] || ''),
+    flashback: row[C.FLASHBACK - 1] === true || String(row[C.FLASHBACK - 1]).toUpperCase() === 'TRUE',
+    mark: String(row[C.TEXT_EDIT - 1] || '')
+  };
+  if (paragraph.merged) {
+    view.merged = paragraph.merged.map(function (joined) {
+      // 分けてすぐつないだ段落には行が無い。戻すときにサーバーが作る行と同じ値にする
+      return novelViewerRow_(inVolume[joined.paragraph_id] || novelSplitRow(row, joined), joined, originals, inVolume);
+    });
+  }
+  return withNovelOriginal(paragraph, originals, view);
 }
 
 /**

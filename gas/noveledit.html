@@ -134,6 +134,10 @@ function novelEditSetSceneField(rows, index, field, value) {
 
 /**
  * 保存する差分を作る。変わった段落の、変わった項目だけを送る。
+ *
+ * 分けてできた段落は、サーバーが元の段落の値を写してから差分を当てるので、元の段落
+ * （splitRoot）と比べる。つなぐ前に戻した段落は、論理削除した行に残っていた値（base）と比べる。
+ *
  * @param {Array<Object>} original 画面を開いたときの行
  * @param {Array<Object>} rows 今の行
  * @return {Array<{paragraph_id: string, values: Object}>} 差分
@@ -143,7 +147,7 @@ function novelEditChanges(original, rows) {
   original.forEach(function (row) { before[row.paragraph_id] = row; });
   var changes = [];
   rows.forEach(function (row) {
-    var old = before[row.paragraph_id];
+    var old = before[row.paragraph_id] || before[row.splitRoot] || row.base;
     if (!old) return;
     var values = {};
     ['scene'].concat(NOVEL_EDIT_SCENE_FIELDS).forEach(function (field) {
@@ -152,6 +156,137 @@ function novelEditChanges(original, rows) {
     if (Object.keys(values).length > 0) changes.push({ paragraph_id: row.paragraph_id, values: values });
   });
   return changes;
+}
+
+/**
+ * 本文として書けない理由を返す（書けるなら空文字）。決まりは NovelEditLogic.gs と同じ。
+ * @param {string} text 本文
+ * @return {string} 理由
+ */
+function novelEditTextError(text) {
+  if (String(text).trim() === '') return '本文を空にはできません。';
+  if (/[\r\n]/.test(text)) return '1つの段落に改行は入れられません。改行を消してください。';
+  return '';
+}
+
+/**
+ * 段落の本文を書き換えた行を返す。
+ *
+ * ルビの位置は保存のときにサーバーが直すので、保存するまでは出さない。
+ *
+ * @param {Array<Object>} rows 1つの章の段落の行
+ * @param {number} index 段落の位置
+ * @param {string} text 新しい本文
+ * @return {Array<Object>} 新しい行
+ */
+function novelEditSetText(rows, index, text) {
+  var out = novelEditCopy_(rows);
+  out[index].text = text;
+  out[index].rubies = [];
+  return out;
+}
+
+/**
+ * 段落を、前の段落とつなぐ。前の段落の値が残り、章の中でシーン番号を詰める。
+ * @param {Array<Object>} rows 1つの章の段落の行
+ * @param {number} index つなぐ段落（後ろの側）の位置
+ * @return {Array<Object>} 新しい行
+ */
+function novelEditMerge(rows, index) {
+  var out = novelEditCopy_(rows);
+  if (index <= 0 || index >= out.length) return out;
+  var segments = novelEditSegments_(out);
+  var previous = out[index - 1];
+  previous.text += out[index].text;
+  previous.rubies = [];
+  previous.merged = (previous.merged || []).concat([out[index]]);
+  out.splice(index, 1);
+  segments.splice(index, 1);
+  return novelEditRenumber_(out, segments);
+}
+
+/**
+ * 段落を2つに分ける。後半は同じシーンに入る（種類は保存のときにサーバーが付ける）。
+ * @param {Array<Object>} rows 1つの章の段落の行
+ * @param {number} index 分ける段落の位置
+ * @param {number} at 何文字目の前で分けるか
+ * @param {string} newId 後半の ID（novelEditNewId）
+ * @return {Array<Object>} 新しい行
+ */
+function novelEditSplit(rows, index, at, newId) {
+  var out = novelEditCopy_(rows);
+  var source = out[index];
+  var rest = {
+    paragraph_id: newId, number: '', kind: '', speaker: '', mark: '',
+    text: source.text.slice(at), rubies: [], scene: source.scene,
+    splitRoot: source.splitRoot || source.paragraph_id, base: source.base
+  };
+  novelEditCopyFields_(source, rest);
+  source.text = source.text.slice(0, at);
+  source.rubies = [];
+  out.splice(index + 1, 0, rest);
+  return out;
+}
+
+/** 分けた後半の ID を決める。使ったことのある番号は飛ばす。 */
+function novelEditNewId(id, usedIds) {
+  var number = 1;
+  while (usedIds.indexOf(id + '-s' + number) >= 0) number += 1;
+  return id + '-s' + number;
+}
+
+/** 最後につないだ段落を、つなぐ前に戻せるか（つないだ所から後ろを書き換えていないか）。 */
+function novelEditCanUnmerge(row) {
+  var last = (row.merged || [])[(row.merged || []).length - 1];
+  if (!last || row.text.length <= last.text.length) return false;
+  return row.text.slice(row.text.length - last.text.length) === last.text;
+}
+
+/** 同じシーンだったと言えるか。項目がすべて同じで、番号が同じか、あらすじが入っている。 */
+function novelEditSameScene_(a, b) {
+  return NOVEL_EDIT_SCENE_FIELDS.every(function (field) { return String(a[field]) === String(b[field]); }) &&
+    (String(a.scene) === String(b.scene) || String(a.synopsis || '') !== '');
+}
+
+/**
+ * 最後につないだ段落を、つなぐ前に戻す。
+ *
+ * シーンの途中に戻る段落は、そのシーンの値にそろえる。隣のシーンと値が同じなら
+ * そのシーンに、違えば別のシーンに入れる（NovelEditLogic.gs の settleRevivedScenes と同じ規則）。
+ *
+ * @param {Array<Object>} rows 1つの章の段落の行
+ * @param {number} index つないだ段落の位置
+ * @return {Array<Object>} 新しい行
+ */
+function novelEditUnmerge(rows, index) {
+  var out = novelEditCopy_(rows);
+  if (!novelEditCanUnmerge(out[index])) return out;
+  var segments = novelEditSegments_(out);
+  var row = out[index];
+  var next = out[index + 1];
+  var last = novelEditCopy_([row.merged[row.merged.length - 1]])[0];
+  if (!last.base) {
+    last.base = { scene: last.scene };
+    novelEditCopyFields_(last, last.base);
+  }
+  row.merged = row.merged.slice(0, -1);
+  row.text = row.text.slice(0, row.text.length - last.text.length);
+  row.rubies = [];
+
+  var segment = Math.max.apply(null, segments) + 1;
+  if (!novelEditIsUnanalyzed(last)) {
+    if (next && segments[index] === segments[index + 1] && !novelEditIsUnanalyzed(row)) {
+      novelEditCopyFields_(row, last);
+      segment = segments[index];
+    } else if (!novelEditIsUnanalyzed(row) && novelEditSameScene_(row, last)) {
+      segment = segments[index];
+    } else if (next && !novelEditIsUnanalyzed(next) && novelEditSameScene_(next, last)) {
+      segment = segments[index + 1];
+    }
+  }
+  out.splice(index + 1, 0, last);
+  segments.splice(index + 1, 0, segment);
+  return novelEditRenumber_(out, segments);
 }
 
 /**

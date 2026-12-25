@@ -20,6 +20,8 @@
     # 保存した結果だけで採点し直す（API を呼ばない）
     python3 scripts/measure_transcription.py \\
         --text data/novel/melos.txt --out out/melos-rescore --pages out/melos/pages-xxxx
+    # 画像の行の間隔から空行を補って採点する（API を呼ばない。pages-xxxx と同じ場所の画像か PDF を読む）
+    python3 scripts/measure_transcription.py ...（採点し直すときと同じ引数） --detect-blank-lines
 """
 
 import argparse
@@ -42,6 +44,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import pypdfium2 as pdfium  # noqa: E402
 from PIL import Image, ImageFont  # noqa: E402
 
 from api.annotator.models import model_for_purpose  # noqa: E402
@@ -55,6 +58,7 @@ from api.novel.transcribe import (  # noqa: E402
     TRANSCRIBE_SYSTEM_PROMPT,
     PageText,
     PageTranscriber,
+    insert_blank_lines,
     load_page_images,
     pages_to_aozora,
     parse_page_text,
@@ -565,6 +569,61 @@ def load_saved_pages(directory: Path, page_count: int) -> list[PageText | None]:
     ]
 
 
+def load_saved_calls(directory: Path) -> list[list[Image.Image]]:
+    """測ったときに保存した PDF か見開きの画像を、本番の1回の呼び出しごとに読む。
+
+    本番は、画像を1枚ずつ、PDF を PDF_SHEETS_PER_CALL ページずつ送る。ページの端の空行は
+    同じ呼び出しの中のページと比べて見つけるので、測定でも同じ単位に分ける。
+
+    Args:
+        directory: 測ったときの出力先。
+
+    Returns:
+        呼び出しごとのページ画像。
+
+    Raises:
+        ValueError: 画像も PDF も無い場合。
+    """
+    pdfs = [path for form in FORMS if (path := directory / f"{form}.pdf").exists()]
+    if pdfs:
+        data = pdfs[0].read_bytes()
+        count = len(pdfium.PdfDocument(data))
+        return [
+            load_page_images(data, "sheet.pdf", (start, min(start + PDF_SHEETS_PER_CALL - 1, count)))
+            for start in range(1, count + 1, PDF_SHEETS_PER_CALL)
+        ]
+    sheets = sorted(directory.glob("sheet_*.png"))
+    if not sheets:
+        raise ValueError(f"保存した画像がありません: {directory}")
+    return [load_page_images(sheet.read_bytes(), sheet.name) for sheet in sheets]
+
+
+def add_blank_lines(
+    pages: Sequence[PageText | None], calls: Sequence[Sequence[Image.Image]]
+) -> list[PageText | None]:
+    """本番の後処理（insert_blank_lines）を、呼び出しごとに通す。
+
+    Args:
+        pages: ページごとの結果。
+        calls: 呼び出しごとのページ画像。
+
+    Returns:
+        空行を足した結果。起こせないページは None のまま。
+
+    Raises:
+        ValueError: 画像と結果のページ数が合わない場合。
+    """
+    count = sum(map(len, calls))
+    if count != len(pages):
+        raise ValueError(f"保存した画像（{count} ページ）が、正解（{len(pages)} ページ）と合いません")
+    result: list[PageText | None] = []
+    for images in calls:
+        part = pages[len(result):len(result) + len(images)]
+        added = insert_blank_lines([page or PageText(()) for page in part], images)
+        result += [None if page is None else new for page, new in zip(part, added)]
+    return result
+
+
 def _plain_text(page: PageText) -> str:
     """1ページの本文（ルビを外す）。見出しと読まれた行も、誤りとして数えるため含める。"""
     doc = parse_aozora(pages_to_aozora([page], ""))
@@ -773,7 +832,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--chrome", default=DEFAULT_CHROME, help="Chrome の実行ファイル（pdf-vertical）")
     parser.add_argument("--pages", type=Path,
                         help="保存した結果（pages-xxxx）の場所。API を呼ばずに採点だけをする")
+    parser.add_argument("--detect-blank-lines", action="store_true",
+                        help="--pages の採点の前に、保存した画像の行の間隔から空行を補う")
     args = parser.parse_args(argv)
+    if args.detect_blank_lines and not args.pages:
+        parser.error("--detect-blank-lines は --pages（採点だけ）と一緒に使います")
 
     if args.pages:
         if args.run:
@@ -781,6 +844,8 @@ def main(argv: list[str] | None = None) -> None:
         sample = load_truth(args.text.read_bytes(), Layout())
         try:
             pages = load_saved_pages(args.pages, len(sample.truths))
+            if args.detect_blank_lines:
+                pages = add_blank_lines(pages, load_saved_calls(args.pages.parent))
         except ValueError as error:
             parser.error(str(error))
         _report(score(sample, pages), args.out)

@@ -29,6 +29,7 @@ from api.novel.aozora import (
     PartInfo,
     parse_aozora,
 )
+from api.novel.blank_lines import PageLines, boundary_after, locate_blanks, read_lines
 from api.novel.names import apply_fixes, name_fixes, similar_counts
 from api.pdf_split import render_pdf_pages
 
@@ -394,6 +395,76 @@ def _one_line(text: str) -> str:
     return line
 
 
+_RUBY = re.compile(r"《[^》]*》|｜")
+# 画像の行の長さから数えた字数と、起こした字数の比。外れるページは、段落の抜けや繰り返しがある
+_CHARS_RATIO = (0.8, 1.25)
+
+
+def insert_blank_lines(
+    pages: Sequence[PageText], images: Sequence[Image.Image]
+) -> list[PageText]:
+    """ページ画像の行の間隔から見つけた空行を、段落の境目に BREAK として入れる。
+
+    どの段落の間か決められない空行は入れない（誤って区切るより、落とす方を選ぶ）。
+
+    Args:
+        pages: ページごとの文字起こし。
+        images: 同じ順のページ画像。
+
+    Returns:
+        空行を足した文字起こし。
+    """
+    result: list[PageText] = []
+    previous = ""  # 前のページの最後の段落
+    layouts = [read_lines(image) for image in images]
+    for page, layout, blanks in zip(pages, layouts, locate_blanks(layouts), strict=True):
+        texts = [_one_line(block.text) for block in page.blocks]
+        last = texts[-1] if texts else ""
+        if layout and blanks and last:
+            places = _blank_places(page, texts, layout, blanks, previous)
+            blocks: list[Block] = []
+            for index, block in enumerate(page.blocks):
+                if index in places:
+                    blocks.append(Block(BREAK, ""))
+                blocks.append(block)
+            if len(page.blocks) in places:
+                blocks.append(Block(BREAK, ""))
+            page = PageText(tuple(blocks), page.continues)
+        result.append(page)
+        previous = last
+    return result
+
+
+def _blank_places(
+    page: PageText, texts: Sequence[str], layout: PageLines, blanks: Sequence[int], previous: str
+) -> set[int]:
+    """空行を入れる位置（前にあるまとまりの数）。"""
+    lengths = [len(_RUBY.sub("", text)) for text in texts]
+    extents = [line.extent for line in layout.lines]
+    ratio = sum(extents) / layout.char_size / max(sum(lengths), 1)
+    places: set[int] = set()
+    for before in blanks:
+        if before == 0:
+            place = None if _is_open(previous) else 0
+        elif before == len(extents):
+            place = None if _is_open(texts[-1]) else len(texts)
+        elif _CHARS_RATIO[0] <= ratio <= _CHARS_RATIO[1]:
+            place = boundary_after(extents, before, lengths)
+        else:
+            place = None
+        # 見出しの前後の空きは場面の区切りではない。モデルが返した空行とも重ねない
+        if place is not None and all(
+            block.kind == BODY for block in page.blocks[max(place - 1, 0):place + 1]
+        ):
+            places.add(place)
+    return places
+
+
+def _is_open(text: str) -> bool:
+    """段落が文の途中で切れているか（次のページに続くか）。"""
+    return bool(_MID_SENTENCE.search(_RUBY_AT_END.sub("", text)))
+
+
 def _part_info(pages: Sequence[PageText], doc: NovelDocument) -> PartInfo:
     """分けて起こした1回分を、前後の回とつなぐための情報を作る。"""
     # 文字の無いまとまり（読み落とし）は、空行の印でなければ数えない
@@ -420,7 +491,7 @@ def transcribe_document(
     names: Sequence[str] = (),
     model: str | None = None,
 ) -> NovelDocument:
-    """ページ画像を文字に起こし、章と段落に分ける。
+    """ページ画像を文字に起こし、章と段落に分ける。空行は画像の行の間隔から補う。
 
     Args:
         images: load_page_images で読んだ、読む順のページ画像。
@@ -448,6 +519,7 @@ def transcribe_document(
     finally:
         # 失敗したら、まだ送っていないページは送らない（費用を増やさない）
         pool.shutdown(cancel_futures=True)
+    pages = insert_blank_lines(pages, images)
     heading, _, body = pages_to_aozora(pages, title).partition("\n")
     body = apply_fixes(body, name_fixes(body, names))  # 題名（ファイル名から付けた）は変えない
     doc = parse_aozora(heading + "\n" + body)

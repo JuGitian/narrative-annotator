@@ -9,14 +9,14 @@
 var NOVEL_KIND = '小説';
 var MANGA_KIND = '漫画';
 
-// 分析者が見る列 → システム専用の列（既定で非表示）→ 作品 の順。
+// 分析者が見る列 → システム専用の列（既定で非表示）→ 作品 → 本文の直し の順。
 // 名前は panels とそろえ、評価のスクリプトがそのまま読めるようにする
 var PARAGRAPHS_HEADERS = [
   '巻数', 'タイトル', 'シーン', '段落', '種類', '話者', '冒頭',
   '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考', 'あらすじ',
   'シーンの登場人物', '段落の登場人物', 'シーンの感情', '段落の感情',
   '視点', '回想', '確認済',
-  'paragraph_id', 'deleted', '作品'
+  'paragraph_id', 'deleted', '作品', '本文の直し'
 ];
 
 var PARAGRAPHS_COL = {
@@ -24,10 +24,10 @@ var PARAGRAPHS_COL = {
   SUBJECT: 8, MID_CAT: 9, SUB_CAT: 10, OBJECT: 11, NOTE: 12, SYNOPSIS: 13,
   SCENE_CHARS: 14, PARAGRAPH_CHARS: 15, SCENE_EMOTION: 16, PARAGRAPH_EMOTION: 17,
   VIEWPOINT: 18, FLASHBACK: 19, CHECKED: 20,
-  PARAGRAPH_ID: 21, DELETED: 22, WORK: 23
+  PARAGRAPH_ID: 21, DELETED: 22, WORK: 23, TEXT_EDIT: 24
 };
 
-// paragraph_id と deleted は分析者が触らないので隠す（作品の列は見せる）
+// paragraph_id と deleted は分析者が触らないので隠す（作品と本文の直しの列は見せる）
 var PARAGRAPHS_HIDDEN_START_COLUMN = 21;
 var PARAGRAPHS_HIDDEN_COLUMN_COUNT = 2;
 

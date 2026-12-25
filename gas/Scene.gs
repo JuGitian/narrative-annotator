@@ -24,13 +24,14 @@ var SCENE_CONTIGUOUS_FIELDS = ['subject', 'midCat', 'subCat', 'object'];
  *
  * 各シーンについて「最初に現れた非空値」を採用し、同一シーンの全行へ
  * 複製する。同一シーン内に異なる非空値があれば競合として報告する
- * （先勝ちで揃える）。シーンが空の行は対象外。
+ * （先勝ちで揃える）。シーンが空の行と、論理削除した行は対象外
+ * （古い番号が残っていて、別のシーンに値が混ざるため）。
  *
  * シーン番号は話（章）ごとに 1 から振り直すので、`group`（巻と話）が
  * 違えば同じ番号でも別のシーンとして扱う。group を省くと1つのまとまり。
  *
  * @param {Array<{group: (string|undefined), scene: (string|number), subject: string, midCat: string,
- *     subCat: string, object: string}>} rows 行順の配列
+ *     subCat: string, object: string, deleted: (boolean|undefined)}>} rows 行順の配列
  * @return {{values: Array<Object>, conflicts: Array<{scene: *, field: string}>}}
  *     伝播後の4項目の配列（入力と同じ長さ・同じ順）と競合一覧
  */
@@ -73,12 +74,13 @@ function computeScenePropagation(rows) {
 }
 
 /**
- * まとまり（巻と話）とシーン値を組にしたキー。シーンが空なら null。
+ * まとまり（巻と話）とシーン値を組にしたキー。シーンが空か、論理削除した行なら null。
  * @param {{group: (string|undefined), scene: *}} row 行
  * @return {string|null} キー
  * @private
  */
 function groupedSceneKey_(row) {
+  if (row.deleted) return null;
   var scene = sceneKey_(row.scene);
   if (scene === null) return null;
   return String(row.group == null ? '' : row.group) + '\u0000' + scene;
@@ -199,6 +201,7 @@ function propagateSceneValues() {
       // シーン番号は話ごとに振り直すので、巻と話で見分ける
       group: row[COL.VOLUME - 1] + '\t' + row[COL.TITLE - 1],
       scene: row[COL.SCENE - 1],
+      deleted: String(row[COL.DELETED - 1]).toUpperCase() === 'TRUE',
       subject: row[COL.SUBJECT - 1],
       midCat: row[COL.MID_CAT - 1],
       subCat: row[COL.SUB_CAT - 1],

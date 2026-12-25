@@ -31,12 +31,18 @@
   .cut:hover { background: #ffe9c7; }
   rt { font-size: 9px; color: #777; }
   .dirty { color: #c60; font-weight: bold; }
+  .tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0; font-size: 12px; }
+  .stale { background: #fff3d6; border: 1px solid #e0b050; border-radius: 4px; padding: 6px 8px; margin: 8px 0; }
+  .mark { display: inline-block; margin-left: 6px; font-size: 11px; color: #8a5a00; }
+  .editor textarea { width: 100%; box-sizing: border-box; font-size: 14px; line-height: 1.8; }
+  .editor .original { font-size: 12px; color: #666; }
 </style>
 </head>
 <body>
 <header>
   <select id="chapter"></select>
   <button id="save" disabled>保存</button>
+  <button id="undo" disabled title="保存していない直しを、1つ前に戻す">取り消す</button>
   <span class="status" id="status">読み込み中…</span>
 </header>
 <main id="main"></main>
@@ -44,19 +50,42 @@
 <?!= include('noveledit'); ?>
 <script>
   // 画面の状態。編集中はサーバーを呼ばない（保存のときにまとめて送る）
+  // ops は本文の操作（保存のときにサーバーが順に当てる）、history は「取り消す」で戻る先
   var state = { work: '', chapters: [], volume: '', title: '', original: [], rows: [],
-                categories: [], emotions: [] };
+                categories: [], emotions: [], revision: 0, edited: false, splitIds: [],
+                ops: [], dismissStale: false, history: [], editing: null };
 
-  function isDirty() { return novelEditChanges(state.original, state.rows).length > 0; }
+  function isDirty() {
+    return state.ops.length > 0 || state.dismissStale ||
+      novelEditChanges(state.original, state.rows).length > 0;
+  }
+
+  // 直しの前の形を覚えてから、直す（行の配列は作り直すので、前の形はそのまま残る）
+  function change(apply) {
+    state.history.push({ rows: state.rows, ops: state.ops, dismissStale: state.dismissStale });
+    apply();
+    render();
+  }
+
+  function undo() {
+    var previous = state.history.pop();
+    if (!previous) return;
+    state.rows = previous.rows;
+    state.ops = previous.ops;
+    state.dismissStale = previous.dismissStale;
+    state.editing = null;
+    render();
+  }
 
   function setStatus(text, dirty) {
     var el = document.getElementById('status');
     el.textContent = text;
     el.className = 'status' + (dirty ? ' dirty' : '');
     document.getElementById('save').disabled = !dirty;
+    document.getElementById('undo').disabled = state.history.length === 0;
   }
 
-  function load(volume, title) {
+  function load(volume, title, message) {
     setStatus('読み込み中…');
     google.script.run
       .withSuccessHandler(function (data) {
@@ -64,8 +93,11 @@
         state.volume = data.volume; state.title = data.title;
         state.original = data.rows; state.rows = novelEditCopy_(data.rows);
         state.categories = data.categories; state.emotions = data.emotions;
+        state.revision = data.revision || 0; state.edited = Boolean(data.edited);
+        state.splitIds = data.splitIds || [];
+        state.ops = []; state.dismissStale = false; state.history = []; state.editing = null;
         renderChapters(); render();
-        setStatus(data.rows.length + ' 段落');
+        setStatus((message ? message + '・' : '') + data.rows.length + ' 段落');
       })
       .withFailureHandler(function (error) { setStatus('読み込めませんでした: ' + error.message); })
       .getNovelViewerData(volume || '', title || '');
@@ -77,7 +109,7 @@
     state.chapters.forEach(function (c, i) {
       var option = document.createElement('option');
       option.value = i;
-      option.textContent = c.volume + ' / ' + c.title;
+      option.textContent = c.volume + ' / ' + c.title + (c.stale ? '（要再分析）' : '');
       if (c.volume === state.volume && c.title === state.title) option.selected = true;
       select.appendChild(option);
     });
@@ -165,14 +197,154 @@
       ruby.appendChild(el('rt', {}, part.reading));
       body.appendChild(ruby);
     });
+    if (row.mark) body.appendChild(el('span', { 'class': 'mark' }, row.mark));
+    if (state.editing === row.paragraph_id) {
+      line.appendChild(editor(index));
+      return line;
+    }
     line.appendChild(body);
+    var fix = el('button', { 'class': 'cut', title: 'この段落の本文を直す' }, '本文を直す');
+    fix.onclick = function () {
+      if (!leaveEditor()) return;
+      state.editing = row.paragraph_id;
+      render();
+      document.getElementById('editor-text').focus();
+    };
+    line.appendChild(fix);
     if (index > 0 && !novelEditIsUnanalyzed(row) && !novelEditIsUnanalyzed(state.rows[index - 1])) {
       var cut = el('button', { 'class': 'cut', title: 'この段落の前で、シーンを分ける・つなぐ' },
         isSceneStart(index) ? 'ここで分けない' : 'ここで分ける');
-      cut.onclick = function () { state.rows = novelEditToggleBreak(state.rows, index); render(); };
+      cut.onclick = function () {
+        if (!leaveEditor()) return;
+        change(function () { state.rows = novelEditToggleBreak(state.rows, index); });
+      };
       line.appendChild(cut);
     }
     return line;
+  }
+
+  // 書きかけの本文が消えるときは確かめる。続けてよければ true
+  function leaveEditor() {
+    var input = document.getElementById('editor-text');
+    if (input && input.value !== input.dataset.before &&
+        !confirm('書きかけの本文を捨てますか？（残すときは「この本文にする」を先に押します）')) return false;
+    state.editing = null;
+    return true;
+  }
+
+  // 1つの段落の本文を直す欄。「この本文にする」で画面に入り、「保存」でシートと Drive に書く
+  function editor(index) {
+    var row = state.rows[index];
+    var box = el('div', { 'class': 'body editor' });
+    var input = el('textarea', { id: 'editor-text', rows: Math.min(12, Math.ceil(row.text.length / 45) + 1) });
+    input.value = row.text;
+    input.dataset.before = row.text;
+    box.appendChild(input);
+    if (row.originalText !== undefined && row.originalText !== row.text) {
+      box.appendChild(el('div', { 'class': 'original' }, '取り込んだときの本文: ' + row.originalText));
+    }
+    var tools = el('div', { 'class': 'tools' });
+    var add = function (label, onclick) {
+      var button = el('button', {}, label);
+      button.onclick = onclick;
+      tools.appendChild(button);
+    };
+    add('この本文にする', function () { if (setText(index, input.value)) render(); });
+    add('カーソルの位置で2つに分ける', function () { splitParagraph(index, input.value, input.selectionStart); });
+    if (index > 0) add('前の段落とつなぐ', function () { mergeParagraph(index, input.value); });
+    if (novelEditCanUnmerge(row)) {
+      add('つなぐ前に戻す', function () {
+        if (!leaveEditor()) return;
+        change(function () {
+          state.rows = novelEditUnmerge(state.rows, index);
+          state.ops = state.ops.concat([{ op: 'unmerge', id: row.paragraph_id }]);
+        });
+      });
+    }
+    if (row.restorable) {
+      add('取り込んだときの本文に戻す', function () { if (setText(index, row.originalText)) render(); });
+    }
+    add('やめる', function () { if (leaveEditor()) render(); });
+    box.appendChild(tools);
+    return box;
+  }
+
+  // 欄の本文を画面に入れる。書けない本文なら理由を出して false
+  function setText(index, text) {
+    var row = state.rows[index];
+    var error = novelEditTextError(text);
+    if (error) { alert(error); return false; }
+    state.editing = null;
+    if (text === row.text) return true;
+    change(function () {
+      state.rows = novelEditSetText(state.rows, index, text);
+      state.ops = state.ops.concat([{ op: 'text', id: row.paragraph_id, text: text }]);
+    });
+    return true;
+  }
+
+  function splitParagraph(index, text, at) {
+    if (novelEditTextError(text.slice(0, at)) || novelEditTextError(text.slice(at))) {
+      alert('分けたい所（後ろの段落の最初の字の前）にカーソルを置いてから押してください。');
+      return;
+    }
+    if (!setText(index, text)) return;
+    var id = state.rows[index].paragraph_id;
+    var used = state.splitIds.concat(state.ops.map(function (op) { return op.newId || ''; }));
+    var newId = novelEditNewId(id, used);
+    change(function () {
+      state.rows = novelEditSplit(state.rows, index, at, newId);
+      state.ops = state.ops.concat([{ op: 'split', id: id, at: at, newId: newId }]);
+    });
+  }
+
+  function mergeParagraph(index, text) {
+    if (!setText(index, text)) return;
+    var op = { op: 'merge', id: state.rows[index].paragraph_id, into: state.rows[index - 1].paragraph_id };
+    change(function () {
+      state.rows = novelEditMerge(state.rows, index);
+      state.ops = state.ops.concat([op]);
+    });
+  }
+
+  // 章の上に出す案内と操作
+  function chapterTools() {
+    var box = el('div');
+    if (state.rows.some(function (row) { return /要再分析/.test(row.mark || ''); })) {
+      var note = el('div', { 'class': 'stale' });
+      note.appendChild(document.createTextNode(state.dismissStale
+        ? '保存すると、この章の「要再分析」の印を外します。'
+        : 'この章は、分析した後に本文を直しています。分析し直すときは、段落のシートでこの章の「シーン」と、' +
+          '消してよい値を空にしてから「AIで物語構造を分析（小説）」を選びます。 '));
+      if (!state.dismissStale) {
+        var keep = el('button', {}, '分析はこのままでよい');
+        keep.onclick = function () {
+          if (leaveEditor()) change(function () { state.dismissStale = true; });
+        };
+        note.appendChild(keep);
+      }
+      box.appendChild(note);
+    }
+    var tools = el('div', { 'class': 'tools' });
+    if (state.edited) {
+      var restore = el('button', {}, 'この巻を元に戻す');
+      restore.onclick = restoreVolume;
+      tools.appendChild(restore);
+    }
+    box.appendChild(tools);
+    return box;
+  }
+
+  function restoreVolume() {
+    if (isDirty()) { alert('先に、保存していない変更を保存するか取り消してください。'); return; }
+    if (!leaveEditor()) return;
+    if (!confirm('「' + state.volume + '」の全部の章の本文を、取り込んだときの形に戻します。\n' +
+        'これまでの本文の直しはすべて無くなります（主語・カテゴリなどの値は残ります）。戻しますか？')) return;
+    setStatus('元に戻しています…');
+    google.script.run
+      .withSuccessHandler(function () { load(state.volume, state.title, '元に戻しました'); })
+      .withFailureHandler(function (error) { setStatus('元に戻せませんでした: ' + error.message, false); })
+      .restoreNovelVolume(state.work, state.volume, state.revision);
   }
 
   // 区切りの操作（noveledit.html）と同じまとまりで判定する。分析前の段落は、
@@ -184,6 +356,7 @@
   function render() {
     var main = document.getElementById('main');
     main.innerHTML = '';
+    if (state.rows.length > 0) main.appendChild(chapterTools());
     var box = null;
     state.rows.forEach(function (row, index) {
       if (isSceneStart(index)) {
@@ -194,21 +367,28 @@
       box.appendChild(paragraph(index));
     });
     var count = novelEditChanges(state.original, state.rows).length;
-    setStatus(count ? '保存していない変更: ' + count + ' 段落' : state.rows.length + ' 段落', count > 0);
+    var pending = [];
+    if (state.ops.length > 0) pending.push('本文 ' + state.ops.length + ' か所');
+    if (count > 0) pending.push('シーンの項目 ' + count + ' 段落');
+    if (state.dismissStale) pending.push('要再分析の印');
+    setStatus(pending.length > 0 ? '保存していない変更: ' + pending.join('・') : state.rows.length + ' 段落',
+      pending.length > 0);
   }
 
   function edit(index, field, value) {
-    state.rows = novelEditSetSceneField(state.rows, index, field, value);
-    // 中カテゴリを変えたら、合わない小カテゴリを外す
-    if (field === 'midCat' && subsOf(value).indexOf(state.rows[index].subCat) < 0) {
-      state.rows = novelEditSetSceneField(state.rows, index, 'subCat', '');
-    }
-    render();
+    if (!leaveEditor()) { render(); return; }
+    change(function () {
+      state.rows = novelEditSetSceneField(state.rows, index, field, value);
+      // 中カテゴリを変えたら、合わない小カテゴリを外す
+      if (field === 'midCat' && subsOf(value).indexOf(state.rows[index].subCat) < 0) {
+        state.rows = novelEditSetSceneField(state.rows, index, 'subCat', '');
+      }
+    });
   }
 
   document.getElementById('chapter').onchange = function (event) {
     var chosen = state.chapters[Number(event.target.value)];
-    if (isDirty() && !confirm('保存していない変更を捨てて、章を切り替えますか？')) {
+    if ((isDirty() && !confirm('保存していない変更を捨てて、章を切り替えますか？')) || !leaveEditor()) {
       renderChapters();
       return;
     }
@@ -217,18 +397,29 @@
 
   document.getElementById('save').onclick = function () {
     var changes = novelEditChanges(state.original, state.rows);
-    if (changes.length === 0) return;
+    if (!isDirty() || !leaveEditor()) return;
+    render();
+    // 保存が終わるまで画面を触れなくする（途中の直しが、読み直しで消えないように）
+    document.body.inert = true;
     setStatus('保存中…');
-    document.getElementById('save').disabled = true;
+    document.getElementById('undo').disabled = true;
     google.script.run
-      .withSuccessHandler(function (result) {
-        state.original = novelEditCopy_(state.rows);
-        render();
-        setStatus(result.updated + ' 段落を保存しました');
+      .withSuccessHandler(function () {
+        document.body.inert = false;
+        // ルビの位置・印・章の一覧はサーバーが決めるので、読み直す
+        load(state.volume, state.title, '保存しました');
       })
-      .withFailureHandler(function (error) { setStatus('保存できませんでした: ' + error.message, true); })
-      .saveNovelViewerChanges(state.work, changes);
+      .withFailureHandler(function (error) {
+        document.body.inert = false;
+        setStatus('保存できませんでした: ' + error.message, true);
+      })
+      .saveNovelEdits(state.work, {
+        volume: state.volume, title: state.title, revision: state.revision,
+        ops: state.ops, changes: changes, dismissStale: state.dismissStale
+      });
   };
+
+  document.getElementById('undo').onclick = function () { if (leaveEditor()) undo(); };
 
   window.onbeforeunload = function () { return isDirty() ? '保存していない変更があります' : undefined; };
 

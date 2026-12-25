@@ -34,7 +34,7 @@ const GS_FILES = [
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
   'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
-  'PropagationRestore.gs', 'NovelViewer.gs',
+  'PropagationRestore.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
 ];
 
@@ -52,7 +52,8 @@ function makeSheet(name, width, rows) {
     width,
     getName: () => name,
     getLastRow: () => rows.length + 1,
-    getLastColumn: () => width,
+    // 見出し行は rows[-1] に入る。右端に列を足す処理（本文の直し）を確かめられるようにする
+    getLastColumn: () => Math.max(width, (rows[-1] || []).length),
     getMaxRows: () => Math.max(rows.length + 1, 1000),
     getMaxColumns: () => width,
     getRange(row, col, numRows, numCols) {
@@ -110,7 +111,12 @@ function makeSheet(name, width, rows) {
     },
     clear() { rows.length = 0; },
     setFrozenRows() {}, setFrozenColumns() {}, hideColumns() {},
-    insertRowsAfter() {}, insertColumnsAfter() {},
+    // データの途中への挿入だけを本物に合わせる（末尾の下に空行を足しても、中身は変わらない）
+    insertRowsAfter(afterRow, count) {
+      if (afterRow - 1 >= rows.length) return;
+      rows.splice(afterRow - 1, 0, ...Array.from({ length: count }, () => new Array(width).fill('')));
+    },
+    insertColumnsAfter() {},
     getConditionalFormatRules: () => [], setConditionalFormatRules() {},
     // 行番号は1始まり。見出し行を除いた配列の位置に直す
     deleteRow(rowNumber) { rows.splice(rowNumber - 2, 1); },
@@ -309,6 +315,7 @@ function makeContext(shape) {
       createFolder: () => ({ getId: () => 'root' })
     },
     Utilities: { base64Encode: () => '', base64Decode: () => [], formatDate: () => '' },
+    LockService: { getDocumentLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
     Session: { getScriptTimeZone: () => 'Asia/Tokyo' },
     MimeType: { PDF: 'application/pdf' }
   };
@@ -335,7 +342,7 @@ function makeContext(shape) {
     if (name.indexOf('pages_') === 0) return pagesCount;
     if (name.indexOf('chapters_') === 0) return chaptersCount;
     if (name.indexOf('_characters_') === 0) return charactersCount;
-    if (name.indexOf('paragraphs_') === 0) return 23;
+    if (name.indexOf('paragraphs_') === 0) return vm.runInContext('PARAGRAPHS_HEADERS.length', context);
     return 12;
   };
 
@@ -2444,6 +2451,453 @@ test('小説のビューワー: 開いた後に作業中の作品が変わって
   assert.throws(() => vm.runInContext("saveNovelViewerChanges('別の作品', [])", context), /作品/);
 });
 
+
+// ---- 小説の本文の直し（NovelEdit.gs。設計は docs/NOVEL_TEXT_EDIT.md） ----
+
+const NOVEL_VOLUME = 'hashire_merosu';
+
+/** 元の取り込みの本文と、直した本文の JSON。無ければ null。 */
+function novelJson(context, suffix) {
+  const file = Object.values(context.__files).find((f) => f.name === NOVEL_VOLUME + suffix);
+  return file ? JSON.parse(file.content) : null;
+}
+
+/** 画面の保存を呼ぶ。revision を省くと、今の版で送る。 */
+function saveEdits(context, request) {
+  const edited = novelJson(context, '.edited.json');
+  const full = Object.assign({
+    volume: NOVEL_VOLUME, revision: edited ? edited.revision : 0, ops: [], changes: []
+  }, request);
+  return norm(vm.runInContext(
+    `saveNovelEdits(${JSON.stringify(NOVEL)}, ${JSON.stringify(full)})`, context));
+}
+
+/** paragraph_id → 「本文の直し」の印。 */
+function editMarks(context) {
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  return Object.fromEntries(context.__novelSheet().rows
+    .filter((row) => row[col.PARAGRAPH_ID - 1])
+    .map((row) => [row[col.PARAGRAPH_ID - 1], row[col.TEXT_EDIT - 1] || '']));
+}
+
+function novelRow(context, id) {
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  return context.__novelSheet().rows.find((row) => row[col.PARAGRAPH_ID - 1] === id);
+}
+
+test('本文の直し: 書き換えは別の JSON に置き、元の取り込みの本文は変えない', () => {
+  const context = viewerContext();
+  const before = JSON.stringify(novelJson(context, '.paragraphs.json'));
+
+  const result = saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: 'メロスは、激怒した。' }] });
+
+  assert.strictEqual(result.revision, 1);
+  assert.strictEqual(JSON.stringify(novelJson(context, '.paragraphs.json')), before);
+  const edited = novelJson(context, '.edited.json');
+  assert.strictEqual(edited.chapters[0].paragraphs[0].text, 'メロスは、激怒した。');
+  assert.strictEqual(edited.chapters[0].paragraphs[0].paragraph_id, 'ta', 'ID は変えない');
+});
+
+test('本文の直し: シートは冒頭と印だけが変わり、分析の値はそのまま', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const before = context.__novelSheet().rows.map((row) => row.slice(0, 23));
+
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: 'メロスは、激怒した。' }] });
+
+  assert.strictEqual(novelRow(context, 'ta')[col.OPENING - 1], 'メロスは、激怒した。');
+  assert.deepStrictEqual(editMarks(context), { ta: '本文（要再分析）', tb: '', tc: '', td: '' });
+  before[0][col.OPENING - 1] = 'メロスは、激怒した。';
+  assert.deepStrictEqual(context.__novelSheet().rows.map((row) => row.slice(0, 23)), before);
+});
+
+/** 「本文の直し」の列が無かった前の版の段落のシートに置き換える。 */
+function useOldParagraphSheet(context, extraHeaders, extraCells) {
+  const headers = vm.runInContext('PARAGRAPHS_HEADERS', context);
+  const old = Array.from(headers).filter((name) => name !== '本文の直し');
+  assert.strictEqual(old.length, 23);
+  const rows = context.__novelSheet().rows.map((row) => row.slice(0, 23).concat(extraCells || []));
+  const sheet = makeSheet('paragraphs_' + NOVEL, 23, rows);
+  rows[-1] = old.concat(extraHeaders || []);
+  context.__sheets['paragraphs_' + NOVEL] = sheet;
+  return sheet;
+}
+
+test('段落のシートの移行: 初期セットアップで「本文の直し」の列が末尾に足され、今の値は動かない', () => {
+  const context = viewerContext();
+  const sheet = useOldParagraphSheet(context);
+  const before = sheet.rows.map((row) => row.slice());
+
+  vm.runInContext('setupSheets()', context);
+
+  assert.deepStrictEqual(Array.from(sheet.rows[-1]), Array.from(vm.runInContext('PARAGRAPHS_HEADERS', context)));
+  assert.strictEqual(sheet.rows[-1][23], '本文の直し');
+  assert.deepStrictEqual(sheet.rows.map((row) => row.slice(0, 23)), before);
+});
+
+test('段落のシートの移行: 分析者が右に足した列は消さず、1つ右へ移す', () => {
+  const context = viewerContext();
+  const sheet = useOldParagraphSheet(context, ['私のメモ', ''], ['大事', '見出しの無い列']);
+
+  vm.runInContext('setupSheets()', context);
+  vm.runInContext('setupSheets()', context);
+
+  assert.deepStrictEqual(Array.from(sheet.rows[-1]).slice(22), ['作品', '本文の直し', '私のメモ', '']);
+  assert.deepStrictEqual(sheet.rows[0].slice(22), [NOVEL, '', '大事', '見出しの無い列']);
+});
+
+test('段落のシートの移行: 列の順が違っていても、見出しの名前で対応づける', () => {
+  const context = viewerContext();
+  const sheet = useOldParagraphSheet(context);
+  const before = sheet.rows.map((row) => row.slice());
+  // 「備考」（12 列目）と「あらすじ」（13 列目）を入れ替えたシート
+  [sheet.rows[-1], ...sheet.rows].forEach((row) => { [row[11], row[12]] = [row[12], row[11]]; });
+
+  vm.runInContext('setupSheets()', context);
+
+  assert.deepStrictEqual(sheet.rows.map((row) => row.slice(0, 23)), before);
+});
+
+test('段落のシートの移行: 初期セットアップをしなくても、直しを保存すれば列が移る', () => {
+  const context = viewerContext();
+  const sheet = useOldParagraphSheet(context, ['私のメモ'], ['大事']);
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  assert.strictEqual(sheet.rows[-1][23], '本文の直し');
+  assert.strictEqual(sheet.rows[0][24], '大事');
+  assert.strictEqual(editMarks(context).ta, '本文（要再分析）');
+});
+
+test('シーン値を伝播: 論理削除した段落の値は使わず、その行も書き換えない', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const [ta, tb] = ['ta', 'tb'].map((id) => novelRow(context, id));
+  ta[col.DELETED - 1] = true;
+  ta[col.SUBJECT - 1] = '消した行の主語';
+  tb[col.SUBJECT - 1] = '生きた行の主語';
+
+  vm.runInContext('propagateSceneValues()', context);
+
+  assert.strictEqual(tb[col.SUBJECT - 1], '生きた行の主語');
+  assert.strictEqual(ta[col.SUBJECT - 1], '消した行の主語');
+});
+
+test('本文の直し: まだ分析していない段落には「要再分析」を付けない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  assert.strictEqual(editMarks(context).ta, '本文');
+});
+
+test('本文の直し: ビューワーは直した本文・元の本文・要再分析の章を返す', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+
+  const data = norm(vm.runInContext("getNovelViewerData('', '')", context));
+
+  assert.strictEqual(data.revision, 1);
+  assert.strictEqual(data.rows[0].text, '直した。');
+  assert.strictEqual(data.rows[0].originalText, 'メロスは激怒した。');
+  assert.strictEqual(data.rows[0].restorable, true);
+  assert.strictEqual(data.rows[0].mark, '本文（要再分析）');
+  assert.strictEqual(data.rows[1].originalText, undefined);
+  assert.deepStrictEqual(data.chapters, [
+    { volume: NOVEL_VOLUME, title: '試しの話', stale: true }, { volume: NOVEL_VOLUME, title: '二' }
+  ]);
+});
+
+test('本文の直し: 画面を開いた後にほかで直されていたら、何も書かずに止める', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '先の直し。' }] });
+  assert.throws(() => saveEdits(context, {
+    revision: 0, ops: [{ op: 'text', id: 'ta', text: '後の直し。' }],
+    changes: [{ paragraph_id: 'ta', values: { synopsis: '書かない' } }]
+  }), /開き直/);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  assert.strictEqual(novelJson(context, '.edited.json').chapters[0].paragraphs[0].text, '先の直し。');
+  assert.notStrictEqual(novelRow(context, 'ta')[col.SYNOPSIS - 1], '書かない');
+});
+
+test('本文の直し: 取り込みの途中の巻は直せない', () => {
+  const context = viewerContext();
+  vm.runInContext(`saveNovelIngestProgress_({ work: ${JSON.stringify(NOVEL)}, volume: '${NOVEL_VOLUME}', units: [1, 2], next: 1 })`, context);
+  assert.throws(() => saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] }), /取り込みの途中/);
+  assert.strictEqual(novelJson(context, '.edited.json'), null);
+});
+
+test('本文の直し: 本文とシーンの直しを、1回の保存で両方書く', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const result = saveEdits(context, {
+    ops: [{ op: 'text', id: 'ta', text: '直した。' }],
+    changes: [{ paragraph_id: 'ta', values: { synopsis: '新しいあらすじ' } }]
+  });
+  assert.strictEqual(result.updated, 1);
+  assert.strictEqual(novelRow(context, 'ta')[col.SYNOPSIS - 1], '新しいあらすじ');
+  assert.strictEqual(novelRow(context, 'ta')[col.OPENING - 1], '直した。');
+});
+
+test('本文の直し: シーンの直しだけなら、直した本文のファイルも印も作らない', () => {
+  const context = viewerContext();
+  saveEdits(context, { changes: [{ paragraph_id: 'ta', values: { synopsis: '新しいあらすじ' } }] });
+  assert.strictEqual(novelJson(context, '.edited.json'), null);
+  assert.deepStrictEqual(editMarks(context), { ta: '', tb: '', tc: '', td: '' });
+});
+
+test('本文の直し: 「分析はこのままでよい」で、その章の要再分析だけを外す', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }, { op: 'text', id: 'td', text: '次の朝だ。' }] });
+  saveEdits(context, { title: '試しの話', dismissStale: true });
+  assert.deepStrictEqual(editMarks(context), { ta: '本文', tb: '', tc: '', td: '本文（要再分析）' });
+});
+
+test('本文の直し: 分析し直すと、直した本文を送り、要再分析が外れて種類は残る', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }, { op: 'text', id: 'td', text: '次の朝だ。' }] });
+  ['ta', 'tb', 'tc'].forEach((id) => { novelRow(context, id)[col.SCENE - 1] = ''; });
+  const sentBefore = context.__calls.length;
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const sent = context.__calls.slice(sentBefore).filter((c) => c.url.endsWith('/annotate-text'));
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].payload.paragraphs[0].text, '直した。');
+  assert.deepStrictEqual(editMarks(context), { ta: '本文', tb: '', tc: '', td: '本文（要再分析）' });
+});
+
+test('本文の直し: 直した後に同じ TXT を取り込み直しても、止まらず、直しも残る', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  const rows = JSON.stringify(context.__novelSheet().rows);
+  const edited = JSON.stringify(novelJson(context, '.edited.json'));
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.match(context.__alerts[context.__alerts.length - 1], /直した本文/);
+  assert.strictEqual(JSON.stringify(context.__novelSheet().rows), rows);
+  assert.strictEqual(JSON.stringify(novelJson(context, '.edited.json')), edited);
+});
+
+test('本文の直し: 直した後に違う TXT を取り込むと、今までどおり書かずに止める', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  const original = JSON.stringify(novelJson(context, '.paragraphs.json'));
+  context.__ingestFor = () => {
+    const changed = ingestResponse();
+    changed.chapters[0].paragraphs[1].paragraph_id = 'tz';
+    return changed;
+  };
+  vm.runInContext('ingestNovel()', context);
+  assert.match(context.__alerts[context.__alerts.length - 1], /前回と違/);
+  assert.strictEqual(JSON.stringify(novelJson(context, '.paragraphs.json')), original);
+});
+
+test('本文の直し: 元の本文と同じに書き換えると、直しの記録が消える', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: 'メロスは激怒した。' }] });
+  assert.strictEqual(novelJson(context, '.edited.json').chapters[0].paragraphs[0].edits, undefined);
+  assert.strictEqual(editMarks(context).ta, '元に戻した（要再分析）');
+});
+
+test('本文の直し: 巻を元の取り込みの本文に戻せる（分析の値は残る）', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }, { op: 'text', id: 'td', text: '次の朝だ。' }] });
+
+  const result = norm(vm.runInContext(
+    `restoreNovelVolume(${JSON.stringify(NOVEL)}, '${NOVEL_VOLUME}', 1)`, context));
+
+  assert.strictEqual(result.revision, 2);
+  assert.deepStrictEqual(novelJson(context, '.edited.json').chapters, novelJson(context, '.paragraphs.json').chapters);
+  assert.strictEqual(novelRow(context, 'ta')[col.OPENING - 1], 'メロスは激怒した。');
+  assert.strictEqual(novelRow(context, 'ta')[col.MID_CAT - 1], '衝突');
+  assert.deepStrictEqual(editMarks(context),
+    { ta: '元に戻した（要再分析）', tb: '', tc: '', td: '元に戻した（要再分析）' });
+});
+
+test('本文の直し: AI と人の比較は、直した後も同じ段落どうしで比べる', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  vm.runInContext('compareAiWithSheet()', context);
+  const html = context.__dialogs[context.__dialogs.length - 1].html;
+  assert.match(html, /突き合わせた段落: 4（AI の記録だけにある 0・シートだけにある 0）/);
+});
+
+
+/** シートの並びの、論理削除していない段落の ID。 */
+function liveIds(context) {
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  return context.__novelSheet().rows
+    .filter((row) => row[col.PARAGRAPH_ID - 1] && row[col.DELETED - 1] !== true)
+    .map((row) => row[col.PARAGRAPH_ID - 1]);
+}
+
+function novelCell(context, id, key) {
+  return novelRow(context, id)[vm.runInContext('PARAGRAPHS_COL', context)[key] - 1];
+}
+
+function editedTexts(context) {
+  return novelJson(context, '.edited.json').chapters.map((c) => c.paragraphs.map((p) => p.paragraph_id + ':' + p.text));
+}
+
+test('段落をつなぐ: 前の ID を残し、後ろの行は値を残したまま論理削除する', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  novelRow(context, 'tb')[col.NOTE - 1] = '分析者のメモ';
+  novelRow(context, 'tb')[col.CHECKED - 1] = true;
+  const before = novelRow(context, 'tb').slice(0, 21);
+
+  saveEdits(context, { ops: [{ op: 'merge', id: 'tb', into: 'ta' }] });
+
+  assert.deepStrictEqual(editedTexts(context), [['ta:メロスは激怒した。「待て」', 'tc:空は青い。'], ['td:次の朝。']]);
+  assert.deepStrictEqual(liveIds(context), ['ta', 'tc', 'td']);
+  assert.strictEqual(context.__novelSheet().rows.length, 4, '行は物理削除しない');
+  assert.deepStrictEqual(novelRow(context, 'tb').slice(0, 21), before, 'シーン番号も含めて値を残す');
+  assert.strictEqual(novelCell(context, 'ta', 'OPENING'), 'メロスは激怒した。「待て」');
+  assert.strictEqual(novelCell(context, 'tc', 'PARAGRAPH'), 2, '章の中の番号を振り直す');
+  assert.deepStrictEqual(editMarks(context), { ta: '切れ目（要再分析）', tb: '前の段落とつないだ', tc: '', td: '' });
+});
+
+test('段落を分ける: 前半が元の ID、後半は新しい ID で、元の行のすぐ下に入る', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  Object.assign(novelRow(context, 'ta'), { [col.NOTE - 1]: 'メモ', [col.CHECKED - 1]: true, [col.SPEAKER - 1]: '王' });
+
+  saveEdits(context, { ops: [{ op: 'split', id: 'ta', at: 4, newId: 'ta-s1' }] });
+
+  assert.deepStrictEqual(paragraphIds(context), ['ta', 'ta-s1', 'tb', 'tc', 'td']);
+  assert.deepStrictEqual(editedTexts(context)[0], ['ta:メロスは', 'ta-s1:激怒した。', 'tb:「待て」', 'tc:空は青い。']);
+  assert.deepStrictEqual(['ta', 'ta-s1', 'tb', 'tc'].map((id) => novelCell(context, id, 'PARAGRAPH')), [1, 2, 3, 4]);
+  // シーン単位の項目は複製し、段落単位の項目・話者・備考・確認済は空から始める
+  ['VOLUME', 'TITLE', 'SCENE', 'SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS', 'SCENE_CHARS',
+    'SCENE_EMOTION', 'VIEWPOINT', 'WORK'].forEach((key) => {
+    assert.strictEqual(novelCell(context, 'ta-s1', key), novelCell(context, 'ta', key), key);
+  });
+  assert.deepStrictEqual(['NOTE', 'SPEAKER', 'PARAGRAPH_CHARS', 'PARAGRAPH_EMOTION', 'CHECKED', 'DELETED', 'KIND', 'OPENING']
+    .map((key) => novelCell(context, 'ta-s1', key)), ['', '', '', '', false, false, '地の文', '激怒した。']);
+  assert.strictEqual(novelCell(context, 'ta', 'NOTE'), 'メモ', '元の行の値は残る');
+  assert.strictEqual(editMarks(context)['ta-s1'], '切れ目（要再分析）');
+});
+
+test('段落を分ける: 分けた段落も、分析し直すと送られる', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  saveEdits(context, { ops: [{ op: 'split', id: 'ta', at: 4, newId: 'ta-s1' }] });
+  vm.runInContext('runTextAnnotation()', context);
+  const sent = context.__calls.filter((c) => c.url.endsWith('/annotate-text'));
+  assert.deepStrictEqual(sent[0].payload.paragraphs.map((p) => p.paragraph_id), ['ta', 'ta-s1', 'tb', 'tc']);
+  assert.notStrictEqual(novelCell(context, 'ta-s1', 'SCENE'), '');
+  assert.strictEqual(editMarks(context)['ta-s1'], '切れ目');
+});
+
+test('段落を分ける: 分けた段落に、同じ保存でシーンの値も書ける', () => {
+  const context = viewerContext();
+  saveEdits(context, {
+    ops: [{ op: 'split', id: 'ta', at: 4, newId: 'ta-s1' }],
+    changes: [{ paragraph_id: 'ta-s1', values: { scene: 2, synopsis: '怒る' } }]
+  });
+  assert.strictEqual(novelCell(context, 'ta-s1', 'SCENE'), 2);
+  assert.strictEqual(novelCell(context, 'ta-s1', 'SYNOPSIS'), '怒る');
+  assert.strictEqual(novelCell(context, 'ta', 'SCENE'), 1);
+});
+
+test('段落を分ける: 使った ID は、論理削除した後も使い回さない', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'split', id: 'ta', at: 4, newId: 'ta-s1' }] });
+  saveEdits(context, { ops: [{ op: 'merge', id: 'ta-s1', into: 'ta' }] });
+  const data = norm(vm.runInContext("getNovelViewerData('', '')", context));
+  assert.deepStrictEqual(data.splitIds, ['ta-s1']);
+  assert.throws(() => saveEdits(context, { ops: [{ op: 'split', id: 'ta', at: 4, newId: 'ta-s1' }] }), /ID/);
+});
+
+test('段落を分ける: 分けた所をつなぎ直して元の本文に戻れば、直しの記録が消える', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'split', id: 'ta', at: 4, newId: 'ta-s1' }] });
+  saveEdits(context, { ops: [{ op: 'merge', id: 'ta-s1', into: 'ta' }] });
+  const paragraph = novelJson(context, '.edited.json').chapters[0].paragraphs[0];
+  assert.strictEqual(paragraph.text, 'メロスは激怒した。');
+  assert.strictEqual(paragraph.edits, undefined);
+  assert.strictEqual(editMarks(context).ta, '元に戻した（要再分析）');
+});
+
+test('つなぐ前に戻す: 論理削除した行が、入っていた値のまま戻る', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  novelRow(context, 'tb')[col.NOTE - 1] = '分析者のメモ';
+  saveEdits(context, { ops: [{ op: 'merge', id: 'tb', into: 'ta' }] });
+
+  const data = norm(vm.runInContext("getNovelViewerData('', '')", context));
+  assert.strictEqual(data.rows[0].restorable, false, '書き換えだけでは戻せない');
+  assert.deepStrictEqual(data.rows[0].merged.map((r) => [r.paragraph_id, r.text, r.scene]), [['tb', '「待て」', 1]]);
+
+  saveEdits(context, { ops: [{ op: 'unmerge', id: 'ta' }] });
+
+  assert.deepStrictEqual(liveIds(context), ['ta', 'tb', 'tc', 'td']);
+  assert.strictEqual(novelCell(context, 'tb', 'NOTE'), '分析者のメモ');
+  assert.deepStrictEqual(novelJson(context, '.edited.json').chapters, novelJson(context, '.paragraphs.json').chapters);
+});
+
+test('分析者が自分で論理削除した段落は、直しても復活せず、飛ばしてつなげる', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  novelRow(context, 'tb')[col.DELETED - 1] = true;
+  saveEdits(context, { ops: [{ op: 'merge', id: 'tc', into: 'ta' }] });
+  assert.deepStrictEqual(liveIds(context), ['ta', 'td']);
+  vm.runInContext(`restoreNovelVolume(${JSON.stringify(NOVEL)}, '${NOVEL_VOLUME}', 1)`, context);
+  assert.deepStrictEqual(liveIds(context), ['ta', 'tc', 'td']);
+});
+
+test('巻を元に戻す: つないだ段落は戻り、分けてできた段落は論理削除になる', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [
+    { op: 'merge', id: 'tb', into: 'ta' }, { op: 'split', id: 'tc', at: 2, newId: 'tc-s1' }] });
+  assert.deepStrictEqual(liveIds(context), ['ta', 'tc', 'tc-s1', 'td']);
+
+  vm.runInContext(`restoreNovelVolume(${JSON.stringify(NOVEL)}, '${NOVEL_VOLUME}', 1)`, context);
+
+  assert.deepStrictEqual(liveIds(context), ['ta', 'tb', 'tc', 'td']);
+  assert.deepStrictEqual(['ta', 'tb', 'tc'].map((id) => novelCell(context, id, 'PARAGRAPH')), [1, 2, 3]);
+  assert.strictEqual(novelCell(context, 'tc', 'OPENING'), '空は青い。');
+});
+
+test('巻を元に戻す: 戻した段落の古いシーン番号は、別のシーンに混ざらない', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  // tb だけのシーン 2、tc はシーン 3。tb をつないだ後、tc はシーン 2 に詰める
+  Object.assign(novelRow(context, 'tb'), { [col.SCENE - 1]: 2, [col.SYNOPSIS - 1]: 'tb だけのシーン' });
+  novelRow(context, 'tc')[col.SCENE - 1] = 3;
+  saveEdits(context, {
+    ops: [{ op: 'merge', id: 'tb', into: 'ta' }], changes: [{ paragraph_id: 'tc', values: { scene: 2 } }] });
+
+  vm.runInContext(`restoreNovelVolume(${JSON.stringify(NOVEL)}, '${NOVEL_VOLUME}', 1)`, context);
+
+  assert.deepStrictEqual(['ta', 'tb', 'tc'].map((id) => novelCell(context, id, 'SCENE')), [1, 2, 3]);
+  assert.strictEqual(novelCell(context, 'tb', 'SYNOPSIS'), 'tb だけのシーン');
+});
+
+test('保存の途中でシートに書けなかったときは、もう一度の保存で行が合う', () => {
+  const context = viewerContext();
+  vm.runInContext('var realWrite_ = writeNovelRowChanges_; writeNovelRowChanges_ = function () { throw new Error("時間切れ"); };', context);
+  assert.throws(() => saveEdits(context, { ops: [
+    { op: 'merge', id: 'tb', into: 'ta' }, { op: 'split', id: 'tc', at: 2, newId: 'tc-s1' }] }), /時間切れ/);
+  vm.runInContext('writeNovelRowChanges_ = realWrite_;', context);
+
+  saveEdits(context, { ops: [{ op: 'text', id: 'td', text: '次の朝だ。' }] });
+
+  assert.deepStrictEqual(liveIds(context), ['ta', 'tc', 'tc-s1', 'td']);
+  assert.deepStrictEqual(editMarks(context), { ta: '切れ目（要再分析）', tb: '前の段落とつないだ',
+    tc: '切れ目（要再分析）', 'tc-s1': '切れ目（要再分析）', td: '本文（要再分析）' });
+});
+
+test('同じ文が前の巻にもあって行の無い段落は、直しても行を足さない', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  novelRow(context, 'tb')[col.VOLUME - 1] = '前の巻';
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  assert.strictEqual(paragraphIds(context).length, 4);
+  assert.strictEqual(novelRow(context, 'tb')[col.VOLUME - 1], '前の巻');
+});
 
 // ---- 漫画を1冊入れる通し（取り込み → 分析 → ビューワー → 取り込み直し） ----
 

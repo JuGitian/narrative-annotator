@@ -1,0 +1,274 @@
+"""縦書きのページ画像の行の間隔から、空行（シーンの区切りの候補）を見つける。
+
+文字起こしのモデルは空行を返さない（docs/novel-quality-1225.md）ので、画像から補う。
+行の並びがはっきり読めるページだけを扱い、迷うときは「空行なし」とする
+（誤って区切るより、落とす方が直しやすい）。AI は呼ばない。
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import accumulate
+from statistics import median, multimode
+
+from PIL import Image
+
+# これより暗い画素を字とみなす
+_INK = 128
+# 行の間隔を決めるのに要る行数
+_MIN_LINES = 5
+# 本文の行の幅に対する割合。これより細いまとまりは、ルビか、細い字だけの行
+_NARROW = 0.6
+# 細いまとまりが行の左端からこの割合（行の幅に対する）より近ければ、その行のルビか字の一部とみなす。
+# ルビは1字半の幅に収まり、次の行はその先から始まる
+_RUBY_REACH = 1.6
+# 行の幅のこの倍を超えるまとまりは、挿絵か、傾きでつながった行。そのページは扱わない
+_TOO_WIDE = 1.9
+# 行の間隔が普段のこの倍を超えたら空行
+_BLANK_GAP = 1.6
+# 余白を比べるときの、許すずれ（行の間隔に対する割合）。行が足りないことは行数で確かめてあり、
+# 余白は最初と最後のどちらが空いているかを決めるだけに使う。0.5 に近いと、どちらとも言えない
+_MARGIN_TOLERANCE = 0.45
+# 柱・ページ番号とみなす、本文から離れた帯の高さと、本文との間（ページの高さに対する割合）
+_FOLIO_HEIGHT = 0.04
+_FOLIO_DISTANCE = 0.012
+# 段落の境目との字数のずれ。この字数か、この割合まで許す
+_MIN_TOLERANCE_CHARS = 3
+_TOLERANCE_RATIO = 0.04
+# 次に近い境目とは、これだけ差がなければ決めない（字数）
+_MIN_LEAD_CHARS = 5
+
+
+@dataclass(frozen=True)
+class TextLine:
+    """縦書きの1行。
+
+    Attributes:
+        left: 左端 px（ルビは右に付くので、左端は本文の字の位置になる）。
+        extent: 最初の字の上端から最後の字の下端までの長さ px。
+    """
+
+    left: int
+    extent: int
+
+
+@dataclass(frozen=True)
+class PageLines:
+    """1ページの行。
+
+    Attributes:
+        lines: 読む順（右から左）の行。
+        pitch: 普段の行の間隔 px。
+        char_size: 本文の1字の大きさ px（行の幅から）。
+        right_margin: 最初の行の右の余白 px。
+        left_margin: 最後の行の左の余白 px。
+    """
+
+    lines: tuple[TextLine, ...]
+    pitch: float
+    char_size: float
+    right_margin: float
+    left_margin: float
+
+    @property
+    def slots(self) -> int:
+        """最初の行から最後の行までの、空行も含めた行数。"""
+        return round((self.lines[0].left - self.lines[-1].left) / self.pitch) + 1
+
+
+def read_lines(image: Image.Image) -> PageLines | None:
+    """縦書きのページ画像から行を読む。
+
+    Args:
+        image: グレースケールのページ画像。
+
+    Returns:
+        行の並び。横書き・挿絵・行の少ないページなど、はっきり読めなければ None。
+    """
+    ink = image.convert("L").point([255] * _INK + [0] * (256 - _INK))
+    body = _without_folio(ink)
+    box = body.getbbox()
+    if box is None:
+        return None
+    columns, rows = body.crop(box).getprojection()
+    # 縦書きは行の間（縦の筋）が、横書きは横の筋が白くあく
+    if columns.count(0) / len(columns) <= rows.count(0) / len(rows):
+        return None
+
+    runs = [(start + box[0], end + box[0]) for start, end in _runs(columns)]
+    widest = max(end - start for start, end in runs)
+    width = median(end - start for start, end in runs if end - start >= widest * _NARROW)
+    if widest > width * _TOO_WIDE:
+        return None
+
+    starts: list[tuple[int, int]] = []
+    for start, end in runs:
+        is_part = (
+            bool(starts) and end - start < width * _NARROW
+            and start - starts[-1][0] < width * _RUBY_REACH
+        )
+        if not is_part:
+            starts.append((start, end))
+    if len(starts) < _MIN_LINES:
+        return None
+
+    pitch = median(b[0] - a[0] for a, b in zip(starts, starts[1:]))
+    lines = []
+    for start, end in reversed(starts):
+        top, bottom = _vertical_range(body, start, end)
+        lines.append(TextLine(start, bottom - top))
+    return PageLines(
+        tuple(lines), pitch, width,
+        right_margin=image.width - lines[0].left - width, left_margin=lines[-1].left,
+    )
+
+
+def _runs(projection: Sequence[int]) -> list[tuple[int, int]]:
+    """字のある所が続く範囲（開始, 終了）を並べる。"""
+    runs = []
+    start: int | None = None
+    for position, value in enumerate([*projection, 0]):
+        if value and start is None:
+            start = position
+        elif not value and start is not None:
+            runs.append((start, position))
+            start = None
+    return runs
+
+
+def _vertical_range(ink: Image.Image, left: int, right: int) -> tuple[int, int]:
+    """縦の帯の中で、字のある上端と下端。"""
+    box = ink.crop((left, 0, right, ink.height)).getbbox()
+    return (box[1], box[3]) if box else (0, 0)
+
+
+def _without_folio(ink: Image.Image) -> Image.Image:
+    """本文の上下に離れてある柱・ページ番号を消す。残すと、行の間が埋まって見える。"""
+    distance = ink.height * _FOLIO_DISTANCE
+    bands: list[tuple[int, int]] = []
+    for start, end in _runs(ink.getprojection()[1]):
+        if bands and start - bands[-1][1] <= distance:
+            bands[-1] = (bands[-1][0], end)
+        else:
+            bands.append((start, end))
+    limit = ink.height * _FOLIO_HEIGHT
+    while len(bands) > 1 and bands[0][1] - bands[0][0] < limit:
+        bands.pop(0)
+    while len(bands) > 1 and bands[-1][1] - bands[-1][0] < limit:
+        bands.pop()
+    if not bands:
+        return ink
+    top, bottom = bands[0][0], bands[-1][1]
+    body = Image.new("L", ink.size, 0)
+    body.paste(ink.crop((0, top, ink.width, bottom)), (0, top))
+    return body
+
+
+def find_blank_lines(images: Sequence[Image.Image]) -> list[tuple[int, ...]]:
+    """ページごとに、空行の位置を見つける。
+
+    ページの最初と最後の空行は余白と見分けにくいので、一緒に渡したほかのページの
+    行数と余白に比べて、ちょうど空行の分だけ足りないときに限る。
+
+    Args:
+        images: 読む順のページ画像（見開きは右・左に分けたもの）。
+
+    Returns:
+        ページごとの、空行の前にある行の数（0 ならページの最初が空行）。
+    """
+    return locate_blanks([read_lines(image) for image in images])
+
+
+def locate_blanks(pages: Sequence[PageLines | None]) -> list[tuple[int, ...]]:
+    """読んだ行から空行の位置を見つける（find_blank_lines の本体）。
+
+    Args:
+        pages: 読む順の、ページの行。読めないページは None。
+
+    Returns:
+        ページごとの、空行の前にある行の数。
+    """
+    found = []
+    for number, page in enumerate(pages):
+        if page is None:
+            found.append(())
+            continue
+        first, last = _edge_blanks(number, pages)
+        found.append((
+            *([0] if first else []),
+            *(
+                index for index, (a, b) in enumerate(zip(page.lines, page.lines[1:]), start=1)
+                if a.left - b.left > page.pitch * _BLANK_GAP
+            ),
+            *([len(page.lines)] if last else []),
+        ))
+    return found
+
+
+def _edge_blanks(number: int, pages: Sequence[PageLines | None]) -> tuple[bool, bool]:
+    """ページの（最初, 最後）が空行か。
+
+    見開きの右と左では、外側（小口）と内側（のど）の余白が左右逆になるので、
+    順番が偶数か奇数かで向きをそろえて比べる。
+    """
+    page = pages[number]
+    assert page is not None
+    others = [
+        (index, other) for index, other in enumerate(pages)
+        if index != number and other is not None
+        and abs(other.pitch - page.pitch) <= page.pitch * 0.05
+    ]
+    if not others:
+        return False, False
+    full = max(multimode(other.slots for _, other in others))
+    shortage = full - page.slots
+    if shortage not in (1, 2):
+        return False, False
+
+    # 行がそろったページだけを、余白の基準にする
+    margins = [
+        (other.right_margin, other.left_margin) if (index - number) % 2 == 0
+        else (other.left_margin, other.right_margin)
+        for index, other in others if other.slots == full
+    ]
+    blanks = []
+    for margin, usual in (
+        (page.right_margin, median(right for right, _ in margins)),
+        (page.left_margin, median(left for _, left in margins)),
+    ):
+        extra = (margin - usual) / page.pitch
+        if round(extra) not in (0, 1) or abs(extra - round(extra)) > _MARGIN_TOLERANCE:
+            return False, False
+        blanks.append(round(extra) == 1)
+    if sum(blanks) != shortage:
+        return False, False
+    return blanks[0], blanks[1]
+
+
+def boundary_after(extents: Sequence[float], before: int, lengths: Sequence[int]) -> int | None:
+    """空行が、何番目のまとまりの後に当たるかを、字数から割り出す。
+
+    文字起こしの答えには位置が無いので、空行より前の行の長さの割合を字数に直し、
+    いちばん近いまとまりの境目を選ぶ。
+
+    Args:
+        extents: ページの行の長さ（読む順）。
+        before: 空行の前にある行の数。
+        lengths: 起こしたまとまりごとの字数。
+
+    Returns:
+        空行の前にあるまとまりの数。近い境目が無い、または1つに決まらなければ None。
+    """
+    total = sum(lengths)
+    if not total or not sum(extents):
+        return None
+    target = total * sum(extents[:before]) / sum(extents)
+    distances = sorted(
+        (abs(end - target), index)
+        for index, end in enumerate(accumulate(lengths[:-1]), start=1)
+    )
+    tolerance = max(_MIN_TOLERANCE_CHARS, _TOLERANCE_RATIO * min(target, total - target))
+    if not distances or distances[0][0] > tolerance:
+        return None
+    if len(distances) > 1 and distances[1][0] - distances[0][0] < _MIN_LEAD_CHARS:
+        return None
+    return distances[0][1]

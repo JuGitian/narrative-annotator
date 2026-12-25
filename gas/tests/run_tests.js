@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -54,6 +54,18 @@ test('伝播: 同一シーンの空欄行に値が複製される', () => {
     assert.strictEqual(value.subject, '斉藤');
     assert.strictEqual(value.midCat, '葛藤');
   }
+  assert.deepStrictEqual(norm(result.conflicts), []);
+});
+
+test('伝播: 論理削除した行は、値を渡しも受け取りもしない', () => {
+  const rows = [
+    { scene: 1, subject: '消した行', midCat: '', subCat: '', object: '', deleted: true },
+    { scene: 1, subject: '', midCat: '葛藤', subCat: '', object: '' },
+    { scene: 1, subject: '斉藤', midCat: '', subCat: '', object: '' }
+  ];
+  const result = context.computeScenePropagation(rows);
+  assert.deepStrictEqual(norm(result.values).map((v) => v.subject), ['消した行', '斉藤', '斉藤']);
+  assert.strictEqual(result.values[0].midCat, '');
   assert.deepStrictEqual(norm(result.conflicts), []);
 });
 
@@ -1669,7 +1681,7 @@ test('小説: 段落の列は panels と同じ名前を使い、システムの�
    'あらすじ', 'シーンの登場人物', 'シーンの感情', '確認済', '作品'].forEach((name) => {
     assert.ok(headers.includes(name), name);
   });
-  assert.deepStrictEqual(headers.slice(-3), ['paragraph_id', 'deleted', '作品']);
+  assert.deepStrictEqual(headers.slice(-4), ['paragraph_id', 'deleted', '作品', '本文の直し']);
 });
 
 function volumes() {
@@ -2089,6 +2101,244 @@ test('小説のビューワー: 保存するのは、変わった段落の変わ
     { paragraph_id: 'd', values: { scene: 3 } },
     { paragraph_id: 'e', values: { scene: 3 } }
   ]);
+});
+
+// ---- 小説の本文の直し（NovelEditLogic.gs・noveledit.html） ----
+
+/** 段落の id と本文から、1章だけの本文を作る。 */
+function editDoc(paragraphs, title) {
+  return { title: '話', chapters: [{ title: title || '一', paragraphs: paragraphs.map((p, i) => Object.assign(
+    { number: i + 1, kind: '地の文', rubies: [], break_before: false }, p)) }] };
+}
+
+test('本文の直し: 種類は取り込みの規則（api/novel/aozora.py）と同じに決める', () => {
+  assert.strictEqual(context.novelParagraphKind('「待て」'), '会話');
+  assert.strictEqual(context.novelParagraphKind('『待て』'), '会話');
+  assert.strictEqual(context.novelParagraphKind('（困った）'), '心の声');
+  assert.strictEqual(context.novelParagraphKind('(困った)'), '心の声');
+  assert.strictEqual(context.novelParagraphKind('空は青い。'), '地の文');
+});
+
+test('本文の直し: ルビは直した所より前ならそのまま、後ろなら位置をずらし、直した所なら外す', () => {
+  const rubies = [
+    { base: '激怒', reading: 'げきど', start: 4 }, { base: '王', reading: 'おう', start: 9 },
+    { base: '除', reading: 'のぞ', start: 11 }];
+  // 「メロスは激怒した。王を除く」の「王」を「暴君」に直す
+  assert.deepStrictEqual(norm(context.moveNovelRubies('メロスは激怒した。王を除く', 'メロスは激怒した。暴君を除く', rubies)), [
+    { base: '激怒', reading: 'げきど', start: 4 }, { base: '除', reading: 'のぞ', start: 12 }]);
+});
+
+test('本文の直し: 繰り返しの字を足し引きしても、ルビの位置は本文と合う', () => {
+  const rubies = [{ base: '山', reading: 'やま', start: 3 }];
+  const moved = norm(context.moveNovelRubies('あああ山', 'ああ山', rubies));
+  assert.deepStrictEqual(moved, [{ base: '山', reading: 'やま', start: 2 }]);
+});
+
+test('本文の直し: 書き換えは元の本文の変数を変えず、直しの種類を1度だけ記録する', () => {
+  const doc = editDoc([{ paragraph_id: 'a', text: '空は青い。' }]);
+  const first = context.applyNovelEditOps(doc, doc, [
+    { op: 'text', id: 'a', text: '「空は青い」' }, { op: 'text', id: 'a', text: '「空は赤い」' }], {});
+  const paragraph = norm(first.doc.chapters[0].paragraphs[0]);
+  assert.strictEqual(doc.chapters[0].paragraphs[0].text, '空は青い。');
+  assert.strictEqual(paragraph.text, '「空は赤い」');
+  assert.strictEqual(paragraph.kind, '会話');
+  assert.deepStrictEqual(paragraph.edits, ['本文']);
+  assert.strictEqual(first.touched.a.kind, '会話');
+});
+
+test('本文の直し: 規則で決まる種類が変わらなければ、種類には触らない（人が直した種類を残す）', () => {
+  const doc = editDoc([{ paragraph_id: 'a', text: '空は青い。', kind: '心の声' }]);
+  const result = context.applyNovelEditOps(doc, doc, [{ op: 'text', id: 'a', text: '空は赤い。' }], {});
+  assert.strictEqual(result.doc.chapters[0].paragraphs[0].kind, '心の声');
+  assert.strictEqual(result.touched.a.kind, undefined);
+});
+
+test('本文の直し: 空・改行入り・無い段落・知らない操作は、理由を付けて止める', () => {
+  const doc = editDoc([{ paragraph_id: 'a', text: '空は青い。' }]);
+  const run = (op) => () => context.applyNovelEditOps(doc, doc, [op], {});
+  assert.throws(run({ op: 'text', id: 'a', text: ' 　' }), /空/);
+  assert.throws(run({ op: 'text', id: 'a', text: '一\n二' }), /改行/);
+  assert.throws(run({ op: 'text', id: 'z', text: '一' }), /見つかりません/);
+  assert.throws(run({ op: 'zzz', id: 'a' }), /操作/);
+});
+
+test('本文の直し（画面）: 書き換えは元の配列を変えず、シーンの差分には数えない', () => {
+  const rows = [Object.assign(vrow('a', 1), { text: '元', rubies: [{ base: '元', reading: 'もと', start: 0 }] })];
+  const edited = context.novelEditSetText(rows, 0, '直した');
+  assert.strictEqual(rows[0].text, '元');
+  assert.strictEqual(edited[0].text, '直した');
+  // 保存前の画面では、位置の合わなくなるルビを出さない（保存するとサーバーが位置を直す）
+  assert.deepStrictEqual(norm(edited[0].rubies), []);
+  assert.deepStrictEqual(norm(context.novelEditChanges(rows, edited)), []);
+});
+
+test('本文の直し（画面）: 書けない本文は、理由を返す', () => {
+  assert.strictEqual(context.novelEditTextError('直した'), '');
+  assert.match(context.novelEditTextError(' 　'), /空/);
+  assert.match(context.novelEditTextError('一\n二'), /改行/);
+});
+
+test('段落をつなぐ・分ける: ルビの位置が本文と合い、続けて操作できる', () => {
+  const doc = editDoc([
+    { paragraph_id: 'a', text: '王は', rubies: [{ base: '王', reading: 'おう', start: 0 }] },
+    { paragraph_id: 'b', text: '激怒した。朝だ。', rubies: [{ base: '激怒', reading: 'げきど', start: 0 }, { base: '朝', reading: 'あさ', start: 5 }] }]);
+  const result = context.applyNovelEditOps(doc, doc, [
+    { op: 'merge', id: 'b', into: 'a' }, { op: 'split', id: 'a', at: 7, newId: 'a-s1' }], {});
+  const [first, second] = norm(result.doc.chapters[0].paragraphs);
+  assert.deepStrictEqual([first.text, second.text], ['王は激怒した。', '朝だ。']);
+  assert.deepStrictEqual(first.rubies, [{ base: '王', reading: 'おう', start: 0 }, { base: '激怒', reading: 'げきど', start: 2 }]);
+  assert.deepStrictEqual(second.rubies, [{ base: '朝', reading: 'あさ', start: 0 }]);
+  assert.deepStrictEqual([first.number, second.number], [1, 2]);
+  assert.strictEqual(result.doc.paragraph_count, 2);
+});
+
+test('段落をつなぐ・分ける: できない操作は、理由を付けて止める', () => {
+  const doc = editDoc([{ paragraph_id: 'a', text: '一二' }, { paragraph_id: 'b', text: '三' }, { paragraph_id: 'c', text: '四' }]);
+  const run = (op, options) => () => context.applyNovelEditOps(doc, doc, [op], options || {});
+  assert.throws(run({ op: 'merge', id: 'a', into: 'c' }), /前の段落/);
+  assert.throws(run({ op: 'merge', id: 'c', into: 'a' }), /前の段落/);
+  assert.throws(run({ op: 'split', id: 'a', at: 0, newId: 'a-s1' }), /空/);
+  assert.throws(run({ op: 'split', id: 'a', at: 2, newId: 'a-s1' }), /空/);
+  assert.throws(run({ op: 'split', id: 'a', at: 1, newId: 'b' }), /ID/);
+  assert.throws(run({ op: 'split', id: 'a', at: 1, newId: 'a-s1' }, { usedIds: { 'a-s1': true } }), /ID/);
+  assert.throws(run({ op: 'unmerge', id: 'a' }), /つなぐ前/);
+});
+
+test('つなぐ前に戻す: 直してからつないだ段落も、つなぐ直前の形に戻る', () => {
+  const doc = editDoc([{ paragraph_id: 'a', text: '一' }, { paragraph_id: 'b', text: '二' }, { paragraph_id: 'c', text: '三' }]);
+  const ops = [{ op: 'text', id: 'b', text: '弐' }, { op: 'merge', id: 'b', into: 'a' }, { op: 'merge', id: 'c', into: 'a' }];
+  const joined = context.applyNovelEditOps(doc, doc, ops, {}).doc;
+  assert.strictEqual(joined.chapters[0].paragraphs[0].text, '一弐三');
+  const back = norm(context.applyNovelEditOps(joined, doc, [{ op: 'unmerge', id: 'a' }, { op: 'unmerge', id: 'a' }], {}).doc);
+  assert.deepStrictEqual(back.chapters[0].paragraphs.map((p) => [p.paragraph_id, p.text, p.edits]),
+    [['a', '一', undefined], ['b', '弐', ['本文']], ['c', '三', undefined]]);
+});
+
+/** 画面の行（本文つき）。 */
+function trow(id, text, scene, values) {
+  return Object.assign(vrow(id, scene), { text, rubies: [], kind: '地の文', speaker: '', mark: '' }, values || {});
+}
+
+test('つなぐ前に戻す: 書き換えた段落に戻したら、「切れ目」の記録だけが消える', () => {
+  const doc = editDoc([{ paragraph_id: 'a', text: '一' }, { paragraph_id: 'b', text: '二' }]);
+  const result = context.applyNovelEditOps(doc, doc, [
+    { op: 'text', id: 'a', text: '壱' }, { op: 'merge', id: 'b', into: 'a' }, { op: 'unmerge', id: 'a' }], {});
+  assert.deepStrictEqual(norm(result.doc.chapters[0].paragraphs[0].edits), ['本文']);
+});
+
+test('段落をつなぐ（画面）: 1つだけのシーンが消えたら、番号を詰める', () => {
+  const rows = [trow('a', '一', 1, { synopsis: 'x' }), trow('b', '二', 2, { synopsis: 'y' }), trow('c', '三', 3, { synopsis: 'z' })];
+  const out = norm(context.novelEditMerge(rows, 1));
+  assert.deepStrictEqual(out.map((r) => [r.paragraph_id, r.text, r.scene, r.synopsis]), [['a', '一二', 1, 'x'], ['c', '三', 2, 'z']]);
+  assert.deepStrictEqual(norm(context.novelEditChanges(rows, out)), [{ paragraph_id: 'c', values: { scene: 2 } }]);
+  assert.strictEqual(rows.length, 3, '元の配列は変えない');
+});
+
+test('段落をつなぐ（画面）: 間のシーンが消えて同じ番号が隣り合っても、1つのシーンに混ぜない', () => {
+  const rows = [trow('a', '一', 1), trow('b', '二', 2), trow('c', '三', 1)];
+  assert.deepStrictEqual(norm(context.novelEditMerge(rows, 1)).map((r) => r.scene), [1, 2]);
+});
+
+test('段落を分ける（画面）: 後半は同じシーンに入り、段落ごとの値は引き継がない', () => {
+  const rows = [trow('a', '一二三', 1, { synopsis: 'x', speaker: '王', mark: '本文' }), trow('b', '四', 1, { synopsis: 'x' })];
+  const out = context.novelEditSplit(rows, 0, 1, 'a-s1');
+  assert.deepStrictEqual(norm(out).map((r) => [r.paragraph_id, r.text, r.scene, r.synopsis, r.speaker]),
+    [['a', '一', 1, 'x', '王'], ['a-s1', '二三', 1, 'x', ''], ['b', '四', 1, 'x', '']]);
+  // 分けただけなら、シーンの差分は無い（後半の値は、サーバーが前半から写す）
+  assert.deepStrictEqual(norm(context.novelEditChanges(rows, out)), []);
+  // 分けた後半の前で区切ると、後半の差分も送る
+  assert.deepStrictEqual(norm(context.novelEditChanges(rows, context.novelEditToggleBreak(out, 1))),
+    [{ paragraph_id: 'a-s1', values: { scene: 2 } }, { paragraph_id: 'b', values: { scene: 2 } }]);
+});
+
+test('段落を分ける（画面）: 前半のシーンを直してから分けても、後半の差分を落とさない', () => {
+  const rows = [trow('a', '一二', 1, { synopsis: 'x' })];
+  const edited = context.novelEditSplit(context.novelEditSetSceneField(rows, 0, 'synopsis', 'y'), 0, 1, 'a-s1');
+  assert.deepStrictEqual(norm(context.novelEditChanges(rows, edited)), [
+    { paragraph_id: 'a', values: { synopsis: 'y' } }, { paragraph_id: 'a-s1', values: { synopsis: 'y' } }]);
+});
+
+test('段落を分ける（画面）: 新しい ID は、使った番号を避ける', () => {
+  assert.strictEqual(context.novelEditNewId('a', []), 'a-s1');
+  assert.strictEqual(context.novelEditNewId('a', ['a-s1', 'a-s2', 'b-s3']), 'a-s3');
+});
+
+test('つなぐ前に戻す（画面）: 戻した段落がシーンの途中なら、そのシーンの値にそろえる', () => {
+  const joined = context.novelEditMerge([trow('a', '一', 1, { synopsis: 'x' }), trow('b', '二', 1, { synopsis: 'x' }),
+    trow('c', '三', 1, { synopsis: 'x' })], 1);
+  const changed = context.novelEditSetSceneField(joined, 0, 'synopsis', 'y');
+  const back = norm(context.novelEditUnmerge(changed, 0));
+  assert.deepStrictEqual(back.map((r) => [r.paragraph_id, r.text, r.scene, r.synopsis]),
+    [['a', '一', 1, 'y'], ['b', '二', 1, 'y'], ['c', '三', 1, 'y']]);
+});
+
+test('つなぐ前に戻す（画面）: 別のシーンだった段落は、別のシーンとして戻る', () => {
+  const rows = [trow('a', '一', 1, { synopsis: 'x' }), trow('b', '二', 2, { synopsis: 'y' }), trow('c', '三', 3, { synopsis: 'z' })];
+  const back = context.novelEditUnmerge(context.novelEditMerge(rows, 1), 0);
+  assert.deepStrictEqual(norm(back).map((r) => [r.paragraph_id, r.scene, r.synopsis]), [['a', 1, 'x'], ['b', 2, 'y'], ['c', 3, 'z']]);
+  assert.deepStrictEqual(norm(context.novelEditChanges(rows, back)), []);
+});
+
+test('つなぐ前に戻す（画面）: つないだ後に末尾を書き換えていたら、戻せない', () => {
+  const joined = context.novelEditMerge([trow('a', '一', 1), trow('b', '二', 1)], 1);
+  assert.strictEqual(context.novelEditCanUnmerge(joined[0]), true);
+  assert.strictEqual(context.novelEditCanUnmerge(context.novelEditSetText(joined, 0, '一弐')[0]), false);
+  assert.strictEqual(context.novelEditCanUnmerge(trow('a', '一', 1)), false);
+});
+
+test('段落の直し: 画面とサーバーで同じ操作を続けても、段落の並び・本文・シートの行が一致する', () => {
+  let seed = 7;
+  const random = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n; };
+  const C = context.PARAGRAPHS_COL;
+  for (let round = 0; round < 200; round++) {
+    const source = Array.from({ length: 5 }, (_, i) => ({ paragraph_id: 't' + i, text: '一二三四五'.slice(0, 2 + random(4)) + i }));
+    const doc = editDoc(source);
+    let rows = source.map((p, i) => trow(p.paragraph_id, p.text, 1 + Math.floor(i / 2), { synopsis: 'S' + Math.floor(i / 2) }));
+    const start = rows;
+    const ops = [];
+    for (let step = 0; step < 8; step++) {
+      const i = random(rows.length);
+      const id = rows[i].paragraph_id;
+      const kind = random(4);
+      if (kind === 0) {
+        rows = context.novelEditSetText(rows, i, rows[i].text + '字');
+        ops.push({ op: 'text', id, text: rows[i].text });
+      } else if (kind === 1 && i > 0) {
+        ops.push({ op: 'merge', id, into: rows[i - 1].paragraph_id });
+        rows = context.novelEditMerge(rows, i);
+      } else if (kind === 2 && rows[i].text.length > 1) {
+        const at = 1 + random(rows[i].text.length - 1);
+        const newId = context.novelEditNewId(id, ops.map((op) => op.newId));
+        ops.push({ op: 'split', id, at, newId });
+        rows = context.novelEditSplit(rows, i, at, newId);
+      } else if (kind === 3 && context.novelEditCanUnmerge(rows[i])) {
+        ops.push({ op: 'unmerge', id });
+        rows = context.novelEditUnmerge(rows, i);
+      }
+    }
+    const result = context.applyNovelEditOps(doc, doc, ops, {});
+    const view = (list) => norm(list).map((p) => p.paragraph_id + ':' + p.text);
+    assert.deepStrictEqual(view(result.doc.chapters[0].paragraphs), view(rows), JSON.stringify(ops));
+
+    // シートの行に当てて、画面の差分を書いた後の値が、画面と同じになる
+    const sheet = start.map((r) => {
+      const row = new Array(context.PARAGRAPHS_HEADERS.length).fill('');
+      row[C.VOLUME - 1] = '巻'; row[C.PARAGRAPH_ID - 1] = r.paragraph_id; row[C.DELETED - 1] = false;
+      row[C.SCENE - 1] = r.scene; row[C.SYNOPSIS - 1] = r.synopsis;
+      return row;
+    });
+    const plan = context.syncNovelRows(sheet, result.doc, doc, { volume: '巻', touched: result.touched });
+    const after = Array.from(plan.rows).map((row, i) => [row].concat(
+      Array.from(plan.inserts).filter((insert) => insert.after === i).map((insert) => insert.row))).flat();
+    const live = after.filter((row) => row[C.DELETED - 1] === false);
+    const byId = Object.fromEntries(live.map((row) => [row[C.PARAGRAPH_ID - 1], row]));
+    context.novelEditChanges(start, rows).forEach((change) => {
+      if ('scene' in change.values) byId[change.paragraph_id][C.SCENE - 1] = change.values.scene;
+      if ('synopsis' in change.values) byId[change.paragraph_id][C.SYNOPSIS - 1] = change.values.synopsis;
+    });
+    assert.deepStrictEqual(live.map((r) => [r[C.PARAGRAPH_ID - 1], r[C.SCENE - 1], r[C.SYNOPSIS - 1]]),
+      norm(rows).map((r) => [r.paragraph_id, r.scene, r.synopsis]), JSON.stringify(ops));
+  }
 });
 
 test('小説のビューワー: ルビを読みつきの区切りに分ける（付く字の位置は本文の何文字目か）', () => {

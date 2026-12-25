@@ -131,7 +131,11 @@ function ingestNovel() {
     var sheet = paragraphsSheetFor_(work.name);
     // TXT・EPUB の取り込み直し: 本文が前回と同じなら何も増えない。違えば書かずに止める
     if (progress.next === 0 && !novelNeedsTranscription(progress.kind)) {
-      var before = volumeParagraphIds_(sheet, progress.volume);
+      var edited = readEditedNovelJson_(folder, progress.volume);
+      // 直した巻は、シートの段落をつないだり分けたりしているので、元の取り込みの本文と比べる
+      var before = edited
+        ? Object.keys(novelParagraphsById_(readNovelJson_(folder, progress.volume)))
+        : volumeParagraphIds_(sheet, progress.volume);
       var changes = before.length > 0 ? novelDocChanges(before, doc) : { added: 0, missing: 0 };
       if (changes.added > 0 || changes.missing > 0) {
         clearNovelIngestProgress_();
@@ -139,6 +143,14 @@ function ingestNovel() {
           '前回だけの段落 ' + changes.missing + '、今回だけの段落 ' + changes.added + '。\n' +
           '書き込むと段落の行が重なるので、シートと保存した本文は前のままにしました。\n\n' +
           '直した本文を使うときは、メニュー「小説」→「分析対象を追加（小説）」で別の作品として追加してください。',
+          ui.ButtonSet.OK);
+        return;
+      }
+      if (edited) {
+        clearNovelIngestProgress_();
+        ui.alert('「' + progress.volume + '」の本文は前回と同じです',
+          'ビューワーで直した本文を、そのまま使います（何も書き換えていません）。\n\n' +
+          '取り込んだときの本文に戻すときは、段落のビューワーの「この巻を元に戻す」を使ってください。',
           ui.ButtonSet.OK);
         return;
       }
@@ -292,6 +304,7 @@ function runTextAnnotation() {
 
     applyTextResults(rows, result.paragraphs || []);
     writeTextAnnotationColumns_(sheet, rows);
+    clearNovelStaleForIds_(sheet, (result.paragraphs || []).map(function (p) { return p.paragraph_id; }));
     // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
     recordAiOutput_(work.name, 'paragraphs', startedAt, result.model, result.paragraphs || []);
     characters = characters.concat(
@@ -380,7 +393,11 @@ function readNovelJson_(folder, volume) {
  * @private
  */
 function saveNovelJson_(folder, volume, doc) {
-  var name = volume + NOVEL_JSON_SUFFIX;
+  writeNovelJsonFile_(folder, volume + NOVEL_JSON_SUFFIX, doc);
+}
+
+/** JSON のファイルを書く。同じ名前があれば上書きする。 @private */
+function writeNovelJsonFile_(folder, name, doc) {
   var content = JSON.stringify(doc);
   var existing = folder.getFilesByName(name);
   if (existing.hasNext()) {
@@ -391,7 +408,7 @@ function saveNovelJson_(folder, volume, doc) {
 }
 
 /**
- * 段落のシートの巻の順に、保存した JSON を読む。
+ * 段落のシートの巻の順に、保存した JSON を読む（直した巻は、直した本文）。
  * @return {Array<{volume: string, chapters: Array<Object>}>} 巻の一覧
  * @private
  */
@@ -406,9 +423,8 @@ function readNovelVolumes_(workName, rows) {
   var folder = DriveApp.getFolderById(ensureSourceFolder_(workName));
   var volumes = [];
   order.forEach(function (volume) {
-    var files = folder.getFilesByName(volume + NOVEL_JSON_SUFFIX);
-    if (!files.hasNext()) return;
-    var doc = JSON.parse(files.next().getBlob().getDataAsString());
+    if (!folder.getFilesByName(volume + NOVEL_JSON_SUFFIX).hasNext()) return;
+    var doc = readNovelDocs_(folder, volume).current;
     volumes.push({
       volume: volume,
       chapters: (doc.chapters || []).map(function (chapter) {

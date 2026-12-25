@@ -194,7 +194,11 @@ function chaptersSheetFor_(work) { return workSheetFor_('chapters', work); }
 function charactersSheetFor_(work) { return workSheetFor_('_characters', work); }
 
 /** 小説の段落のシートを返す。 */
-function paragraphsSheetFor_(work) { return workSheetFor_('paragraphs', work); }
+function paragraphsSheetFor_(work) {
+  var sheet = workSheetFor_('paragraphs', work);
+  migrateParagraphColumns_(sheet);
+  return sheet;
+}
 
 /**
  * 既にあるシートだけを返す（無い場合は作らない）。
