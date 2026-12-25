@@ -93,6 +93,16 @@ function ingestNovel() {
     }
     var choice = choices.length === 1 ? choices[0] : chooseNovelSource_(ui, choices);
     if (!choice) return;
+    // PDF・画像の取り込み直しは、費用がかかり、文字起こしが毎回少しずつ違うので本文が変わる
+    // （段落の行が重なる）。AI を呼ぶ前に止める
+    var already = volumeParagraphIds_(paragraphsSheetFor_(work.name), choice.volume);
+    if (already.length > 0 && novelNeedsTranscription(choice.kind)) {
+      ui.alert('「' + choice.volume + '」は取り込み済みです（途中までを含む。段落 ' + already.length + '）',
+        'PDF・画像をもう一度取り込むと、文字起こしの費用がかかり、本文が少し変わるため、段落の行が重なります。\n\n' +
+        '違う版やページを足した版を入れるときは、メニュー「小説」→「分析対象を追加（小説）」で別の作品として追加してください。',
+        ui.ButtonSet.OK);
+      return;
+    }
     progress = startNovelIngest_(work.name, choice);
   }
 
@@ -112,8 +122,22 @@ function ingestNovel() {
       });
     }
     var doc = mergeNovelDocs(progress.next === 0 ? [part] : [readNovelJson_(folder, progress.volume), part]);
-    saveNovelJson_(folder, progress.volume, doc);
     var sheet = paragraphsSheetFor_(work.name);
+    // TXT・EPUB の取り込み直し: 本文が前回と同じなら何も増えない。違えば書かずに止める
+    if (progress.next === 0 && !novelNeedsTranscription(progress.kind)) {
+      var before = volumeParagraphIds_(sheet, progress.volume);
+      var changes = before.length > 0 ? novelDocChanges(before, doc) : { added: 0, missing: 0 };
+      if (changes.added > 0 || changes.missing > 0) {
+        clearNovelIngestProgress_();
+        ui.alert('「' + progress.volume + '」の本文が前回と違います',
+          '前回だけの段落 ' + changes.missing + '、今回だけの段落 ' + changes.added + '。\n' +
+          '書き込むと段落の行が重なるので、シートと保存した本文は前のままにしました。\n\n' +
+          '直した本文を使うときは、メニュー「小説」→「分析対象を追加（小説）」で別の作品として追加してください。',
+          ui.ButtonSet.OK);
+        return;
+      }
+    }
+    saveNovelJson_(folder, progress.volume, doc);
     appendParagraphRows_(sheet, buildParagraphRows(doc, {
       work: work.name, volume: progress.volume, existingIds: existingParagraphIds_(sheet)
     }));
@@ -154,7 +178,8 @@ function resumableNovelIngest_(ui, workName) {
   if (progress.work !== workName) return null;
   var answer = ui.alert('取り込みの続きがあります',
     progress.volume + ': ' + progress.next + ' / ' + progress.units.length + ' 回分まで済んでいます。\n' +
-    '「はい」で続きから、「いいえ」で破棄して選び直します。', ui.ButtonSet.YES_NO_CANCEL);
+    '「はい」で続きから、「いいえ」で破棄して選び直します（途中まで取り込んだ PDF・画像は、\n' +
+    '行が重なるのを防ぐため、同じものをもう一度は取り込めません）。', ui.ButtonSet.YES_NO_CANCEL);
   if (answer === ui.Button.YES) return progress;
   if (answer === ui.Button.NO) {
     clearNovelIngestProgress_();
@@ -162,6 +187,19 @@ function resumableNovelIngest_(ui, workName) {
   }
   // キャンセル: 記録は残したまま、何もしない
   return { cancelled: true };
+}
+
+/**
+ * シートにある、その巻の段落の ID（論理削除した行を除く）。
+ * @private
+ */
+function volumeParagraphIds_(sheet, volume) {
+  return readParagraphRows_(sheet)
+    .filter(function (row) {
+      return String(row[PARAGRAPHS_COL.VOLUME - 1]) === String(volume) &&
+        String(row[PARAGRAPHS_COL.DELETED - 1]).toUpperCase() !== 'TRUE';
+    })
+    .map(function (row) { return String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1]); });
 }
 
 /** 選んだ取り込み元から、呼び出しの単位の一覧を作る。 @private */

@@ -2152,6 +2152,13 @@ test('小説の取り込み: モデルが空なら送らない（API の既定�
   assert.deepStrictEqual(norm(context.novelIngestPayload(unit, [], '')), unit);
 });
 
+
+test('小説の取り込み直し: 前回の段落と、今回の本文の段落の違いを数える', () => {
+  const doc = { chapters: [{ paragraphs: [{ paragraph_id: 'ta' }, { paragraph_id: 'tz' }] }, { paragraphs: [{ paragraph_id: 'td' }] }] };
+  assert.deepStrictEqual(norm(context.novelDocChanges(['ta', 'tb', 'td'], doc)), { added: 1, missing: 1 });
+  assert.deepStrictEqual(norm(context.novelDocChanges(['ta', 'tz', 'td'], doc)), { added: 0, missing: 0 });
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

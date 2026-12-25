@@ -329,6 +329,28 @@ function mergeNovelDocs(docs) {
 }
 
 /**
+ * 取り込み直しで、前回の段落と今回の本文の段落がどれだけ違うかを数える。
+ *
+ * 段落の ID は本文のハッシュなので、本文が1字でも変わると別の ID になる。違いがあるのに
+ * 書くと、変わった段落が新しい行として足され、古い行も残る（行が重なる）。
+ *
+ * @param {Array<string>} existingIds シートにある、その巻の段落の ID
+ * @param {{chapters: Array<Object>}} doc 今回の取り込みの結果
+ * @return {{added: number, missing: number}} 今回だけにある段落・前回だけにある段落の数
+ */
+function novelDocChanges(existingIds, doc) {
+  var before = {};
+  existingIds.forEach(function (id) { before[id] = true; });
+  var now = {};
+  (doc.chapters || []).forEach(function (chapter) {
+    (chapter.paragraphs || []).forEach(function (p) { now[p.paragraph_id] = true; });
+  });
+  var added = Object.keys(now).filter(function (id) { return !before[id]; }).length;
+  var missing = Object.keys(before).filter(function (id) { return !now[id]; }).length;
+  return { added: added, missing: missing };
+}
+
+/**
  * /novel/ingest に送る中身。名簿があれば characters に、作品のモデルがあれば model に入れる。
  *
  * 途中の記録に残す単位（unit）は変えない。続きから進めるときに、そのときの名簿を送るため。

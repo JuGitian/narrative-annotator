@@ -1706,6 +1706,44 @@ test('小説の取り込み: 2回取り込んでも、行と JSON は増えな�
   assert.strictEqual(jsons.length, 1);
 });
 
+// 段落の ID は本文のハッシュなので、取り込み直しで本文が変わると、変わった段落が新しい行として
+// 足され、古い行も残る（JSON は上書きされ、古い行の本文はビューワーに出なくなる）
+test('小説の取り込み: 取り込み済みの巻の PDF・画像は、AI を呼ぶ前に止める（費用がかかり、本文が変わると行が重なる）', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'a.pdf', content: 'x' }] });
+  vm.runInContext('ingestNovel()', context);
+  const rowsBefore = JSON.stringify(context.__novelSheet().rows);
+  const callsBefore = context.__calls.length;
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.strictEqual(context.__calls.length, callsBefore, 'API を呼ばない');
+  assert.strictEqual(JSON.stringify(context.__novelSheet().rows), rowsBefore);
+  const last = context.__alerts[context.__alerts.length - 1];
+  assert.match(last, /取り込み済み/);
+  assert.match(last, /別の作品/);
+});
+
+test('小説の取り込み: TXT の本文が前回と違えば、行も JSON も書かずに止める', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const json = Object.values(context.__files).find((f) => f.name.endsWith('.paragraphs.json'));
+  const jsonBefore = json.content;
+  context.__ingestFor = () => {
+    const changed = ingestResponse();
+    changed.chapters[0].paragraphs[0] = Object.assign({}, changed.chapters[0].paragraphs[0],
+      { paragraph_id: 'tz', text: 'メロスは激怒した！' });
+    return changed;
+  };
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.deepStrictEqual(paragraphIds(context), ['ta', 'tb', 'tc', 'td'], '行は増えない');
+  assert.strictEqual(json.content, jsonBefore, 'JSON は前のまま');
+  const last = context.__alerts[context.__alerts.length - 1];
+  assert.match(last, /前回と違/);
+  assert.match(last, /別の作品/);
+});
+
 test('小説の取り込み: TXT が複数あれば番号で選ぶ', () => {
   const context = novelContext({ extraFiles: [{ id: 'txt-2', name: 'ginga.txt', content: '本文' }] });
   context.__promptAnswers.push('2');
@@ -2081,7 +2119,7 @@ test('小説の取り込み（PDF）: 時間切れで止まっても、次の実
   assert.ok(context.__alerts[context.__alerts.length - 1].includes('取り込みました'));
 });
 
-test('小説の取り込み（PDF）: 続きを破棄すると、最初から取り込み直す', () => {
+test('小説の取り込み（PDF）: 続きを破棄して同じ PDF を選び直すと、取り込み済みとして止める（起こし直すと行が重なる）', () => {
   const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
   context.__ingestFor = pdfIngest;
   vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 0;', context);
@@ -2092,8 +2130,9 @@ test('小説の取り込み（PDF）: 続きを破棄すると、最初から取
   vm.runInContext('ingestNovel()', context);
 
   const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.page_range);
-  assert.deepStrictEqual(sent, [[1, 8], [1, 8], [9, 16], [17, 20]]);
-  assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b', 'p9a', 'p9b', 'p17a', 'p17b']);
+  assert.deepStrictEqual(sent, [[1, 8]], '1〜8 ページを起こし直さない');
+  assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b']);
+  assert.match(context.__alerts[context.__alerts.length - 1], /取り込み済み/);
 });
 
 
