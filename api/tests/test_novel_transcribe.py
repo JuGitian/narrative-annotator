@@ -287,6 +287,18 @@ class TestTranscribeDocument:
         assert first["rubies"] == [{"base": "峠", "reading": "とうげ", "start": 3}]
         assert second["kind"] == "会話"
 
+    def test_名簿の名前に似た字を寄せ_題名は変えない(self) -> None:
+        images = load_page_images(_image_bytes(_spread()), "a.png")
+        right = _answer(("body", "己之助は｜峠《とうげ》を"))
+
+        data = document_to_dict(transcribe_document(
+            images, "己之助の峠", ShadeTranscriber({200: right, 60: LEFT_ANSWER}),
+            names=["巳之助"],
+        ))
+
+        assert data["title"] == "己之助の峠"
+        assert data["chapters"][0]["paragraphs"][0]["text"] == "巳之助は峠を越えた。"
+
     def test_error_tells_which_page_failed(self) -> None:
         images = load_page_images(_image_bytes(_spread()), "a.png")
 

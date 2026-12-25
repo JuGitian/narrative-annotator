@@ -52,14 +52,14 @@ function addNovelWork() {
 
   ui.alert(
     '追加しました: ' + name + '（小説）',
-    '分析する TXT（青空文庫の形も可）・PDF・画像を次のフォルダに入れてください。\n\n' +
+    '分析する TXT（青空文庫の形も可）・EPUB・PDF・画像を次のフォルダに入れてください。\n\n' +
     'https://drive.google.com/drive/folders/' + registered.folders.sourceFolderId + '\n\n' +
     (registered.sharedWith
       ? 'このフォルダは解析用アカウント（' + registered.sharedWith + '）と共有しました。\n'
       : '【注意】解析用アカウントとの共有ができませんでした。取り込みで\n' +
         'Drive の読み取りに失敗する場合は、上のフォルダを手動で共有してください。\n') +
     '\n出典（図書カードの URL）と底本は、works の「出典URL」「備考」に書いてください。\n' +
-    '入れたらメニュー「小説」→「小説を取り込む（TXT・PDF・画像）」を選んでください。',
+    '入れたらメニュー「小説」→「小説を取り込む（TXT・EPUB・PDF・画像）」を選んでください。',
     ui.ButtonSet.OK
   );
 }
@@ -67,7 +67,7 @@ function addNovelWork() {
 /**
  * メニュー「小説を取り込む」。
  *
- * 元データフォルダの TXT・PDF・画像を API で章と段落に分け、段落の行を
+ * 元データフォルダの TXT・EPUB・PDF・画像を API で章と段落に分け、段落の行を
  * シートに足す。取り込み直しても、同じ段落（同じ paragraph_id）の行は増えない。
  *
  * PDF は 8 ページずつ、画像は 1 枚ずつ文字に起こし（1ページ約 0.3 円）、
@@ -87,7 +87,7 @@ function ingestNovel() {
   if (!progress) {
     var choices = novelIngestChoices(listFolderFiles_(folder));
     if (choices.length === 0) {
-      ui.alert('元データフォルダに、取り込める TXT・PDF・画像がありません。\n\n' +
+      ui.alert('元データフォルダに、取り込める TXT・EPUB・PDF・画像がありません。\n\n' +
         'https://drive.google.com/drive/folders/' + folderId);
       return;
     }
@@ -96,11 +96,13 @@ function ingestNovel() {
     progress = startNovelIngest_(work.name, choice);
   }
 
+  // 画像・PDF では、名簿の名前と似た字を取り違えた表記（巳之助 → 己之助）を API が寄せる
+  var names = novelNeedsTranscription(progress.kind) ? readCharacters_(work.name) : [];
   var startedAt = Date.now();
   var done = false;
   for (;;) {
     var unit = progress.units[progress.next];
-    var part = callNovelApi_('/novel/ingest', unit);
+    var part = callNovelApi_('/novel/ingest', novelIngestPayload(unit, names));
     // PDF は最初の応答で全ページ数が分かるので、残りの範囲を足す
     if (progress.kind === 'pdf' && progress.next === 0 && part.source_pages) {
       progress.units = pdfPageRanges(part.source_pages, PDF_PAGES_PER_CALL).map(function (range) {
@@ -129,7 +131,8 @@ function ingestNovel() {
   ui.alert(
     '取り込みました: ' + (doc.title || progress.volume),
     '段落 ' + doc.paragraph_count + '\n章 ' + (doc.chapters || []).length + '\n' +
-    (progress.kind === 'txt' ? '' :
+    // 文字の層のある PDF は、API が AI を使わずに読む（method: 'text_layer'）
+    (!(part.method ? part.method === 'transcription' : novelNeedsTranscription(progress.kind)) ? '' :
       '\n文字起こしの結果です。ルビの読みは誤りが多いので、分析には本文だけを使います。\n') +
     (doc.colophon ? '\n底本などの記載:\n' + String(doc.colophon).slice(0, 200) + '\n' : '') +
     '\n次にメニュー「小説」→「AIで物語構造を分析（小説）」を選んでください。',
@@ -198,7 +201,7 @@ function runTextAnnotation() {
   var rows = readParagraphRows_(sheet);
   var volumes = readNovelVolumes_(work.name, rows);
   if (rows.length === 0 || volumes.length === 0) {
-    ui.alert('まだ段落がありません。先にメニュー「小説」→「小説を取り込む（TXT・PDF・画像）」を選んでください。');
+    ui.alert('まだ段落がありません。先にメニュー「小説」→「小説を取り込む（TXT・EPUB・PDF・画像）」を選んでください。');
     return;
   }
 

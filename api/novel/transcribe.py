@@ -5,7 +5,7 @@
 結果は TXT を取り込んだときと同じ形になる。
 
 ルビは青空文庫と同じ「｜漢字《かんじ》」でモデルに書かせ、段落化で読みに分ける。
-文字の層のある PDF も、今は画像として起こす（文字の層の取り出しは JUL-604）。
+文字の層のある横書きの PDF は、先に pdf_text.py で読む（読めないものだけここで起こす）。
 """
 
 import io
@@ -21,6 +21,7 @@ from PIL import Image, ImageOps
 
 from api.annotator.vlm import SceneRequest, VlmSceneAnnotator, create_client
 from api.novel.aozora import NovelDocument, parse_aozora
+from api.novel.names import apply_fixes, name_fixes
 from api.pdf_split import render_pdf_pages
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -344,7 +345,10 @@ def _one_line(text: str) -> str:
 
 
 def transcribe_document(
-    images: Sequence[Image.Image], title: str, transcriber: PageTranscriber
+    images: Sequence[Image.Image],
+    title: str,
+    transcriber: PageTranscriber,
+    names: Sequence[str] = (),
 ) -> NovelDocument:
     """ページ画像を文字に起こし、章と段落に分ける。
 
@@ -352,6 +356,7 @@ def transcribe_document(
         images: load_page_images で読んだ、読む順のページ画像。
         title: 題名（ファイル名から付ける）。
         transcriber: 文字起こしの器。
+        names: 登場人物の名簿。名前と似た字が1字違う表記を名前に寄せる（names.py）。
 
     Returns:
         取り込んだ作品（TXT を取り込んだときと同じ形）。
@@ -372,4 +377,6 @@ def transcribe_document(
     finally:
         # 失敗したら、まだ送っていないページは送らない（費用を増やさない）
         pool.shutdown(cancel_futures=True)
-    return parse_aozora(pages_to_aozora(pages, title))
+    heading, _, body = pages_to_aozora(pages, title).partition("\n")
+    body = apply_fixes(body, name_fixes(body, names))  # 題名（ファイル名から付けた）は変えない
+    return parse_aozora(heading + "\n" + body)

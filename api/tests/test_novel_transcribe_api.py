@@ -12,6 +12,7 @@ from api.llm_quota import DailyCallLimiter
 from api.main import app, get_drive_downloader, get_llm_limiter, get_novel_transcriber
 from api.tests.test_novel_transcribe import (
     LEFT_ANSWER,
+    _answer,
     RIGHT_ANSWER,
     ShadeTranscriber,
     _image_bytes,
@@ -54,6 +55,18 @@ class TestIngestEndpoint:
         # 上限は 3。見開き 1 枚で 2 回分を使う
         assert _ingest(client, "png", "a.png").status_code == 200
         assert _ingest(client, "png", "a.png").status_code == 429
+
+    def test_名簿を受け取って似た字を寄せる(self, client: TestClient) -> None:
+        right = _answer(("body", "己之助は｜峠《とうげ》を"))
+        app.dependency_overrides[get_novel_transcriber] = lambda: ShadeTranscriber(
+            {200: right, 60: LEFT_ANSWER}
+        )
+
+        response = _ingest(client, "png", "a.png", characters=["巳之助"])
+
+        assert response.status_code == 200
+        paragraph = response.json()["chapters"][0]["paragraphs"][0]
+        assert paragraph["text"] == "巳之助は峠を越えた。"
 
     def test_txt_does_not_count(self, client: TestClient) -> None:
         assert [_ingest(client, "txt", "a.txt").status_code for _ in range(5)] == [200] * 5

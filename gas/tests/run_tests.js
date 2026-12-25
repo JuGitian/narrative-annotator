@@ -1768,21 +1768,27 @@ test('伝播: 別の話の同じシーン番号には波及しない（group で
 // ---- 小説: 画像・PDF の取り込み（NovelLogic.gs） ----
 
 test('小説の取り込み: 拡張子で形式を見分ける', () => {
-  assert.deepStrictEqual(['a.txt', 'b.PDF', 'c.png', 'd.jpeg', 'e.webp', 'f.paragraphs.json', 'g.docx']
-    .map((name) => context.novelSourceKind(name)), ['txt', 'pdf', 'image', 'image', 'image', '', '']);
+  assert.deepStrictEqual(['a.txt', 'b.PDF', 'c.png', 'd.jpeg', 'e.webp', 'f.paragraphs.json', 'g.docx', 'h.EPUB']
+    .map((name) => context.novelSourceKind(name)), ['txt', 'pdf', 'image', 'image', 'image', '', '', 'epub']);
+});
+
+test('小説の取り込み: 文字起こし（AI）を使うのは PDF と画像だけ', () => {
+  assert.deepStrictEqual(['txt', 'epub', 'pdf', 'image'].map((kind) => context.novelNeedsTranscription(kind)),
+    [false, false, true, true]);
 });
 
 test('小説の取り込み: 選択肢は TXT・PDF は1つずつ、画像はまとめて1つ（名前の順）', () => {
   const choices = norm(context.novelIngestChoices([
     { id: '1', name: 'b.png' }, { id: '2', name: 'melos.txt' }, { id: '3', name: 'a.png' },
-    { id: '4', name: 'melos.pdf' }, { id: '5', name: 'melos.paragraphs.json' }
+    { id: '4', name: 'melos.pdf' }, { id: '5', name: 'melos.paragraphs.json' }, { id: '6', name: 'melos.epub' }
   ]));
   assert.deepStrictEqual(choices.map((c) => [c.kind, c.volume, c.files.map((f) => f.name)]), [
     ['txt', 'melos', ['melos.txt']],
+    ['epub', 'melos', ['melos.epub']],
     ['pdf', 'melos', ['melos.pdf']],
     ['image', '画像', ['a.png', 'b.png']]
   ]);
-  assert.ok(choices[2].label.includes('2 枚'));
+  assert.ok(choices[3].label.includes('2 枚'));
 });
 
 test('小説の取り込み: PDF は決まったページ数ずつに分ける（最後は端数）', () => {

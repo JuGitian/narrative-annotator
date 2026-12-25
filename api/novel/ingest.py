@@ -1,7 +1,7 @@
 """小説のファイルを、形式に応じて段落の形にする。
 
-形式は拡張子で決める。ここでは TXT（青空文庫の形）だけを読む。画像と PDF は AI を
-呼ぶため transcribe.py に分けた。EPUB は docs/NOVEL_DESIGN.md §1 の順に足す（JUL-604）。
+形式は拡張子で決める。ここでは TXT（青空文庫の形）と EPUB を読む。画像と PDF は AI を
+呼ぶため transcribe.py に分けた。EPUB は青空文庫の形に直してから同じ段落化を通す（epub.py）。
 URL からの取り込みは作らない（同 §1）。
 """
 
@@ -9,12 +9,13 @@ from dataclasses import asdict
 from pathlib import PurePosixPath
 
 from api.novel.aozora import NovelDocument, decode_text, parse_aozora
+from api.novel.epub import EpubError, epub_to_aozora
 
-SUPPORTED_SUFFIXES = (".txt",)
+SUPPORTED_SUFFIXES = (".txt", ".epub")
 
 
 class UnsupportedNovelFormat(ValueError):
-    """まだ読めない形式のファイル。"""
+    """まだ読めない形式か、その形式として読めないファイル。"""
 
 
 def ingest_bytes(data: bytes, filename: str) -> NovelDocument:
@@ -33,10 +34,15 @@ def ingest_bytes(data: bytes, filename: str) -> NovelDocument:
     suffix = PurePosixPath(filename).suffix.lower()
     if suffix == ".txt":
         return parse_aozora(decode_text(data))
+    if suffix == ".epub":
+        try:
+            return parse_aozora(epub_to_aozora(data, PurePosixPath(filename).stem))
+        except EpubError as error:
+            raise UnsupportedNovelFormat(str(error)) from None
     raise UnsupportedNovelFormat(
         f"この形式（{suffix or '拡張子なし'}）の小説はまだ読めません。"
         f"読める形式: {', '.join(SUPPORTED_SUFFIXES)}"
-        "（画像・PDF は文字起こしで読みます。EPUB は対応を進めています）"
+        "（画像・PDF は文字起こしで読みます）"
     )
 
 

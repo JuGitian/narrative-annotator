@@ -218,11 +218,12 @@ var IMAGE_VOLUME_NAME = '画像';
 /**
  * ファイル名から、取り込める形式を返す。
  * @param {string} filename ファイル名
- * @return {string} 'txt' / 'pdf' / 'image'。取り込めなければ空文字
+ * @return {string} 'txt' / 'epub' / 'pdf' / 'image'。取り込めなければ空文字
  */
 function novelSourceKind(filename) {
   var name = String(filename || '').toLowerCase();
   if (/\.txt$/.test(name)) return 'txt';
+  if (/\.epub$/.test(name)) return 'epub';
   if (/\.pdf$/.test(name)) return 'pdf';
   if (/\.(png|jpe?g|webp)$/.test(name)) return 'image';
   return '';
@@ -231,7 +232,7 @@ function novelSourceKind(filename) {
 /**
  * 元データフォルダのファイルから、取り込みの選択肢を作る。
  *
- * TXT と PDF は1ファイルを1巻とする。画像は名前の順に並べて、まとめて
+ * TXT・EPUB・PDF は1ファイルを1巻とする。画像は名前の順に並べて、まとめて
  * 1巻とする（ページごとに1枚、見開きは1枚で2ページ）。
  *
  * @param {Array<{id: string, name: string}>} files フォルダのファイル
@@ -241,7 +242,7 @@ function novelSourceKind(filename) {
 function novelIngestChoices(files) {
   var sorted = files.slice().sort(function (a, b) { return a.name < b.name ? -1 : 1; });
   var choices = [];
-  ['txt', 'pdf'].forEach(function (kind) {
+  ['txt', 'epub', 'pdf'].forEach(function (kind) {
     sorted.forEach(function (file) {
       if (novelSourceKind(file.name) !== kind) return;
       choices.push({
@@ -325,4 +326,32 @@ function mergeNovelDocs(docs) {
     paragraph_count: chapters.reduce(function (sum, c) { return sum + c.paragraphs.length; }, 0),
     chapters: chapters
   };
+}
+
+/**
+ * /novel/ingest に送る中身。名簿があれば characters に入れる。
+ *
+ * 途中の記録に残す単位（unit）は変えない。続きから進めるときに、そのときの名簿を送るため。
+ *
+ * @param {{drive_file_id: string, filename: string, page_range: (Array<number>|undefined)}} unit 取り込みの1回分
+ * @param {Array<string>} names 登場人物の名簿（_characters_<作品>）
+ * @return {Object} 送る中身
+ */
+function novelIngestPayload(unit, names) {
+  if (!names || names.length === 0) return unit;
+  var payload = {};
+  Object.keys(unit).forEach(function (key) { payload[key] = unit[key]; });
+  payload.characters = names.slice();
+  return payload;
+}
+
+/**
+ * 文字起こし（画像を見る AI。1ページ約 0.3 円）で読む形式か。TXT と EPUB は文字を
+ * そのまま読むので AI を呼ばない。
+ *
+ * @param {string} kind novelSourceKind の値
+ * @return {boolean} PDF・画像なら true
+ */
+function novelNeedsTranscription(kind) {
+  return kind === 'pdf' || kind === 'image';
 }

@@ -1854,6 +1854,44 @@ function pdfIngest(payload) {
   };
 }
 
+test('小説の取り込み（PDF）: 文字の層で読めたら1回で終わり、文字起こしの注意を出さない', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = (payload) => Object.assign(pdfIngest(payload), { source_pages: null, method: 'text_layer' });
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.strictEqual(context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).length, 1);
+  const done = JSON.stringify(context.__alerts[context.__alerts.length - 1]);
+  assert.ok(done.includes('取り込みました'), done);
+  assert.ok(!done.includes('文字起こしの結果です'), done);
+});
+
+test('小説の取り込み（PDF）: 文字起こしで読んだら注意を出す', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = (payload) => Object.assign(pdfIngest(payload), { method: 'transcription' });
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(JSON.stringify(context.__alerts[context.__alerts.length - 1]).includes('文字起こしの結果です'));
+});
+
+test('小説の取り込み（PDF）: 名簿があれば毎回送り、TXT では送らない', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__sheets['_characters_' + NOVEL] = makeSheet('_characters_' + NOVEL, 1, [['巳之助'], ['']]);
+  context.__ingestFor = pdfIngest;
+
+  vm.runInContext('ingestNovel()', context);
+
+  const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.characters);
+  assert.deepStrictEqual(sent, [['巳之助'], ['巳之助'], ['巳之助']]);
+  // 途中の記録（続きから進めるための単位）には名簿を入れない
+  const txt = novelContext();
+  txt.__sheets['_characters_' + NOVEL] = makeSheet('_characters_' + NOVEL, 1, [['巳之助']]);
+  vm.runInContext('ingestNovel()', txt);
+  const ingest = txt.__calls.find((c) => c.url.endsWith('/novel/ingest'));
+  assert.deepStrictEqual(ingest.payload, { drive_file_id: 'txt-1', filename: 'hashire_merosu.txt' });
+});
+
 test('小説の取り込み（PDF）: 8 ページずつ分けて起こし、1つの本文にまとめる', () => {
   const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
   context.__ingestFor = pdfIngest;

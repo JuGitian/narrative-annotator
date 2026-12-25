@@ -25,7 +25,9 @@ from api.structure import PageInfo, build_chapters, cross_check_with_toc
 from api.detector import PanelDetector
 from api.drive_io import download_drive_file, upload_png_to_drive
 from api.llm_quota import DailyCallLimiter, LlmQuotaExceededError, limit_from_env
+from api.novel.aozora import parse_aozora
 from api.novel.ingest import UnsupportedNovelFormat, document_to_dict, ingest_bytes
+from api.novel.pdf_text import pdf_text_to_aozora
 from api.novel.transcribe import (
     TranscriptionError,
     load_page_images,
@@ -767,6 +769,8 @@ class NovelIngestRequest(BaseModel):
     filename: str = Field(min_length=1)
     # PDF の（開始, 終了）ページ。両端を含み、1 から数える
     page_range: tuple[int, int] | None = None
+    # 登場人物の名簿（_characters_<作品>）。画像・PDF で、似た字を取り違えた名前を寄せる
+    characters: list[str] = Field(default_factory=list)
 
 
 @app.post("/novel/ingest", dependencies=[Depends(require_api_key)])
@@ -778,11 +782,19 @@ def novel_ingest(
 ) -> dict:
     """利用者が Drive に置いた小説のファイルを、章と段落に分けて返す。
 
-    TXT では AI を呼ばない（費用はかからない）。画像・PDF はページごとに1回
-    AI を呼び、その回数を1日の上限に数える。URL からの取り込みはしない
+    TXT・EPUB と、文字の層のある横書きの PDF では AI を呼ばない（費用はかからない）。
+    画像と、それ以外の PDF はページごとに1回 AI を呼び、その回数を1日の上限に数える。
+    応答の method は text（TXT・EPUB）・text_layer（PDF の文字の層）・transcription（文字起こし）。URL からの取り込みはしない
     （docs/NOVEL_DESIGN.md §1）。保存と、シートへの書き込みは GAS が行う。
     """
     data = download_pdf_or_404(drive_download, request.drive_file_id)
+    title = PurePosixPath(request.filename).stem
+    if PurePosixPath(request.filename).suffix.lower() == ".pdf":
+        # 文字の層があれば AI を呼ばずに全ページを読む（費用なし・上限に数えない）。
+        # 1回で全ページを返すので、source_pages は返さない（GAS は残りの範囲を足さない）
+        text = pdf_text_to_aozora(data, title)
+        if text is not None:
+            return {**document_to_dict(parse_aozora(text)), "source_pages": None, "method": "text_layer"}
     if needs_transcription(request.filename):
         try:
             images = load_page_images(data, request.filename, request.page_range)
@@ -791,16 +803,20 @@ def novel_ingest(
         for _ in images:
             require_llm_quota(limiter)
         try:
-            doc = transcribe_document(images, PurePosixPath(request.filename).stem, transcriber)
+            doc = transcribe_document(images, title, transcriber, request.characters)
         except TranscriptionError as error:
             raise HTTPException(status_code=502, detail=str(error)) from None
         # PDF は GAS が page_range で分けて呼ぶので、全ページ数を返す
-        return {**document_to_dict(doc), "source_pages": _pdf_page_count(data, request.filename)}
+        return {
+            **document_to_dict(doc),
+            "source_pages": _pdf_page_count(data, request.filename),
+            "method": "transcription",
+        }
     try:
         doc = ingest_bytes(data, request.filename)
     except UnsupportedNovelFormat as error:
         raise HTTPException(status_code=415, detail=str(error)) from None
-    return {**document_to_dict(doc), "source_pages": None}
+    return {**document_to_dict(doc), "source_pages": None, "method": "text"}
 
 
 def _pdf_page_count(data: bytes, filename: str) -> int | None:
