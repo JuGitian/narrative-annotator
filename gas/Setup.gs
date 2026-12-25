@@ -106,7 +106,7 @@ function setupSheets() {
       : '分析対象がまだ登録されていません。\n' +
         'メニュー「分析対象 → 追加」で登録すると、その作品の\n' +
         'panels / pages / chapters / _characters シートが作られます。\n') +
-    '共通のシートは works / _categories / _emotions / _meta です。\n' +
+    '共通のシートは works / _categories / _category_notes / _emotions / _meta です。\n' +
     (report ? '\n■ 移行\n' + report + '\n' : '') +
     '\n■ 確認\n' + describeMigrationCheck_() + '\n' +
     '\n次の手順で進めます。\n' +

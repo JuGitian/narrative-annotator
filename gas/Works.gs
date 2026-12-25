@@ -531,13 +531,13 @@ function deleteWork() {
     return;
   }
 
-  var counts = countWorkRows_(name);
+  var rowLabels = describeWorkRows_(countWorkRows_(name), isNovelWork(findWork_(name)));
   var answer = ui.alert(
     '削除してよいですか',
     name + ' のデータを削除します。\n\n' +
-    '・コマ: ' + counts.panels + ' 行\n' +
-    '・ページ: ' + counts.pages + ' 行\n' +
-    '・話構成: ' + counts.chapters + ' 行\n\n' +
+    rowLabels.map(function (row) {
+      return '・' + row.label + ': ' + row.count + ' 行\n';
+    }).join('') + '\n' +
     'Drive のフォルダとファイルは消しません（元データを失わないため）。\n' +
     'この操作は取り消せません。',
     ui.ButtonSet.OK_CANCEL
@@ -551,7 +551,7 @@ function deleteWork() {
   clearViewerCache();
 
   SpreadsheetApp.getActiveSpreadsheet().toast(
-    name + ' を削除しました（コマ ' + counts.panels + ' 行）。' +
+    name + ' を削除しました（' + rowLabels[0].label + ' ' + rowLabels[0].count + ' 行）。' +
     'Drive のフォルダは残しています。', '分析対象', 20
   );
 }
@@ -559,15 +559,41 @@ function deleteWork() {
 /**
  * 作品のシートの行数を数える。
  * @param {string} name 作品名
- * @return {{panels: number, pages: number, chapters: number}} 行数
+ * @return {{panels: number, pages: number, chapters: number,
+ *     paragraphs: number}} 行数
  * @private
  */
 function countWorkRows_(name) {
   return {
     panels: workSheetRowCount_('panels', name),
     pages: workSheetRowCount_('pages', name),
-    chapters: workSheetRowCount_('chapters', name)
+    chapters: workSheetRowCount_('chapters', name),
+    paragraphs: workSheetRowCount_('paragraphs', name)
   };
+}
+
+/**
+ * 削除の確認に出す行数を、作品の種類に合わせて選ぶ。
+ *
+ * 漫画はコマ・ページ・話構成、小説は段落を出す。種類に合わない行も、
+ * 残っていれば一緒に消えるので出す（黙って消さない）。
+ *
+ * @param {{panels: number, pages: number, chapters: number,
+ *     paragraphs: number}} counts countWorkRows_ の結果
+ * @param {boolean} novel 小説の作品か
+ * @return {Array<{label: string, count: number}>} 出す行数（主なものが先頭）
+ * @private
+ */
+function describeWorkRows_(counts, novel) {
+  var manga = [
+    { label: 'コマ', count: counts.panels },
+    { label: 'ページ', count: counts.pages },
+    { label: '話構成', count: counts.chapters }
+  ];
+  var paragraphs = [{ label: '段落', count: counts.paragraphs }];
+  var others = (novel ? manga : paragraphs)
+    .filter(function (row) { return row.count > 0; });
+  return (novel ? paragraphs : manga).concat(others);
 }
 
 /**

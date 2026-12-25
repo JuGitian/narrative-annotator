@@ -292,7 +292,9 @@ function finishAnnotation_(progress) {
   var summary = progress.title + ' のアノテーション完了（' +
     progress.sceneCount + 'シーン）' + elapsedLabel_(progress.startedAt);
   SpreadsheetApp.getActiveSpreadsheet().toast(
-    summary + '\n低確信のシーンから確認してください。', 'AI分析 完了', 30
+    // AI の確信度はシートに書かない（conf はコマ検出のもの）ので、案内に使わない
+    summary + '\nコマのシートで値を確かめて直してください。' +
+    '直した所は「AI と人の値を比べる」で一覧にできます。', 'AI分析 完了', 30
   );
   writeProcessStatus_('AI分析完了 … ' + summary);
 }

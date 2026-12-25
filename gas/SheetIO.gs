@@ -437,7 +437,8 @@ function storePageImages(entries, work, volume) {
 function getViewerBootstrap(work) {
   var name = resolveWork_(work);
   var sheet = existingWorkSheet_('pages', work);
-  if (!sheet || sheet.getLastRow() < 2) return { work: name, pages: [] };
+  var credit = workCreditText(findWork_(name));
+  if (!sheet || sheet.getLastRow() < 2) return { work: name, credit: credit, pages: [] };
 
   var values = sheet
     .getRange(2, 1, sheet.getLastRow() - 1, PAGES_COLUMN_COUNT)
@@ -472,7 +473,7 @@ function getViewerBootstrap(work) {
   });
   // 構造読み取りは全ページ分の行を作るので、表紙・目次や、まだコマ検出が
   // 届いていないページが混ざる。選んでも画像もコマも出ないため外す
-  return { work: name, pages: pagesWithPanels(pages, index.hasPanels) };
+  return { work: name, credit: credit, pages: pagesWithPanels(pages, index.hasPanels) };
 }
 
 /**
@@ -565,14 +566,22 @@ function readViewerData_(work, volume, page) {
   }
 
   var panels = [];
+  var sceneRows = [];
   if (panelsSheet && panelsSheet.getLastRow() >= 2) {
     var values = panelsSheet
       .getRange(2, 1, panelsSheet.getLastRow() - 1, PANELS_COLUMN_COUNT)
       .getValues();
     values.forEach(function (row) {
-      if (Number(row[PANELS_COL.PAGE - 1]) !== page) return;
       if (!samePanelScope_(row, work, volume)) return;
       if (row[PANELS_COL.DELETED - 1] === true) return;
+      // シーンの始まりの番号は、前のページのコマも見て決める
+      sceneRows.push({
+        page: Number(row[PANELS_COL.PAGE - 1]),
+        title: String(row[PANELS_COL.TITLE - 1] || ''),
+        scene: row[PANELS_COL.SCENE - 1],
+        order: Number(row[PANELS_COL.ORDER - 1]) || 0
+      });
+      if (Number(row[PANELS_COL.PAGE - 1]) !== page) return;
 
       var bbox = parseBbox(row[PANELS_COL.BBOX_FINAL - 1]) ||
         parseBbox(row[PANELS_COL.BBOX_AI - 1]);
@@ -591,6 +600,7 @@ function readViewerData_(work, volume, page) {
   }
 
   pageInfo.panels = panels;
+  pageInfo.startScene = viewerStartScene(sceneRows, page);
   return pageInfo;
 }
 

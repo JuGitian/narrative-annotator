@@ -131,6 +131,7 @@
       flex: 0 0 auto; padding: 6px 12px; background: #1e1e1e;
       color: #bbb; font-size: 12px; text-align: center;
       position: relative;
+      min-height: 26px;   /* 出典が空でも、つまみの置き場を残す */
     }
 
     /* ダイアログ自体のリサイズ用のつまみ。
@@ -194,7 +195,7 @@
       <svg id="overlay" xmlns="http://www.w3.org/2000/svg"></svg>
     </div>
   </div>
-  <div id="footer">ブラックジャックによろしく　佐藤秀峰（出典: 電書バト https://densho810.com/free/）<div
+  <div id="footer"><span id="credit"></span><div
     id="resizeGrip" title="ドラッグでビューワーの大きさを変更（次回も維持されます）"></div></div>
 
   <?!= include('editgeom'); ?>
@@ -290,6 +291,8 @@
     serverCall('getViewerBootstrap').then(function (bootstrap) {
       state.pageList = bootstrap.pages;
       state.work = bootstrap.work || '';
+      // 出典は works の著作者名と出典URL から作る（無い作品では空）
+      document.getElementById('credit').textContent = bootstrap.credit || '';
       if (state.pageList.length === 0) {
         setStatus(
           (state.work ? state.work + ' の' : '') +
@@ -766,15 +769,13 @@
         : [];
       if (state.data) {
         // シーンは既存の割当を初期値として引き継ぐ
-        var maxScene = 0;
         state.data.panels.forEach(function (panel) {
           if (panel.scene !== '') {
             state.sceneAssign[panel.panelId] = panel.scene;
-            var numeric = parseInt(panel.scene, 10);
-            if (!isNaN(numeric)) maxScene = Math.max(maxScene, numeric);
           }
         });
-        state.currentScene = maxScene > 0 ? maxScene : 1;
+        // 始まりの番号は前のページも見て決めるので、サーバーで計算してある
+        state.currentScene = state.data.startScene || 1;
       }
       updateModeControls();
     }

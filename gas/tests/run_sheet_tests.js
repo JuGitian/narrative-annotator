@@ -204,6 +204,8 @@ function makeContext(shape) {
   const sheets = {};
   // 表示した警告を記録する（止めたかどうか・何を案内したかを確かめる）
   const alerts = [];
+  // 右下に出した通知（本文と題）
+  const toasts = [];
   const menus = [];
   // 表示したダイアログ（題と中身）
   const dialogs = [];
@@ -228,7 +230,7 @@ function makeContext(shape) {
         // 種類ごとに列数が違うので、名前から決める
         insertSheet: (name) => (sheets[name] = makeSheet(name, widthForName(name), [])),
         deleteSheet: (sheet) => { delete sheets[sheet.getName()]; },
-        toast: () => {}
+        toast: (...args) => { toasts.push(args.join('\n')); }
       }),
       newDataValidation: () => {
         const rule = { values: null };
@@ -360,6 +362,7 @@ function makeContext(shape) {
 
   context.__sheets = sheets;
   context.__alerts = alerts;
+  context.__toasts = toasts;
   context.__menus = menus;
   context.__dialogs = dialogs;
   context.__allMenus = allMenus;
@@ -1562,6 +1565,9 @@ function fakeAnnotateText(payload) {
 function novelContext(options) {
   const opts = options || {};
   const context = defaultContext();
+  // 分析は _categories が空だと始める前に止まるので、体系を用意しておく
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ', ''], [['甲', '衝突', '口論', '']]);
   const worksCol = vm.runInContext('WORKS_COL', context);
   const worksCount = vm.runInContext('WORKS_HEADERS.length', context);
   const row = new Array(worksCount).fill('');
@@ -1792,6 +1798,18 @@ test('小説の分析: 章ごとに送り、シーン・分類・感情・話者
   // AI が読み取った人物は名簿に足す（2回目には名簿として送る）
   assert.deepStrictEqual(sent[1].payload.characters, ['メロス', '王']);
   assert.ok(context.__alerts.some((a) => a.includes('分析しました')));
+});
+
+test('小説の分析: _categories が空なら、API を呼ばずに止めて案内する（漫画と同じ）', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext('readTaxonomy_ = function () { return { version: "x", categories: [] }; };', context);
+  const before = context.__calls.length;
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, before);
+  assert.match(context.__alerts[context.__alerts.length - 1], /_categories/);
 });
 
 test('小説の分析: もう一度実行すると、済んだ段落は送らない', () => {
@@ -2949,6 +2967,215 @@ test('AI と人の比較: 比較のシートは、作品を消すと消え、頒
   const context = correctedNovelContext();
   vm.runInContext(`compareAiWithSheet(); removeWorkRows_(${JSON.stringify(NOVEL)});`, context);
   assert.strictEqual(compareSheet(context, NOVEL), undefined);
+});
+
+// ---- 漫画のビューワー: 出典とシーンの始まりの番号 ----------------------
+
+const VIEWER_HTML = fs.readFileSync(path.join(GAS_DIR, 'viewer.html'), 'utf8');
+
+/** viewer.html の中の関数を1つ取り出す（画面の土台が無くても、その関数だけを動かすため）。 */
+function viewerFunction(name) {
+  const found = VIEWER_HTML.match(new RegExp('\\n    function ' + name + '\\([\\s\\S]*?\\n    }\\n'));
+  assert.ok(found, 'viewer.html に ' + name + ' がある');
+  return found[0];
+}
+
+/** works の1行目（漫画の作品）の著作者名と出典URL を書く。 */
+function setCredit(context, author, url) {
+  const col = vm.runInContext('WORKS_COL', context);
+  const row = context.__sheets.works.rows[0];
+  row[col.AUTHOR - 1] = author;
+  row[col.SOURCE_URL - 1] = url;
+}
+
+test('ビューワーの出典: works の著作者名と出典URL を、画面を開くときに渡す', () => {
+  const context = defaultContext();
+  setCredit(context, '作者甲', 'https://example.com/a');
+  assert.strictEqual(vm.runInContext('getViewerBootstrap(null).credit', context),
+    WORK + '　作者甲（出典: https://example.com/a）');
+});
+
+test('ビューワーの出典: works に出典が無ければ既定の出典（無い作品では空）、ページが無くても出典は渡す', () => {
+  const context = defaultContext();
+  // 試験の作品は既定の出典のある作品なので、works が空でも出典が出る（列の移行前のシートと同じ）
+  assert.match(vm.runInContext('getViewerBootstrap(null).credit', context), /佐藤秀峰/);
+  setCredit(context, '作者甲', '');
+  context.__sheet('pages').rows.length = 0;
+  assert.strictEqual(vm.runInContext('getViewerBootstrap(null).credit', context), WORK + '　作者甲');
+});
+
+test('ビューワーの出典: 画面に特定の作品の出典を書き込まない', () => {
+  ['ブラックジャック', '佐藤秀峰', 'densho810'].forEach((word) => {
+    assert.ok(!VIEWER_HTML.includes(word), word + ' が viewer.html に残っている');
+  });
+  assert.ok(VIEWER_HTML.includes('id="credit"'), '出典の欄がある');
+  assert.ok(/getElementById\('credit'\)\.textContent = bootstrap\.credit/.test(VIEWER_HTML),
+    '受け取った出典を欄に入れる');
+});
+
+test('ビューワーのシーン: シーンの無いページは、同じ話の前のページの番号から始まる', () => {
+  const context = makeContext({ panelPages: [4, 5, 6], allPages: [4, 5, 6] });
+  const col = vm.runInContext('PANELS_COL', context);
+  const rows = context.__sheet('panels').rows;
+  rows.forEach((row, i) => {
+    if (row[col.PAGE - 1] === 4) row[col.SCENE - 1] = i < 2 ? 1 : 2;
+    if (row[col.PAGE - 1] === 6) row[col.TITLE - 1] = '第2話';
+  });
+  // 論理削除したコマの古い番号は数えない
+  rows[4][col.SCENE - 1] = 9;
+  rows[4][col.DELETED - 1] = true;
+  const start = (page) => vm.runInContext(
+    'getViewerData(' + JSON.stringify(WORK) + ', ' + JSON.stringify(VOLUME) + ', ' + page + ').startScene', context);
+
+  assert.strictEqual(start(4), 2);
+  assert.strictEqual(start(5), 2, '前のページの続き');
+  assert.strictEqual(start(6), 1, '次の話の最初のページ');
+});
+
+test('ビューワーのシーン: 別の巻の同じ題の話の番号は引き継がない', () => {
+  const context = makeContext({ panelPages: [4, 5], allPages: [4, 5] });
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__sheet('panels').rows.forEach((row) => {
+    if (row[col.PAGE - 1] !== 4) return;
+    row[col.VOLUME - 1] = '2巻';
+    row[col.SCENE - 1] = 8;
+  });
+  assert.strictEqual(vm.runInContext(
+    'getViewerData(' + JSON.stringify(WORK) + ', ' + JSON.stringify(VOLUME) + ', 5).startScene', context), 1);
+});
+
+test('ビューワーのシーン: 画面の作業状態は、受け取った番号から始まる', () => {
+  const sandbox = vm.createContext({
+    state: { data: { startScene: 5, panels: [{ panelId: 'a', bbox: [0, 0, 1, 1], koma: 1, scene: '' }] } },
+    updateModeControls: () => {}
+  });
+  vm.runInContext(viewerFunction('resetModeState') + '; resetModeState();', sandbox);
+  assert.strictEqual(sandbox.state.currentScene, 5);
+  assert.strictEqual(JSON.stringify(sandbox.state.sceneAssign), '{}', '割り当ては勝手に入れない');
+});
+
+// ---- 小説の作品での案内と、文面の誤り --------------------------------
+
+/** works から漫画の作品を外し、小説だけを登録した状態にする。 */
+function novelOnlyContext() {
+  const context = novelContext();
+  context.__sheets.works.rows.splice(0, 1);
+  ['panels', 'pages', 'chapters', '_characters'].forEach((kind) => {
+    delete context.__sheets[kind + '_' + WORK];
+  });
+  vm.runInContext('resetWorkSuffixCache_()', context);
+  return context;
+}
+
+test('AI分析の完了の通知: シートに無い「確信度」で案内せず、使えるメニューを案内する', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.analyze('第1話');
+
+  const done = walk.context.__toasts.filter((text) => text.includes('AI分析 完了'));
+  assert.strictEqual(done.length, 1);
+  assert.ok(!done[0].includes('確信'), done[0]);
+  // 案内したメニューが、名前のとおりにある
+  assert.ok(done[0].includes('AI と人の値を比べる'), done[0]);
+  vm.runInContext('onOpen()', walk.context);
+  const top = walk.context.__menus.find((menu) => menu.title === 'コマ注釈');
+  assert.ok(top.items.some((item) => item.label === 'AI と人の値を比べる'));
+});
+
+test('整える: 小説の作品では案内して止め、コマとページの空のシートを作らない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const before = Object.keys(context.__sheets).sort();
+  context.__alerts.length = 0;
+
+  vm.runInContext('tidyData()', context);
+
+  assert.deepStrictEqual(Object.keys(context.__sheets).sort(), before, 'シートが増えない');
+  assert.strictEqual(context.__alerts.length, 1);
+  assert.ok(context.__alerts[0].includes(NOVEL) && context.__alerts[0].includes('小説'), context.__alerts[0]);
+});
+
+test('データの状況: 小説だけのときは段落の数と分析済みの数を出し、コマ検出を勧めない', () => {
+  const context = novelOnlyContext();
+  vm.runInContext('ingestNovel()', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  rows[0][col.SCENE - 1] = 1;
+  rows[1][col.SCENE - 1] = 1;
+  // 論理削除した段落は、分析済みにも残りにも数えない
+  rows[3][col.SCENE - 1] = 2;
+  rows[3][col.DELETED - 1] = true;
+
+  const report = vm.runInContext('buildDataDiagnosis()', context);
+
+  assert.ok(!report.includes('コマ検出'), report);
+  assert.ok(report.includes(NOVEL + ' / hashire_merosu: 3段落 / 分析済み 2 / 論理削除 1'), report);
+  assert.ok(report.includes('まだ分析していない段落が 1'), report);
+});
+
+test('データの状況: まだ取り込んでいない小説では、小説の取り込みを案内する', () => {
+  const report = vm.runInContext('buildDataDiagnosis()', novelOnlyContext());
+  assert.ok(report.includes('小説を取り込む'), report);
+  assert.ok(!report.includes('コマ検出'), report);
+});
+
+test('データの状況: 小説が作業対象でも、漫画の作品名や巻数の食い違いとは言わない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const report = vm.runInContext('buildDataDiagnosis()', context);
+  assert.ok(report.includes('■ panels（コマ）'), '漫画の数も出す');
+  assert.ok(report.includes(NOVEL + ' / hashire_merosu: 4段落'), report);
+  assert.ok(!report.includes('食い違って'), report);
+});
+
+test('データの状況: 漫画だけのときは今までどおりで、段落の欄は出さない', () => {
+  const context = defaultContext();
+  const report = vm.runInContext('buildDataDiagnosis()', context);
+  assert.ok(report.includes('■ panels（コマ）') && report.includes('■ ビューワーに出るページ'));
+  assert.ok(!report.includes('段落'), report);
+  context.__sheet('panels').rows.length = 0;
+  assert.ok(vm.runInContext('buildDataDiagnosis()', context).includes('「コマ検出を実行」が必要です'));
+});
+
+test('作品の削除: 小説では、確認の画面と終わりの通知に段落の行数を出す', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  context.__alerts.length = 0;
+  context.__promptAnswers.push(NOVEL);
+
+  vm.runInContext('deleteWork()', context);
+
+  assert.ok(context.__alerts[0].includes('・段落: 4 行'), context.__alerts[0]);
+  assert.ok(!context.__alerts[0].includes('コマ: 0 行'), context.__alerts[0]);
+  assert.ok(context.__toasts[context.__toasts.length - 1].includes('段落 4 行'));
+  assert.ok(!context.__novelSheet(), '段落のシートは消える');
+});
+
+test('作品の削除: 漫画の確認の画面は、コマ・ページ・話構成の行数を出す', () => {
+  const context = makeContext({ panelPages: [4, 5], allPages: [4, 5] });
+  context.__promptAnswers.push(WORK);
+  context.__alertAnswers.push('CANCEL');
+
+  vm.runInContext('deleteWork()', context);
+
+  ['・コマ: 10 行', '・ページ: 2 行', '・話構成: 0 行'].forEach((line) => {
+    assert.ok(context.__alerts[0].includes(line), context.__alerts[0]);
+  });
+  assert.ok(!context.__alerts[0].includes('段落'));
+  assert.ok(context.__sheet('panels'), '取り消せば残る');
+});
+
+test('初期セットアップ: 完了の画面に、作った共通のシートを全部並べる', () => {
+  const context = defaultContext();
+  const before = Object.keys(context.__sheets);
+  vm.runInContext('setupSheets()', context);
+  const done = context.__alerts.find((text) => text.includes('セットアップ完了'));
+  const line = done.split('\n').find((text) => text.includes('共通のシートは'));
+  const created = Object.keys(context.__sheets).filter((name) => !before.includes(name));
+  assert.ok(created.includes('_category_notes'), '前提: _category_notes ができる');
+  created.concat('works').forEach((name) => {
+    assert.ok(line.includes(name), name + ' が一覧に無い: ' + line);
+  });
 });
 
 let failed = 0;

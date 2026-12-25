@@ -21,6 +21,13 @@
 function tidyData() {
   if (stopIfNotMigrated_()) return;
   var ui = SpreadsheetApp.getUi();
+  // 小説にはコマもページも無い。調べるだけで空のシートができるので、先に止める
+  if (isNovelWork(findWork_(getActiveWork()))) {
+    ui.alert('「' + getActiveWork() + '」は小説の作品です。\n' +
+      '「データを整える」は漫画の作品だけで使います。\n' +
+      '漫画を整えるときは「分析対象」→「切り替える」で選んでください。');
+    return;
+  }
   var plan = surveyTidy_();
   if (!plan) {
     ui.alert('シートがありません。先に「初期セットアップ」を実行してください');

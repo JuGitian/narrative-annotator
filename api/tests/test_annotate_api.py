@@ -293,3 +293,15 @@ class TestModelPerWork:
 
         assert response.status_code == 400
         assert client.fake.models == []  # type: ignore[attr-defined]
+
+
+class TestBrokenTaxonomyOnAnnotate:
+    """漫画の分析でも、壊れた体系は AI と PDF の取得の前に原因つきの 400 にする。"""
+
+    def test_empty_categories_is_400_before_download(self, client: TestClient) -> None:
+        response = client.post("/annotate", json=_payload(taxonomy={"version": "x", "categories": []}),
+                               headers={"X-Api-Key": TEST_API_KEY})
+
+        assert response.status_code == 400
+        assert "_categories" in response.json()["detail"]
+        assert client.fake.models == []  # type: ignore[attr-defined]

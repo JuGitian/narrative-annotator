@@ -565,7 +565,7 @@ def annotate(
     シートの行と1対1を保つ。
     """
     model = _vision_model_or_400(request.model)
-    taxonomy = Taxonomy.from_dict(request.taxonomy)
+    taxonomy = _taxonomy_or_400(request.taxonomy)
     emotions = EmotionTaxonomy.from_dict(request.emotions)
     pdf_bytes = download_pdf_or_404(drive_download, request.drive_file_id)
 
@@ -826,6 +826,23 @@ def novel_ingest(
     return {**document_to_dict(doc), "source_pages": None, "method": "text"}
 
 
+def _taxonomy_or_400(payload: dict) -> Taxonomy:
+    """シートから渡されたカテゴリの体系を読む。壊れていれば、原因つきの 400 にする。
+
+    _categories が空・小カテゴリが重複していると、体系を作れない。500 のままでは
+    画面に「API エラー (500)」としか出ず、分析者が直す所を見つけられない。
+    """
+    try:
+        return Taxonomy.from_dict(payload)
+    except (ValueError, KeyError, TypeError) as error:
+        reason = error.args[0] if isinstance(error, ValueError) and error.args else f"読めない行があります（{error}）"
+        raise HTTPException(
+            status_code=400,
+            detail=f"カテゴリの体系（_categories シート）を読めません: {reason}。"
+                   "_categories シートの領域・中カテゴリ・小カテゴリの列を確かめてください",
+        ) from None
+
+
 def _vision_model_or_400(requested: str) -> str | None:
     """作品ごとの画像を見るモデルの指定を確かめる。空なら None（器の既定を使う）。
 
@@ -927,7 +944,7 @@ def annotate_text(
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from None
 
-    taxonomy = Taxonomy.from_dict(request.taxonomy)
+    taxonomy = _taxonomy_or_400(request.taxonomy)
     emotions = EmotionTaxonomy.from_dict(request.emotions)
     paragraphs = [paragraph.model_dump() for paragraph in request.paragraphs]
     scenes = annotator.annotate_paragraphs(

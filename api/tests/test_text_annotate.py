@@ -238,3 +238,23 @@ class TestCategoryGuidance:
         from api.annotator.text_llm import TEXT_SYSTEM_PROMPT
 
         assert "プロローグ" in TEXT_SYSTEM_PROMPT and "エピローグ" in TEXT_SYSTEM_PROMPT
+
+
+class TestBrokenTaxonomy:
+    """_categories が空・小カテゴリが重複していると、500 ではなく原因つきの 400 を返す。"""
+
+    def test_empty_categories_is_400_with_reason(self, client: TestClient, fake: FakeTextAnnotator) -> None:
+        response = _post(client, taxonomy={"version": "x", "categories": []})
+
+        assert response.status_code == 400
+        assert "_categories" in response.json()["detail"]
+
+    def test_duplicate_sub_is_400_with_reason(self, client: TestClient) -> None:
+        taxonomy = {"version": "x", "categories": [
+            {"domain": "甲", "mid": "到来", "subs": ["初出"]},
+            {"domain": "乙", "mid": "衝突", "subs": ["初出"]},
+        ]}
+        response = _post(client, taxonomy=taxonomy)
+
+        assert response.status_code == 400
+        assert "初出" in response.json()["detail"]

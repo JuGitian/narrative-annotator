@@ -2309,6 +2309,74 @@ test('AI と人の比較: 突き合わせが0件でも落ちない', () => {
   assert.deepStrictEqual(result.boundary, { precision: 0, recall: 0, f1: 0 });
 });
 
+// ---- ビューワーの下の出典（workCreditText） ----
+
+test('出典: 作品名・著作者名・出典URL を並べる', () => {
+  assert.strictEqual(
+    context.workCreditText({ name: '走る話', author: '作者甲', sourceUrl: 'https://example.com/a' }),
+    '走る話　作者甲（出典: https://example.com/a）');
+});
+
+test('出典: 片方だけ入っていれば、入っている分だけを出す', () => {
+  assert.strictEqual(
+    context.workCreditText({ name: '走る話', author: ' 作者甲 ', sourceUrl: '' }), '走る話　作者甲');
+  assert.strictEqual(
+    context.workCreditText({ name: '走る話', author: '', sourceUrl: 'https://example.com/a' }),
+    '走る話（出典: https://example.com/a）');
+});
+
+test('出典: 著作者名も出典URL も無い作品・未登録の作品では何も出さない', () => {
+  assert.strictEqual(context.workCreditText({ name: '走る話', author: '', sourceUrl: ' ' }), '');
+  assert.strictEqual(context.workCreditText(null), '');
+});
+
+// ---- シーンモードの始まりの番号（viewerStartScene） ----
+
+const sceneRow = (page, title, scene, order) => ({ page, title, scene, order: order || 1 });
+
+test('始まりのシーン: そのページにシーンがあれば、一番大きい番号', () => {
+  const rows = [sceneRow(4, '第1話', 7), sceneRow(5, '第1話', 2), sceneRow(5, '第1話', '3', 2)];
+  assert.strictEqual(context.viewerStartScene(rows, 5), 3);
+});
+
+test('始まりのシーン: シーンの無いページは、同じ話の前のページの最後の番号から', () => {
+  const rows = [
+    sceneRow(4, '第1話', 1), sceneRow(5, '第1話', 2), sceneRow(6, '第1話', ''),
+    sceneRow(7, '第1話', ''), sceneRow(8, '第1話', 9)
+  ];
+  assert.strictEqual(context.viewerStartScene(rows, 7), 2, '後ろのページの番号は見ない');
+});
+
+test('始まりのシーン: 話の最初のページは、前の話の番号を引き継がず 1 から', () => {
+  const rows = [sceneRow(4, '第1話', 5), sceneRow(5, '第2話', '')];
+  assert.strictEqual(context.viewerStartScene(rows, 5), 1);
+});
+
+test('始まりのシーン: 話の境目のページは、読み順で最初のコマの話で決める', () => {
+  const rows = [
+    sceneRow(4, '第1話', 5), sceneRow(5, '第2話', '', 2), sceneRow(5, '第1話', '', 1)
+  ];
+  assert.strictEqual(context.viewerStartScene(rows, 5), 5);
+});
+
+test('始まりのシーン: 数字でないシーンや行の無いページでも 1 を返す', () => {
+  assert.strictEqual(
+    context.viewerStartScene([sceneRow(4, '第1話', '回想'), sceneRow(5, '第1話', '')], 5), 1);
+  assert.strictEqual(context.viewerStartScene([], 5), 1);
+});
+
+
+test('出典: works に著作者名も出典URL も無いとき、配布条件の分かっている作品は既定の出典を出す（列の移行前のシートで出典が消えないように）', () => {
+  const text = context.workCreditText({ name: 'ブラックジャックによろしく', author: '', sourceUrl: '' });
+  assert.match(text, /佐藤秀峰/);
+  assert.match(text, /densho810\.com/);
+  // works に書いてあれば、そちらを使う
+  assert.strictEqual(context.workCreditText({ name: 'ブラックジャックによろしく', author: '著者X', sourceUrl: '' }),
+    'ブラックジャックによろしく　著者X');
+  // ほかの作品は、空なら出さない
+  assert.strictEqual(context.workCreditText({ name: '架空の作品', author: '', sourceUrl: '' }), '');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

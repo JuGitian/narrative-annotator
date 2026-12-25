@@ -246,6 +246,16 @@ function runTextAnnotation() {
   }
 
   var taxonomy = readTaxonomy_();
+  // 空のまま送ると API が体系を作れず、分析が1回も進まない（漫画の runAnnotation と同じ確かめ）
+  if (taxonomy.categories.length === 0) {
+    ui.alert(
+      'カテゴリ定義がありません',
+      '「_categories」シートに物語構造カテゴリを用意してください。\n' +
+      'メニュー「初期セットアップ」で雛形を作れます。',
+      ui.ButtonSet.OK
+    );
+    return;
+  }
   var emotions = readEmotions_();
   var characters = readCharacters_(work.name);
   var calls = 0;

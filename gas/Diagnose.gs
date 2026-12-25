@@ -35,6 +35,38 @@ function buildDataDiagnosis() {
     : '未設定（初回の「分析対象を追加」で自動作成されます）'));
   lines.push('');
 
+  var novels = works.filter(isNovelWork);
+  // 小説だけのときにコマやページの 0 行を並べると、コマ検出が要るように見える
+  if (novels.length < works.length || works.length === 0) {
+    mangaDiagnosisLines_(work).forEach(function (line) { lines.push(line); });
+  }
+  if (novels.length > 0) {
+    novelDiagnosisLines_(novels).forEach(function (line) { lines.push(line); });
+  }
+
+  lines.push('■ 作品ごとのシート');
+  if (works.length === 0) {
+    lines.push('  （分析対象が未登録）');
+  }
+  works.forEach(function (work) {
+    var names = WORK_SHEET_KINDS
+      .filter(function (kind) { return existingWorkSheet_(kind, work.name); })
+      .map(function (kind) { return workSheetName(kind, workSuffixFor_(work.name)); });
+    lines.push('  ' + work.name + ': ' + (names.join(' / ') || '（まだ無し）'));
+  });
+
+  return lines.join('\n');
+}
+
+/**
+ * 漫画の作品のコマ・ページ・ビューワー・話構成の数を、表示用の文にする。
+ * @param {string} work 作業対象の作品名
+ * @return {string[]} 表示用の行
+ * @private
+ */
+function mangaDiagnosisLines_(work) {
+  var lines = [];
+
   lines.push('■ panels（コマ）');
   var panels = summarizePanels_();
   lines.push('  総行数: ' + panels.total);
@@ -63,10 +95,32 @@ function buildDataDiagnosis() {
   });
   lines.push('');
 
+  // コマのビューワーは漫画だけ。小説が作業対象なら 0 ページで当たり前
+  if (!isNovelWork(findWork_(work))) {
+    viewerDiagnosisLines_(work, panels.total)
+      .forEach(function (line) { lines.push(line); });
+  }
+
+  lines.push('■ chapters（話構成）: ' +
+    collectWorkSheetRows_('chapters', CHAPTERS_HEADERS.length).length + '行');
+  lines.push('');
+  return lines;
+}
+
+/**
+ * コマのビューワーに出るページの数と、先頭ページの中身を、表示用の文にする。
+ * @param {string} work 作業対象の作品名
+ * @param {number} panelTotal 全作品のコマの行数
+ * @return {string[]} 表示用の行
+ * @private
+ */
+function viewerDiagnosisLines_(work, panelTotal) {
+  var lines = [];
+
   lines.push('■ ビューワーに出るページ');
   var bootstrap = getViewerBootstrap(work);
   lines.push('  ' + bootstrap.pages.length + 'ページ');
-  if (bootstrap.pages.length === 0 && panels.total > 0) {
+  if (bootstrap.pages.length === 0 && panelTotal > 0) {
     lines.push('  → コマはあるのに0ページです。pages と panels で');
     lines.push('     作品名か巻数が食い違っている可能性があります');
   }
@@ -89,24 +143,61 @@ function buildDataDiagnosis() {
     }
   }
   lines.push('');
+  return lines;
+}
 
-  lines.push('■ chapters（話構成）: ' +
-    collectWorkSheetRows_('chapters', CHAPTERS_HEADERS.length).length + '行');
-  lines.push('');
+/**
+ * 小説の作品の段落の数と、分析済みの数を、表示用の文にする。
+ *
+ * 分析済みはシーン番号の入った段落（AI 分析が続きを決めるときと同じ見方。
+ * NovelLogic.gs）。論理削除した段落は、分析済みにも残りにも数えない。
+ *
+ * @param {Array<{name: string}>} novels 小説の作品
+ * @return {string[]} 表示用の行
+ * @private
+ */
+function novelDiagnosisLines_(novels) {
+  var lines = ['■ paragraphs（小説の段落）'];
 
-  lines.push('■ 作品ごとのシート');
-  var works = readWorks();
-  if (works.length === 0) {
-    lines.push('  （分析対象が未登録）');
-  }
-  works.forEach(function (work) {
-    var names = WORK_SHEET_KINDS
-      .filter(function (kind) { return existingWorkSheet_(kind, work.name); })
-      .map(function (kind) { return workSheetName(kind, workSuffixFor_(work.name)); });
-    lines.push('  ' + work.name + ': ' + (names.join(' / ') || '（まだ無し）'));
+  novels.forEach(function (novel) {
+    var sheet = existingWorkSheet_('paragraphs', novel.name);
+    var rows = sheet ? readParagraphRows_(sheet) : [];
+    if (rows.length === 0) {
+      lines.push('  ' + novel.name + ': 0段落');
+      lines.push('    → 段落がありません。メニュー「小説」→「小説を取り込む」が必要です');
+      return;
+    }
+
+    var volumes = [];
+    var byVolume = {};
+    rows.forEach(function (row) {
+      var volume = String(row[PARAGRAPHS_COL.VOLUME - 1] || '');
+      if (!byVolume[volume]) {
+        byVolume[volume] = { count: 0, analyzed: 0, deleted: 0 };
+        volumes.push(volume);
+      }
+      var group = byVolume[volume];
+      if (String(row[PARAGRAPHS_COL.DELETED - 1]).toUpperCase() === 'TRUE') {
+        group.deleted += 1;
+        return;
+      }
+      group.count += 1;
+      if (sceneKey_(row[PARAGRAPHS_COL.SCENE - 1]) !== null) group.analyzed += 1;
+    });
+
+    volumes.forEach(function (volume) {
+      var group = byVolume[volume];
+      lines.push('  ' + novel.name + ' / ' + (volume || '(巻なし)') + ': ' +
+        group.count + '段落 / 分析済み ' + group.analyzed +
+        (group.deleted > 0 ? ' / 論理削除 ' + group.deleted : ''));
+      if (group.analyzed < group.count) {
+        lines.push('    → まだ分析していない段落が ' + (group.count - group.analyzed) +
+          ' あります。メニュー「小説」→「AIで物語構造を分析（小説）」で続きから進みます');
+      }
+    });
   });
-
-  return lines.join('\n');
+  lines.push('');
+  return lines;
 }
 
 /**

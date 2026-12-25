@@ -12,7 +12,8 @@
 // キャッシュの保持時間（秒）。作業セッションを跨いで効くように長めにとる
 var CACHE_TTL_SECONDS = 21600; // 6時間
 
-var CACHE_KEY_PREFIX_PAGE = 'viewerData_v2_';
+// v3: シーンの始まりの番号（startScene）を足した。中身の形を変えたら番号を上げる
+var CACHE_KEY_PREFIX_PAGE = 'viewerData_v3_';
 var CACHE_KEY_ROW_INDEX = 'panelRowIndex_v2';
 
 // 無効化に使う世代番号の置き場。キーを列挙して消す方式は、作品名や巻数が
