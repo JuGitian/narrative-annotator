@@ -28,7 +28,8 @@ function onOpen() {
     .addItem('分析対象を追加（小説）', 'addNovelWork')
     .addItem('小説を取り込む（TXT・EPUB・PDF・画像）', 'ingestNovel')
     .addItem('AIで物語構造を分析（小説）', 'runTextAnnotation')
-    .addItem('段落のビューワーを開く', 'openNovelViewer');
+    .addItem('段落のビューワーを開く', 'openNovelViewer')
+    .addItem('AI と人の値を比べる', 'compareAiWithSheet');
 
   var admin = ui.createMenu('管理')
     .addItem('初期セットアップ', 'setupSheets')
@@ -64,6 +65,7 @@ function onOpen() {
     .addItem('データを整える', 'tidyData')
     .addSeparator()
     .addItem('評価セット: 正解の入力シートを作る', 'createGoldEntrySheet')
+    .addItem('AI と人の値を比べる', 'compareAiWithSheet')
     .addSeparator()
     .addSubMenu(admin)
     .addSeparator()

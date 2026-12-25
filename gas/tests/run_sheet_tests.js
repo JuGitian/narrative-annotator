@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'AiLogLogic.gs', 'AiLog.gs',
+  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'NovelViewer.gs',
   'Code.gs'
@@ -1594,6 +1594,7 @@ function novelContext(options) {
     const own = subfolders[name];
     return {
       getId: () => 'sub-' + name, getName: () => name,
+      getFiles: () => iterator(Object.values(own)),
       getFilesByName: (fileName) => iterator(Object.values(own).filter((f) => f.name === fileName)),
       createFile: (fileName, content) => {
         const f = { id: 'sub-' + name + '-' + Object.keys(own).length, name: fileName, content };
@@ -1942,7 +1943,7 @@ test('小説: メニューに追加・取り込み・分析がある', () => {
   assert.ok(top.items.some((item) => item.submenu === '小説'), 'コマ注釈の下にある');
   assert.ok(novel, '小説のメニューがある');
   assert.deepStrictEqual(novel.items.filter((i) => i.handler).map((i) => i.handler),
-    ['addNovelWork', 'ingestNovel', 'runTextAnnotation', 'openNovelViewer']);
+    ['addNovelWork', 'ingestNovel', 'runTextAnnotation', 'openNovelViewer', 'compareAiWithSheet']);
 });
 
 test('小説: 作品を消すと段落のシートも消える（作品ごとのシートの種類に入っている）', () => {
@@ -2779,6 +2780,115 @@ test('描き足したコマ: 作品の列が空の古い行も、整えると同
   walk.run('tidyData()');
   assert.strictEqual(walk.rows()[4][walk.col.PANEL_ID - 1], 'p003-zzzz');
   assert.deepStrictEqual(walk.values(walk.rows(), 'KOMA'), range(1, 25));
+});
+
+// ---- AI と人の値を比べる（AiCompare.gs） ----
+
+const lastOf = (list) => list[list.length - 1];
+
+/** 小説を取り込んで AI 分析まで済ませ、分析者が「ta」の中カテゴリを直した状態。 */
+function correctedNovelContext() {
+  const context = novelContext();
+  vm.runInContext('ingestNovel(); runTextAnnotation();', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  context.__novelSheet().rows[0][col.MID_CAT - 1] = '人の値';
+  return context;
+}
+
+const compareSheet = (context, work) => context.__sheets['_ai_compare_' + work];
+
+test('AI と人の比較: 漫画の側のメニューにもある', () => {
+  assert.ok(topMenuItems(defaultContext()).some((item) => item.handler === 'compareAiWithSheet'));
+});
+
+test('AI と人の比較: 小説は、一致率の表を見せ、直された所を別のシートに書く。段落のシートは変えない', () => {
+  const context = correctedNovelContext();
+  const before = JSON.stringify(context.__novelSheet().rows);
+  const calls = context.__calls.length;
+
+  vm.runInContext('compareAiWithSheet()', context);
+
+  const { title, html } = lastOf(context.__dialogs);
+  assert.match(title, /AI と人の値/);
+  assert.match(html, /中カテゴリ<\/td><td[^>]*>4<\/td><td[^>]*>3<\/td><td[^>]*>75\.0%/);
+  assert.match(html, /段落の登場人物/);
+  assert.match(html, /甘めに出ます/);
+  assert.match(html, /_ai_compare_試しの話/);
+  const rows = compareSheet(context, NOVEL).rows;
+  assert.strictEqual(rows.length, 1);
+  assert.deepStrictEqual(Array.from(rows[0]).slice(3, 8), ['段落 1', '中カテゴリ', '衝突', '人の値', 'ta']);
+  assert.strictEqual(JSON.stringify(context.__novelSheet().rows), before, '分析者のシートはそのまま');
+  assert.strictEqual(context.__calls.length, calls, 'API を呼ばない');
+});
+
+test('AI と人の比較: もう一度実行すると一覧を作り直し、前の行を残さない', () => {
+  const context = correctedNovelContext();
+  vm.runInContext('compareAiWithSheet()', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  context.__novelSheet().rows[0][col.MID_CAT - 1] = '衝突';
+
+  vm.runInContext('compareAiWithSheet()', context);
+
+  assert.ok(compareSheet(context, NOVEL).rows.every((row) => row.every((value) => value === '')));
+  assert.match(lastOf(context.__dialogs).html, /直された所: 0 件/);
+});
+
+test('AI と人の比較: 漫画は、複数の記録をまとめ、コマのシートと panel_id で比べる', () => {
+  const context = novelContext();
+  vm.runInContext('setActiveWork(' + JSON.stringify(WORK) + ')', context);
+  const col = vm.runInContext('PANELS_COL', context);
+  const rows = context.__sheet('panels').rows;
+  rows[0][col.MID_CAT - 1] = '到来';
+  rows[1][col.MID_CAT - 1] = '<b>葛藤</b>';
+  const id = (i) => rows[i][col.PANEL_ID - 1];
+  [[1, id(0)], [2, id(1)]].forEach(([day, panelId]) => vm.runInContext(
+    `recordAiOutput_(${JSON.stringify(WORK)}, 'panels', ${Date.UTC(2026, 11, day)}, 'm',
+      [{ panel_id: ${JSON.stringify(panelId)}, scene: 1, mid_category: '到来' }])`, context));
+
+  vm.runInContext('compareAiWithSheet()', context);
+
+  const list = compareSheet(context, WORK).rows;
+  assert.strictEqual(list.length, 1);
+  assert.strictEqual(list[0][3], 'p.4 コマ2');
+  assert.match(lastOf(context.__dialogs).html, /突き合わせたコマ: 2/);
+});
+
+test('AI と人の比較: 記録が無ければ案内して終え、シートもフォルダも作らない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel(); compareAiWithSheet();', context);
+  assert.match(lastOf(context.__alerts), /AI 分析をすると記録が残ります/);
+  assert.strictEqual(context.__dialogs.length, 0);
+  assert.strictEqual(compareSheet(context, NOVEL), undefined);
+  assert.deepStrictEqual(Object.keys(context.__subfolders), []);
+});
+
+test('AI と人の比較: 読めない記録は飛ばし、その名前を画面に出す', () => {
+  const context = correctedNovelContext();
+  context.__subfolders['AIの記録'].bad = { id: 'bad', name: 'ai_paragraphs_<bad>.json', content: '{壊れた' };
+  vm.runInContext('compareAiWithSheet()', context);
+  assert.match(lastOf(context.__dialogs).html, /読めなかった記録[^<]*ai_paragraphs_&lt;bad&gt;\.json/);
+  assert.strictEqual(compareSheet(context, NOVEL).rows.length, 1);
+});
+
+test('AI と人の比較: 記録のフォルダを開けないときは、記録が無いとは言わずに知らせる', () => {
+  const context = correctedNovelContext();
+  context.DriveApp.getFolderById = () => { throw new Error('権限がありません'); };
+  vm.runInContext('compareAiWithSheet()', context);
+  assert.match(lastOf(context.__alerts), /開けませんでした[\s\S]*権限がありません/);
+});
+
+test('AI と人の比較: 比較のシートは、作品を消すと消え、頒布ではデータを渡すときも配らない', () => {
+  ['YES', 'NO'].forEach((button) => {
+    const context = correctedNovelContext();
+    vm.runInContext('compareAiWithSheet(); removeResumeTriggers_ = function () {};', context);
+    assert.ok(compareSheet(context, NOVEL), '前提: 比較のシートがある');
+    context.__alertAnswers.push(button);
+    vm.runInContext('prepareForDistribution()', context);
+    assert.strictEqual(compareSheet(context, NOVEL), undefined);
+  });
+  const context = correctedNovelContext();
+  vm.runInContext(`compareAiWithSheet(); removeWorkRows_(${JSON.stringify(NOVEL)});`, context);
+  assert.strictEqual(compareSheet(context, NOVEL), undefined);
 });
 
 let failed = 0;

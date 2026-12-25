@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -2190,6 +2190,123 @@ test('小説の取り込み直し: 前回の段落と、今回の本文の段落
   const doc = { chapters: [{ paragraphs: [{ paragraph_id: 'ta' }, { paragraph_id: 'tz' }] }, { paragraphs: [{ paragraph_id: 'td' }] }] };
   assert.deepStrictEqual(norm(context.novelDocChanges(['ta', 'tb', 'td'], doc)), { added: 1, missing: 1 });
   assert.deepStrictEqual(norm(context.novelDocChanges(['ta', 'tz', 'td'], doc)), { added: 0, missing: 0 });
+});
+
+// ---- AI と人の値の比較（AiCompareLogic.gs）: api/eval/ai_human.py と同じ比べ方 ----
+
+const CMP_HEADERS = ['巻数', 'タイトル', 'シーン', 'ページ', 'コマ', '主語', '中カテゴリ', '小カテゴリ', '目的語',
+  'シーンの登場人物', 'コマの登場人物', 'シーンの感情', 'コマの感情', 'panel_id', 'deleted'];
+
+function cmpLog(kind, records, format) {
+  return { format: format || 'narrative-annotator-ai-log', version: 1, kind, work: '架空', records };
+}
+
+function cmpRec(id, scene, extra) {
+  return Object.assign({ id, scene, subject: '甲', mid_category: '導入', sub_category: '日常', object: '',
+    scene_characters: '甲,乙', at: '2026-12-25T00:00:00Z' }, extra);
+}
+
+/** panels のシートの1行（既定は cmpRec と同じ値）。 */
+function cmpRow(id, scene, extra) {
+  const row = Object.assign({ '巻数': '1', 'タイトル': '第1話', 'シーン': scene, 'ページ': 4, 'コマ': 7, '主語': '甲',
+    '中カテゴリ': '導入', '小カテゴリ': '日常', 'シーンの登場人物': '甲,乙', panel_id: id, deleted: false }, extra);
+  return CMP_HEADERS.map((header) => (row[header] === undefined ? '' : row[header]));
+}
+
+function cmpRun(records, rows) {
+  return norm(context.compareAiHuman(
+    context.latestAiRecords([cmpLog('panels', records)]),
+    context.aiCompareUnits('panels', CMP_HEADERS, rows)));
+}
+
+test('AI と人の比較: 同じ ID は at が最も新しい行を使う（ファイルの順によらない）', () => {
+  const old = cmpLog('panels', [cmpRec('p1', 1, { mid_category: '導入', at: '2026-12-25T00:00:00Z' })]);
+  const fresh = cmpLog('panels', [cmpRec('p1', 1, { mid_category: '展開', at: '2026-12-25T03:00:00Z' })]);
+  assert.strictEqual(context.latestAiRecords([fresh, old]).p1.mid_category, '展開');
+  assert.strictEqual(context.latestAiRecords([old, fresh]).p1.mid_category, '展開');
+});
+
+test('AI と人の比較: 形式の違う記録・種類の混ざった記録はエラーにする', () => {
+  assert.throws(() => context.latestAiRecords([cmpLog('panels', [], 'other')]), /形式/);
+  assert.throws(() => context.latestAiRecords([cmpLog('panels', []), cmpLog('paragraphs', [])]), /混ざって/);
+});
+
+test('AI と人の比較: 削除した行と ID の無い行は除く（TRUE は真偽値でも文字でも）', () => {
+  const units = norm(context.aiCompareUnits('panels', CMP_HEADERS, [
+    cmpRow('p1', 1), cmpRow('p2', 1, { deleted: true }), cmpRow('p3', 1, { deleted: 'true' }), cmpRow('', 1)]));
+  assert.deepStrictEqual(units.map((u) => u.id), ['p1']);
+  assert.strictEqual(units[0].position, 'p.4 コマ7');
+});
+
+test('AI と人の比較: 小説は paragraph_id と段落の列で読む', () => {
+  const headers = ['巻数', 'タイトル', 'シーン', '段落', '段落の登場人物', '段落の感情', 'paragraph_id', 'deleted'];
+  const [unit] = norm(context.aiCompareUnits('paragraphs', headers, [['a', '一', 2, 3, '乙', '乙:喜ぶ', 't1', '']]));
+  assert.strictEqual(unit.id, 't1');
+  assert.strictEqual(unit.unit_characters, '乙');
+  assert.strictEqual(unit.unit_emotions, '乙:喜ぶ');
+  assert.strictEqual(unit.position, '段落 3');
+});
+
+test('AI と人の比較: ID の列が無ければエラーにする', () => {
+  assert.throws(() => context.aiCompareUnits('panels', ['シーン'], [[1]]), /panel_id/);
+});
+
+test('AI と人の比較: 行の突き合わせと項目ごとの一致率', () => {
+  const result = cmpRun(
+    [cmpRec('p1', 1), cmpRec('p2', 1), cmpRec('p3', 2, { mid_category: '展開', sub_category: '対立' }), cmpRec('p9', 3)],
+    [cmpRow('p1', 1), cmpRow('p2', 1, { '小カテゴリ': '回想' }),
+      cmpRow('p3', 2, { '中カテゴリ': '山場', '小カテゴリ': '対決' }), cmpRow('p4', 2)]);
+  assert.strictEqual(result.matched, 3);
+  assert.strictEqual(result.aiOnly, 1);
+  assert.strictEqual(result.sheetOnly, 1);
+  const mid = result.fields.find((f) => f.field === 'mid_category');
+  assert.deepStrictEqual(mid, { field: 'mid_category', compared: 3, agree: 2, rate: 0.667, blank: 0 });
+  assert.deepStrictEqual(result.midSub, { compared: 3, agree: 1, rate: 0.333 });
+});
+
+test('AI と人の比較: 人の値が空の項目は数えず、件数だけ出す', () => {
+  const result = cmpRun([cmpRec('p1', 1), cmpRec('p2', 1)],
+    [cmpRow('p1', 1, { '主語': '' }), cmpRow('p2', 1, { '主語': '乙' })]);
+  assert.deepStrictEqual(result.fields.find((f) => f.field === 'subject'),
+    { field: 'subject', compared: 1, agree: 0, rate: 0, blank: 1 });
+  assert.ok(!result.fields.some((f) => f.field === 'object'), 'どちらも空の項目は出さない');
+});
+
+test('AI と人の比較: 登場人物は並び・空白・重なりを無視して比べる', () => {
+  const result = cmpRun([cmpRec('p1', 1)], [cmpRow('p1', 1, { 'シーンの登場人物': ' 乙 , 甲,乙,' })]);
+  assert.strictEqual(result.fields.find((f) => f.field === 'scene_characters').agree, 1);
+});
+
+test('AI と人の比較: 区切りは番号ではなく位置で比べる', () => {
+  const same = cmpRun([cmpRec('p1', 5), cmpRec('p2', 5), cmpRec('p3', 6)],
+    [cmpRow('p1', 1), cmpRow('p2', 1), cmpRow('p3', 2)]);
+  assert.deepStrictEqual(same.boundary, { precision: 1, recall: 1, f1: 1 });
+  const added = cmpRun([cmpRec('p1', 1), cmpRec('p2', 1), cmpRec('p3', 2)],
+    [cmpRow('p1', 1), cmpRow('p2', 2), cmpRow('p3', 3)]);
+  assert.deepStrictEqual(added.boundary, { precision: 1, recall: 0.5, f1: 0.667 });
+});
+
+test('AI と人の比較: 話（章）をまたぐ所は、区切りに数えない', () => {
+  const result = cmpRun([cmpRec('p1', 1), cmpRec('p2', 1)],
+    [cmpRow('p1', 1), cmpRow('p2', 2, { 'タイトル': '第2話' })]);
+  assert.deepStrictEqual(result.boundary, { precision: 1, recall: 1, f1: 1 });
+});
+
+test('AI と人の比較: 直された所の一覧（項目の順、その中はシートの順）を、シートの行にする', () => {
+  const result = cmpRun([cmpRec('p2', 1), cmpRec('p1', 1)],
+    [cmpRow('p2', 1, { '中カテゴリ': '展開' }), cmpRow('p1', 1, { '主語': '丙', '中カテゴリ': '展開' })]);
+  assert.deepStrictEqual(result.corrections.map((c) => [c.field, c.unit.id]),
+    [['subject', 'p1'], ['mid_category', 'p2'], ['mid_category', 'p1']]);
+  assert.deepStrictEqual(norm(context.aiCompareRows('panels', result))[0],
+    ['1', '第1話', 1, 'p.4 コマ7', '主語', '甲', '丙', 'p1']);
+  assert.strictEqual(norm(vm.runInContext('AI_COMPARE_HEADERS', context)).length, 8);
+});
+
+test('AI と人の比較: 突き合わせが0件でも落ちない', () => {
+  const result = cmpRun([], [cmpRow('p1', 1)]);
+  assert.strictEqual(result.matched, 0);
+  assert.strictEqual(result.midSub.rate, 0);
+  assert.deepStrictEqual(result.boundary, { precision: 0, recall: 0, f1: 0 });
 });
 
 let failed = 0;
