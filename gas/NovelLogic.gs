@@ -275,13 +275,91 @@ function pdfPageRanges(total, perCall) {
   return ranges;
 }
 
+// 前の回までにこの回数以上出た並びを、名簿と一緒に送る（API の names.py の MIN_MAJORITY と同じ）
+var NOVEL_KNOWN_NAME_COUNT = 5;
+
+// 段落の途中で分かれたなら、前の側は1行以上ある（API の transcribe.py の MIN_OPEN_CHARS と同じ）
+var NOVEL_OPEN_PARAGRAPH_CHARS = 20;
+
+/**
+ * 分けて起こした1回分に、作品の題を付ける。
+ *
+ * API は見出しの無い本文に、ファイル名を章の題として付ける。画像は1枚ずつ起こすので、
+ * そのままでは1枚ごとに「p001」のような章ができる。自動で付いた題を空にして、
+ * 前の章の続きと分かるようにする。
+ *
+ * @param {Object} doc /novel/ingest の応答
+ * @param {string} title 作品の題（見出しの無い章の題になる）
+ * @return {Object} 題を付けた応答（元は変えない）
+ */
+function nameNovelPart(doc, title) {
+  var named = {};
+  Object.keys(doc).forEach(function (key) { named[key] = doc[key]; });
+  named.title = title;
+  named.chapters = (doc.chapters || []).map(function (chapter, index) {
+    return index === 0 && chapter.title === doc.title
+      ? { title: '', paragraphs: chapter.paragraphs } : chapter;
+  });
+  return named;
+}
+
+/**
+ * 分け目の後の段落が、前の段落の続きか。
+ *
+ * 規則は API の transcribe.py の _continues と同じ（ページの頭の判断）。
+ *
+ * @param {string} previous 前の段落の本文
+ * @param {string} text 後の段落の本文
+ * @param {string} head 応答の part.head（'continues' / 'new' / 'break'。前の版の API では空）
+ * @return {boolean} つなぐなら true
+ */
+function novelParagraphContinues(previous, text, head) {
+  if (head !== 'continues' && head !== 'new') return false;
+  if (/^「/.test(text)) return false;
+  var answered = head === 'continues';
+  var dialogueOpen = /^「/.test(previous) && previous.split('「').length > previous.split('」').length;
+  if (answered && dialogueOpen) return true;
+  return /[ぁ-ゖァ-ヺー、，㐀-鿿々〆]$/.test(previous) &&
+    (answered || previous.length >= NOVEL_OPEN_PARAGRAPH_CHARS);
+}
+
+/**
+ * 続きの段落を、前の段落につなぐ。ID と種類は前のまま（シートに書いた行をそのまま使う）。
+ * @private
+ */
+function joinNovelParagraph_(previous, next) {
+  var offset = previous.text.length;
+  previous.rubies = (previous.rubies || []).concat((next.rubies || []).map(function (ruby) {
+    return { base: ruby.base, reading: ruby.reading, start: ruby.start + offset };
+  }));
+  previous.text += next.text;
+}
+
+/**
+ * 次の回に名簿として送る名前。分析者の名簿に、前の回までに何度も出た並びを足す。
+ *
+ * 画像は1枚ずつ起こすので、1回の中の多数だけでは、似た字の取り違え（巳之助 → 己之助）を
+ * 寄せられない。名簿のシートには書かない。
+ *
+ * @param {Array<string>} roster 名簿（_characters_<作品>）
+ * @param {?Object} doc 前の回までの本文（mergeNovelDocs の結果）。最初の回は null
+ * @return {Array<string>} 送る名前
+ */
+function novelNamesToSend(roster, doc) {
+  var counts = (doc && doc.part && doc.part.name_counts) || {};
+  return roster.concat(Object.keys(counts).filter(function (name) {
+    return counts[name] >= NOVEL_KNOWN_NAME_COUNT && roster.indexOf(name) < 0;
+  }));
+}
+
 /**
  * 分けて取り込んだ結果を、1つの本文にまとめる。
  *
  * 後の結果の先頭の章に題が無ければ、前の結果の最後の章の続きとする
  * （ページの途中で切っても章が分かれない）。段落の番号は章の中で振り直し、
  * 同じ paragraph_id が出たら「-2」「-3」を付けて分ける。
- * 分け目をまたぐ段落は、つながずに別の段落のままにする。
+ * 分け目をまたぐ段落は、応答の part を見てつなぐ（novelParagraphContinues）。
+ * part は足し合わせて結果にも残す（1回ずつ保存した本文に、次の回を足していくため）。
  *
  * @param {Array<Object>} docs /novel/ingest の応答（読む順）
  * @return {Object} まとめた本文（同じ形）
@@ -289,6 +367,7 @@ function pdfPageRanges(total, perCall) {
 function mergeNovelDocs(docs) {
   var chapters = [];
   var seen = {};
+  var part = null;
   var uniqueId = function (id) {
     if (!seen[id]) { seen[id] = 1; return id; }
     var n = seen[id];
@@ -299,6 +378,8 @@ function mergeNovelDocs(docs) {
     return candidate;
   };
   docs.forEach(function (doc) {
+    var head = (doc.part && doc.part.head) || '';
+    var afterBreak = Boolean(part && part.tail_break) || head === 'break';
     (doc.chapters || []).forEach(function (chapter, index) {
       var target;
       if (index === 0 && !chapter.title && chapters.length > 0) {
@@ -307,24 +388,57 @@ function mergeNovelDocs(docs) {
         target = { title: chapter.title || '', paragraphs: [] };
         chapters.push(target);
       }
-      (chapter.paragraphs || []).forEach(function (paragraph) {
+      (chapter.paragraphs || []).forEach(function (paragraph, position) {
         var copy = {};
         Object.keys(paragraph).forEach(function (key) { copy[key] = paragraph[key]; });
+        // 分け目の直後の段落。前の回の段落につなぐか、空行の印を引き継ぐ
+        var previous = target.paragraphs[target.paragraphs.length - 1];
+        if (index === 0 && position === 0 && previous) {
+          if (afterBreak) {
+            copy.break_before = true;
+          } else if (novelParagraphContinues(previous.text, copy.text, head)) {
+            joinNovelParagraph_(previous, copy);
+            return;
+          }
+        }
         copy.paragraph_id = uniqueId(paragraph.paragraph_id);
         copy.number = target.paragraphs.length + 1;
         target.paragraphs.push(copy);
       });
     });
+    part = addNovelPart_(part, doc);
   });
   var first = docs[0] || {};
   var colophons = docs.map(function (doc) { return doc.colophon || ''; })
     .filter(function (text, i, all) { return text && all.indexOf(text) === i; });
-  return {
+  var merged = {
     title: first.title || '',
     author: first.author || '',
     colophon: colophons.join('\n'),
     paragraph_count: chapters.reduce(function (sum, c) { return sum + c.paragraphs.length; }, 0),
     chapters: chapters
+  };
+  if (part) merged.part = part;
+  return merged;
+}
+
+/**
+ * 前の回までの part に、この回の分を足す。part の無い応答（TXT・EPUB）では変えない。
+ * @private
+ */
+function addNovelPart_(part, doc) {
+  if (!doc.part) return part;
+  var counts = {};
+  [part, doc.part].forEach(function (source) {
+    var own = (source && source.name_counts) || {};
+    Object.keys(own).forEach(function (name) { counts[name] = (counts[name] || 0) + own[name]; });
+  });
+  // 段落の無い回（挿絵だけ）は、前の回の末尾の空行を消さない
+  var empty = (doc.chapters || []).length === 0;
+  return {
+    head: part ? part.head : doc.part.head,
+    tail_break: Boolean(doc.part.tail_break) || (empty && Boolean(part && part.tail_break)),
+    name_counts: counts
   };
 }
 

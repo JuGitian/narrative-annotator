@@ -7,6 +7,9 @@
 1. 名簿: 作品の登場人物の名簿（_characters_<作品>）にある名前。回数は問わない
 2. 本文の多数: 名簿が無くても、本文で何度も出る3字の並びに、まれな並びを寄せる
 
+画像は 1 枚ずつ起こすので、1 回の中の多数だけでは足りない。その回の並びの数（similar_counts）を
+返し、GAS が足し合わせて、何度も出た並びを次の回の名簿に足す。
+
 寄せるのは、下の似た字の組の中での1字の違いだけ。名前でない語（「自己」など）は、
 3字の並びが一致しないかぎり変えない。
 """
@@ -41,6 +44,7 @@ _SIMILAR: dict[str, str] = {
 
 # 名前に使われうる字（漢字・仮名・長音・々）。句読点・括弧・ルビの記号はまたがない
 _NAME_CHAR = re.compile(r"[\u3041-\u309f\u30a0-\u30ff\u4e00-\u9fff々〆]")
+_HIRAGANA = re.compile(r"[\u3041-\u309f]")
 
 # 本文の多数で寄せる並びの長さ
 WINDOW = 3
@@ -78,6 +82,20 @@ def name_fixes(text: str, names: Sequence[str]) -> dict[str, str]:
             if rare and count >= rare * MIN_RATIO and variant not in known:
                 fixes.setdefault(variant, window)
     return fixes
+
+
+def similar_counts(text: str) -> dict[str, int]:
+    """似た字を含む並びの数。回をまたいで足し合わせ、多く出たものを名簿として使う。
+
+    名簿の名前は回数を問わず寄せるので、助詞のかかる並びを避け、ひらがなの入らないものに限る。
+
+    Args:
+        text: 本文（ルビを外したもの）。
+
+    Returns:
+        並び → 数。
+    """
+    return dict(Counter(w for w in _windows(text) if not _HIRAGANA.search(w)))
 
 
 def apply_fixes(text: str, fixes: dict[str, str]) -> str:

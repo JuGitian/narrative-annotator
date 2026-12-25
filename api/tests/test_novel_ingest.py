@@ -97,3 +97,7 @@ class TestIngestEndpoint:
         )
 
         assert response.status_code == 404
+
+
+def test_分けて呼ばない形式では_つなぐための情報を返さない() -> None:
+    assert "part" not in document_to_dict(ingest_bytes(TEXT.encode("utf-8"), "kaku.txt"))

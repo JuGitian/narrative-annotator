@@ -182,6 +182,20 @@ class TestPagesToAozora:
 
         assert text.split("\n")[2:] == [last, first]
 
+    @pytest.mark.parametrize(("last", "first", "joined"), [
+        # 文がページの最後の字で終わるのは、段落が終わるときがほとんど。モデルはどちらでも「続き」と答える
+        ("太郎は峠に着いた。", "次の朝になった。", False),
+        ("太郎は｜峠《とうげ》", "に着いた。", True),
+        # 会話が閉じていなければ、文が終わっていても続き
+        ("「待て。", "行くな。」", True),
+    ])
+    def test_モデルが続きと答えたページの頭(self, last: str, first: str, joined: bool) -> None:
+        text = pages_to_aozora([
+            PageText((Block("body", last),)), PageText((Block("body", first),), True),
+        ], "題")
+
+        assert text.split("\n")[2:] == ([last + first] if joined else [last, first])
+
     def test_dialogue_across_pages_is_joined(self) -> None:
         text = pages_to_aozora([
             PageText((Block("body", "「峠で"),)), PageText((Block("body", "待とう。」"),), True),
@@ -210,6 +224,58 @@ class TestPagesToAozora:
         text = pages_to_aozora([PageText((Block("body", written),))], "題")
 
         assert text.split("\n")[2] == expected
+
+    @pytest.mark.parametrize(("written", "expected"), [
+        # 読みを ｜ の後に書き、《》を空か点だけにした形
+        ("古い障子｜しょうじ《》をあけた", "古い障子《しょうじ》をあけた"),
+        ("提燈｜ちょうちん《　》を持つ", "提燈《ちょうちん》を持つ"),
+        ("彼は地団駄｜，じだんだ《・・・》を踏む", "彼は地団駄《じだんだ》を踏む"),
+        # 《》の代わりに ≪≫ で書いた形
+        ("水を掬≪すく≫って飲む", "水を掬《すく》って飲む"),
+        # 閉じない《。後ろに別のルビがあっても、間の本文を読みにしない
+        ("熊狩｜くまがり《に行く", "熊狩《くまがり》に行く"),
+        ("熊狩｜くまがり《に行く。｜峠《とうげ》へ", "熊狩《くまがり》に行く。｜峠《とうげ》へ"),
+        ("山《に行く。峠《とうげ》へ", "山に行く。峠《とうげ》へ"),
+        # 付く字の後に、本文に無い「及」を足した形
+        ("粗末｜及《そまつ》な箱", "粗末《そまつ》な箱"),
+        # ｜ と《 の間が空なら、直前の漢字に付ける
+        ("眉間｜《みけん》の皺", "眉間《みけん》の皺"),
+        ("その孔｜《　》のあいた", "その孔のあいた"),
+    ])
+    def test_ルビの記法の崩れを直し_読みを本文に混ぜない(self, written: str, expected: str) -> None:
+        text = pages_to_aozora([PageText((Block("body", written),))], "題")
+
+        assert text.split("\n")[2] == expected
+
+    @pytest.mark.parametrize("written", [
+        "普｜及《きゅう》した",  # 「及」に正しい読みが付いている
+        "言い｜及《およ》ぶ",
+        "彼は≪かな≫と言った",  # 漢字に付かない二重の山括弧は、印刷された記号
+        "本≪上巻≫を読む",
+        "を｜もっ《…》て",  # 付く字が落ちている。読みを消すと本文が欠ける
+        "首肯き《うなず》いた",
+        "本｜峠《とうげ》",
+    ])
+    def test_崩れと言い切れない形は変えない(self, written: str) -> None:
+        text = pages_to_aozora([PageText((Block("body", written),))], "題")
+
+        assert text.split("\n")[2] == written
+
+    @pytest.mark.parametrize(("last", "first", "joined"), [
+        # 文の途中で終わっていれば、モデルが「続きでない」と答えてもつなぐ
+        ("太郎は長い峠の道を朝から夕方まで休まずに歩いて、足の", "裏が痛くなった。", True),
+        ("太郎は長い峠の道を朝から夕方まで休まずに歩いて来て｜峠《とうげ》", "に着いた。", True),
+        ("太郎は長い峠の道を朝から夕方まで休まずに歩いて来た。", "次の朝になった。", False),
+        ("太郎は長い峠の道を朝から夕方まで休まずに歩いて、", "「着いた。」", False),
+        # 段落の途中でページが変わるなら、1行以上ある。短い行（扉の著者名など）はつながない
+        ("架空太郎", "朝になった。", False),
+    ])
+    def test_モデルが続きでないと答えたページの頭(self, last: str, first: str, joined: bool) -> None:
+        text = pages_to_aozora([
+            PageText((Block("body", last),)), PageText((Block("body", first),), False),
+        ], "題")
+
+        assert text.split("\n")[2:] == ([last + first] if joined else [last, first])
 
 
 class FakeModels:
@@ -314,6 +380,33 @@ class TestTranscribeDocument:
 
         assert data["title"] == "己之助の峠"
         assert data["chapters"][0]["paragraphs"][0]["text"] == "巳之助は峠を越えた。"
+
+    @pytest.mark.parametrize(("blocks", "continues", "head", "tail_break"), [
+        ((("body", "越えた。"),), True, "continues", False),
+        ((("body", "朝。"),), False, "new", False),
+        ((("heading", "二"), ("body", "朝。")), True, "new", False),
+        ((("break", ""), ("body", "朝。"), ("break", "")), True, "break", True),
+        ((), True, "new", False),  # 挿絵だけのページ
+    ])
+    def test_分けて呼んだ結果をつなぐための_頭と末尾の形を返す(
+        self, blocks: tuple[tuple[str, str], ...], continues: bool, head: str, tail_break: bool
+    ) -> None:
+        answer = _answer(*blocks, continues=continues)
+
+        data = document_to_dict(transcribe_document(
+            [Image.new("L", (28, 40), 200)], "p002", ShadeTranscriber({200: answer})
+        ))
+
+        assert (data["part"]["head"], data["part"]["tail_break"]) == (head, tail_break)
+
+    def test_似た字を含む並びの数を返す_後の呼び出しで名前を寄せるため(self) -> None:
+        answer = _answer(("body", "｜巳之助《みのすけ》は来た。"), ("body", "巳之助が笑った。"))
+
+        data = document_to_dict(transcribe_document(
+            [Image.new("L", (28, 40), 200)], "p002", ShadeTranscriber({200: answer})
+        ))
+
+        assert data["part"]["name_counts"] == {"巳之助": 2}
 
     def test_error_tells_which_page_failed(self) -> None:
         images = load_page_images(_image_bytes(_spread()), "a.png")

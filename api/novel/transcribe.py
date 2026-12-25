@@ -20,8 +20,16 @@ from pathlib import PurePosixPath
 from PIL import Image, ImageOps
 
 from api.annotator.vlm import SceneRequest, VlmSceneAnnotator, create_client
-from api.novel.aozora import NovelDocument, parse_aozora
-from api.novel.names import apply_fixes, name_fixes
+from api.novel.aozora import (
+    HEAD_BREAK,
+    HEAD_CONTINUES,
+    HEAD_NEW,
+    KANJI_CLASS,
+    NovelDocument,
+    PartInfo,
+    parse_aozora,
+)
+from api.novel.names import apply_fixes, name_fixes, similar_counts
 from api.pdf_split import render_pdf_pages
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -315,8 +323,8 @@ def pages_to_aozora(pages: Sequence[PageText], title: str) -> str:
             elif block.kind == HEADING:
                 lines.append(f"［＃大見出し］{text}［＃大見出し終わり］")
             elif (
-                index == 0 and page.continues and last_kind == BODY
-                and _can_continue(lines[-1], text)
+                index == 0 and last_kind == BODY
+                and _continues(lines[-1], text, page.continues)
             ):
                 lines[-1] += text
             else:
@@ -325,24 +333,84 @@ def pages_to_aozora(pages: Sequence[PageText], title: str) -> str:
     return "\n".join([" ".join(title.split()), "", *lines])
 
 
-def _can_continue(previous: str, text: str) -> bool:
-    """ページの頭の文が、前のページの段落の続きでありうるか。
+# 文の途中で切れた段落の最後の字（かな・漢字・読点）
+_MID_SENTENCE = re.compile(rf"(?:[ぁ-ゖァ-ヺー、，]|{KANJI_CLASS})$")
+_RUBY_AT_END = re.compile(r"《[^》]*》$")
+# 段落の途中でページが変わるなら、前のページの段落は1行以上ある。二段組みの1行より少し短い字数。
+# GAS の NOVEL_OPEN_PARAGRAPH_CHARS と同じ
+MIN_OPEN_CHARS = 20
 
-    モデルは、続きでないページにも「続き」と答えることが多い（2026-12-25 の測定では
-    2 ページ目以降のすべて）。会話のかぎ括弧で、続きでないと分かるものを除く。
+
+def _continues(previous: str, text: str, answered: bool) -> bool:
+    """ページの頭の文が、前のページの段落の続きか。
+
+    文の途中で切れているか、会話が閉じていないときだけ続きとする。モデルは続きでないページにも
+    「続き」と答え、文の途中のページに「続きでない」と答えることもある（2026-12-25 の測定）ので、
+    文が終わっている所の答えは使わない。文がちょうどページの最後の字で終わるのは、段落が
+    終わるときがほとんどで、誤って分けても、誤ってつなぐより害が小さい（シーンの区切りを置ける）。
+    同じ規則が GAS の novelParagraphContinues にもある（呼び出しの分け目をつなぐため）。
+
+    Args:
+        previous: 前のページの最後の段落。
+        text: ページの頭の文。
+        answered: モデルが続きと答えたか。
     """
-    dialogue_ended = previous.startswith("「") and previous.endswith("」")
-    return not dialogue_ended and not text.startswith("「")
+    if text.startswith("「"):
+        return False
+    if answered and previous.startswith("「") and previous.count("「") > previous.count("」"):
+        return True
+    plain = _RUBY_AT_END.sub("", previous)
+    return bool(_MID_SENTENCE.search(plain)) and (answered or len(plain) >= MIN_OPEN_CHARS)
 
 
-# ｜ の前にも付く字を書いた形（「駄賃｜駄賃《だちん》」）。2026-12-25 の測定で 19 か所
-_RUBY_BASE_TWICE = re.compile(r"([^｜《》\s]{1,20})｜\1《")
+# ルビの記法の崩れ → 直した形。読みが本文に混ざるのを防ぐ（2026-12-26 に 6 回分の結果で確かめた形）
+_AFTER_KANJI = rf"(?<={KANJI_CLASS})"
+_KANA = r"[ぁ-ゖァ-ヺー]+"
+_NEVER_CLOSED = r"《(?=[^》]*(?:《|$))"
+_RUBY_REPAIRS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # 付く字を ｜ の前にも書く（「駄賃｜駄賃《だちん》」）
+    (re.compile(r"([^｜《》\s]{1,20})｜\1《"), r"｜\1《"),
+    # 読みを ｜ の後に書き、《》を空か点だけにする（「障子｜しょうじ《》」）
+    (re.compile(rf"{_AFTER_KANJI}｜[，,、]?({_KANA})《[\s・…]*》"), r"《\1》"),
+    # 同じく、《 を閉じない（「虎狩｜とらがり《を」）
+    (re.compile(rf"{_AFTER_KANJI}｜({_KANA}){_NEVER_CLOSED}"), r"《\1》"),
+    # 二重の山括弧で書く（「掬≪すく≫」）
+    (re.compile(rf"{_AFTER_KANJI}≪({_KANA})≫"), r"《\1》"),
+    # 本文に無い「及」を足す（「粗末｜及《そまつ》」）。「及」の正しい読みなら触らない
+    (re.compile(rf"{_AFTER_KANJI}｜及《(?!およ|きゅう|ぎゅう)"), "《"),
+    # ｜ の後に付く字が無い（「眉間｜《みけん》」）
+    (re.compile(rf"{_AFTER_KANJI}｜《"), "《"),
+    # 読みの無いルビと、閉じない《。残すと、次のルビまでの本文が読みとして消える
+    (re.compile(r"《\s*》"), ""),
+    (re.compile(_NEVER_CLOSED), ""),
+)
 
 
 def _one_line(text: str) -> str:
-    """改行を除き、青空文庫の注記と読まれる記号を外し、二重に書いたルビの付く字を1つにする。"""
+    """改行を除き、青空文庫の注記と読まれる記号を外し、ルビの記法の崩れを直す。"""
     line = "".join(text.splitlines()).replace("［＃", "［").strip()
-    return _RUBY_BASE_TWICE.sub(r"｜\1《", line)
+    for pattern, repaired in _RUBY_REPAIRS:
+        line = pattern.sub(repaired, line)
+    return line
+
+
+def _part_info(pages: Sequence[PageText], doc: NovelDocument) -> PartInfo:
+    """分けて起こした1回分を、前後の回とつなぐための情報を作る。"""
+    # 文字の無いまとまり（読み落とし）は、空行の印でなければ数えない
+    blocks = [
+        (block.kind, index == 0 and page.continues)
+        for page in pages
+        for index, block in enumerate(page.blocks)
+        if block.kind == BREAK or block.text.strip()
+    ]
+    first_kind, continues = blocks[0] if blocks else ("", False)
+    head = HEAD_NEW
+    if first_kind == BREAK:
+        head = HEAD_BREAK
+    elif first_kind == BODY and continues:
+        head = HEAD_CONTINUES
+    text = "\n".join(p.text for chapter in doc.chapters for p in chapter.paragraphs)
+    return PartInfo(head, bool(blocks) and blocks[-1][0] == BREAK, similar_counts(text))
 
 
 def transcribe_document(
@@ -382,4 +450,6 @@ def transcribe_document(
         pool.shutdown(cancel_futures=True)
     heading, _, body = pages_to_aozora(pages, title).partition("\n")
     body = apply_fixes(body, name_fixes(body, names))  # 題名（ファイル名から付けた）は変えない
-    return parse_aozora(heading + "\n" + body)
+    doc = parse_aozora(heading + "\n" + body)
+    doc.part = _part_info(pages, doc)
+    return doc

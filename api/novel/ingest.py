@@ -54,6 +54,7 @@ def document_to_dict(doc: NovelDocument) -> dict:
 
     Returns:
         `{title, author, colophon, paragraph_count, chapters: [{title, paragraphs: [...]}]}`。
+        文字起こしの結果なら、前後の回とつなぐための part も入る。
     """
     chapters = [
         {
@@ -71,4 +72,5 @@ def document_to_dict(doc: NovelDocument) -> dict:
         "colophon": doc.colophon,
         "paragraph_count": sum(len(chapter["paragraphs"]) for chapter in chapters),
         "chapters": chapters,
+        **({"part": asdict(doc.part)} if doc.part else {}),
     }

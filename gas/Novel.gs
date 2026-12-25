@@ -114,14 +114,20 @@ function ingestNovel() {
   var done = false;
   for (;;) {
     var unit = progress.units[progress.next];
-    var part = callNovelApi_('/novel/ingest', novelIngestPayload(unit, names, visionModel));
+    var soFar = progress.next === 0 ? null : readNovelJson_(folder, progress.volume);
+    var part = callNovelApi_('/novel/ingest',
+      novelIngestPayload(unit, novelNamesToSend(names, soFar), visionModel));
+    if (novelNeedsTranscription(progress.kind)) {
+      // 画像の題はファイル名（p001 など）なので、作品名にする。PDF はファイル名（巻数）のまま
+      part = nameNovelPart(part, progress.kind === 'image' ? work.name : progress.volume);
+    }
     // PDF は最初の応答で全ページ数が分かるので、残りの範囲を足す
     if (progress.kind === 'pdf' && progress.next === 0 && part.source_pages) {
       progress.units = pdfPageRanges(part.source_pages, PDF_PAGES_PER_CALL).map(function (range) {
         return { drive_file_id: unit.drive_file_id, filename: unit.filename, page_range: range };
       });
     }
-    var doc = mergeNovelDocs(progress.next === 0 ? [part] : [readNovelJson_(folder, progress.volume), part]);
+    var doc = mergeNovelDocs(soFar ? [soFar, part] : [part]);
     var sheet = paragraphsSheetFor_(work.name);
     // TXT・EPUB の取り込み直し: 本文が前回と同じなら何も増えない。違えば書かずに止める
     if (progress.next === 0 && !novelNeedsTranscription(progress.kind)) {

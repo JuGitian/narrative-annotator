@@ -1862,6 +1862,83 @@ test('小説の取り込み: 1つだけならそのまま（TXT と同じ形）'
   assert.deepStrictEqual(merged.chapters, norm(doc.chapters));
 });
 
+/** 文字起こしの応答の形。見出しが無いと、API はファイル名を章の題にする。 */
+function scanDoc(name, texts, part, heading) {
+  return {
+    title: name, author: '', colophon: '',
+    chapters: texts.length === 0 ? [] : [{ title: heading || name, paragraphs: texts.map((text, i) => ({
+      paragraph_id: name + '-' + i, number: i + 1, text, kind: '地の文', rubies: [], break_before: false
+    })) }],
+    part: Object.assign({ head: 'new', tail_break: false, name_counts: {} }, part)
+  };
+}
+const mergeScans = (docs) => norm(context.mergeNovelDocs(docs.map((d) => context.nameNovelPart(d, '架空の峠'))));
+const chapterTexts = (merged) => merged.chapters.map((c) => [c.title, c.paragraphs.map((p) => p.text)]);
+const LONG = '太郎は長い峠の道を朝から夕方まで休まずに歩いて、足の';
+
+test('小説の取り込み: 画像のファイル名が付いた章は、見出しとみなさず前の章の続きにする', () => {
+  const merged = mergeScans([
+    scanDoc('p001', ['朝。']), scanDoc('p002', ['昼。']),
+    scanDoc('p003', ['夜。'], {}, '二'), scanDoc('p004', ['次の朝。'])
+  ]);
+  assert.deepStrictEqual(chapterTexts(merged), [['', ['朝。', '昼。']], ['二', ['夜。', '次の朝。']]]);
+  assert.strictEqual(merged.title, '架空の峠');
+  assert.deepStrictEqual(merged.chapters[0].paragraphs.map((p) => p.number), [1, 2]);
+});
+
+test('小説の取り込み: 分け目をまたぐ段落をつなぐ（ID は前の段落のまま、ルビの位置をずらす）', () => {
+  const next = scanDoc('p002', ['裏が痛い。', '夜。'], { head: 'continues' });
+  next.chapters[0].paragraphs[0].rubies = [{ base: '裏', reading: 'うら', start: 0 }];
+  const merged = mergeScans([scanDoc('p001', ['朝。', LONG]), next]);
+  assert.deepStrictEqual(chapterTexts(merged), [['', ['朝。', LONG + '裏が痛い。', '夜。']]]);
+  const joined = merged.chapters[0].paragraphs[1];
+  assert.strictEqual(joined.paragraph_id, 'p001-1');
+  assert.deepStrictEqual(joined.rubies, [{ base: '裏', reading: 'うら', start: LONG.length }]);
+  assert.deepStrictEqual(merged.chapters[0].paragraphs.map((p) => p.number), [1, 2, 3]);
+  assert.strictEqual(merged.paragraph_count, 3);
+});
+
+test('小説の取り込み: 分け目で段落をつなぐかの判断', () => {
+  const joins = (last, first, part) =>
+    mergeScans([scanDoc('p001', [last]), scanDoc('p002', [first], part)]).chapters[0].paragraphs.length === 1;
+  const continues = { head: 'continues' };
+  assert.ok(joins('太郎は峠を', '越えた。', continues), '文の途中で、続きと答えていればつなぐ');
+  assert.ok(joins('「待て。', '行くな。」', continues), '会話が閉じていなければつなぐ');
+  assert.ok(!joins('それでよい。', 'すぐに歩け。', continues), '文が終わっていれば、続きと答えていてもつながない');
+  assert.ok(joins(LONG, '裏が痛い。', { head: 'new' }), '文の途中なら、続きでないと答えていてもつなぐ');
+  assert.ok(!joins('架空太郎', '朝になった。', { head: 'new' }), '短い行（扉の著者名など）はつながない');
+  assert.ok(!joins('朝。', '昼。', { head: 'new' }));
+  assert.ok(!joins('「待て。」', '太郎は走った。', continues), '会話の段落は終わっている');
+  assert.ok(!joins('太郎は言った。', '「待て。」', continues), '会話は新しい段落');
+  assert.ok(!joins(LONG, '裏が痛い。', { head: 'break' }), '空行の後はつながない');
+  const old = scanDoc('p002', ['裏が痛い。']);
+  delete old.part; // 前の版の API の応答
+  assert.strictEqual(mergeScans([scanDoc('p001', [LONG]), old]).chapters[0].paragraphs.length, 2);
+});
+
+test('小説の取り込み: 分け目の空行を、シーンの区切りの候補として残す', () => {
+  const breakBefore = (tail, head) => mergeScans([
+    scanDoc('p001', [LONG], { tail_break: tail }), scanDoc('p002', ['次の朝。'], { head })
+  ]).chapters[0].paragraphs.map((p) => p.break_before);
+  assert.deepStrictEqual(breakBefore(true, 'continues'), [false, true]);
+  assert.deepStrictEqual(breakBefore(false, 'break'), [false, true]);
+  // 挿絵だけのページを挟んでも残る。まとめたものに足しても残る（1回ずつ保存して足していく）
+  const first = mergeScans([scanDoc('p001', ['朝。'], { tail_break: true }), scanDoc('p002', [])]);
+  const merged = norm(context.mergeNovelDocs([first, context.nameNovelPart(scanDoc('p003', ['夜。']), '架空の峠')]));
+  assert.deepStrictEqual(merged.chapters[0].paragraphs.map((p) => p.break_before), [false, true]);
+});
+
+test('小説の取り込み: 前の回までに何度も出た名前を、名簿と一緒に送る', () => {
+  const merged = mergeScans([
+    scanDoc('p001', ['朝。'], { name_counts: { 巳之助: 3, 己之助: 1 } }),
+    scanDoc('p002', ['昼。'], { name_counts: { 巳之助: 2 } })
+  ]);
+  assert.deepStrictEqual(merged.part.name_counts, { 巳之助: 5, 己之助: 1 });
+  assert.deepStrictEqual(norm(context.novelNamesToSend(['太郎'], merged)), ['太郎', '巳之助']);
+  assert.deepStrictEqual(norm(context.novelNamesToSend(['巳之助'], merged)), ['巳之助']);
+  assert.deepStrictEqual(norm(context.novelNamesToSend(['太郎'], null)), ['太郎']);
+});
+
 // ---- 伝播の影響を調べる（#74 の不具合。読むだけ） ----
 
 function dmgRow(volume, title, scene, values) {

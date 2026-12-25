@@ -2118,6 +2118,46 @@ test('小説の取り込み（画像）: 画像は名前の順に1枚ずつ起�
   assert.ok(Object.values(context.__files).some((f) => f.name === '画像.paragraphs.json'));
 });
 
+test('小説の取り込み（画像）: 見出しの無い画像は作品名の1章になり、分け目の段落と名前がつながる', () => {
+  const context = novelContext({ files: [1, 2, 3].map((n) => ({ id: 'img-' + n, name: 'p00' + n + '.png', content: '' })) });
+  const texts = {
+    'p001.png': ['朝になった。', '巳之助は長い峠の道を朝から夕方まで休まずに歩いて、足の'],
+    'p002.png': ['裏が痛くなった。', '夜になった。'], 'p003.png': ['次の朝になった。']
+  };
+  context.__ingestFor = (payload) => {
+    const name = payload.filename.replace('.png', '');
+    return {
+      title: name, author: '', colophon: '', paragraph_count: 2, source_pages: null, method: 'transcription',
+      chapters: [{ title: name, paragraphs: texts[payload.filename].map((text, i) => ({
+        paragraph_id: name + '-' + i, number: i + 1, text, kind: '地の文', rubies: [], break_before: false
+      })) }],
+      part: { head: name === 'p002' ? 'continues' : 'new', tail_break: false, name_counts: { 巳之助: 5 } }
+    };
+  };
+  // 途中で止めて再開しても同じになる
+  vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 0;', context);
+  vm.runInContext('ingestNovel()', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const firstRows = JSON.stringify(context.__novelSheet().rows.slice(0, 2));
+  vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 60000;', context);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('ingestNovel()', context);
+
+  const rows = context.__novelSheet().rows;
+  assert.deepStrictEqual(rows.map((r) => [r[col.TITLE - 1], r[col.PARAGRAPH - 1], r[col.PARAGRAPH_ID - 1]]), [
+    [NOVEL, 1, 'p001-0'], [NOVEL, 2, 'p001-1'], [NOVEL, 3, 'p002-1'], [NOVEL, 4, 'p003-0']
+  ]);
+  assert.strictEqual(JSON.stringify(rows.slice(0, 2)), firstRows, '書いた行は書き換えない');
+  const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.characters);
+  assert.deepStrictEqual(sent, [undefined, ['巳之助'], ['巳之助']]);
+
+  // 分析には、つないだ本文が1つの章として1回で送られる
+  vm.runInContext('runTextAnnotation()', context);
+  const annotate = context.__calls.filter((c) => c.url.endsWith('/annotate-text'));
+  assert.strictEqual(annotate.length, 1);
+  assert.strictEqual(annotate[0].payload.paragraphs[1].text, texts['p001.png'][1] + '裏が痛くなった。');
+});
+
 test('小説の取り込み（PDF）: 時間切れで止まっても、次の実行で続きから進み、行は重ならない', () => {
   const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
   context.__ingestFor = pdfIngest;

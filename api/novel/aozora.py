@@ -28,7 +28,9 @@ _UNICODE = re.compile(r"U\+([0-9A-Fa-f]{4,6})")
 _NOTE = re.compile(r"［＃[^］]*］")
 _RUBY = re.compile(r"《([^》]*)》")
 _SCENE_MARK = re.compile(r"^[＊*◇◆□■○●☆★・\s]+$")
-_KANJI = re.compile(r"[\u3400-\u9fff\uf900-\ufaff々〆ヶ〓\U00020000-\U0003ffff]")
+# ルビの付く漢字の続きとみなす字（正規表現の文字の組）
+KANJI_CLASS = r"[\u3400-\u9fff\uf900-\ufaff々〆ヶ〓\U00020000-\U0003ffff]"
+_KANJI = re.compile(KANJI_CLASS)
 # 字下げなどの注記が付いた行は、括弧で始まっても心の声にしない（注記・結びの文のため）
 _INDENT_NOTE = re.compile(r"^［＃(地付き|地から|ここから|[０-９0-9]+字下げ)")
 
@@ -77,6 +79,27 @@ class Chapter:
     paragraphs: list[Paragraph] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class PartInfo:
+    """作品を分けて起こしたときの1回分を、前後の回とつなぐための情報（つなぐのは GAS）。
+
+    Attributes:
+        head: 最初の段落の頭。前からの続きなら HEAD_CONTINUES、前に空行があれば HEAD_BREAK、
+            どちらでもなければ HEAD_NEW。
+        tail_break: 最後の段落の後に空行がある。
+        name_counts: 似た字を含む並びの数（names.py）。後の回で名前を寄せるために足し合わせる。
+    """
+
+    head: str
+    tail_break: bool
+    name_counts: dict[str, int]
+
+
+HEAD_CONTINUES = "continues"
+HEAD_BREAK = "break"
+HEAD_NEW = "new"
+
+
 @dataclass
 class NovelDocument:
     """取り込んだ作品。
@@ -86,12 +109,14 @@ class NovelDocument:
         author: 著者。
         chapters: 章の列。見出しが無ければ、題名を名前にした1章。
         colophon: 末尾の記載事項（底本など）。出典の記録に使う。
+        part: 分けて起こした1回分の情報。画像・PDF の文字起こしのときだけ入る。
     """
 
     title: str
     author: str
     chapters: list[Chapter]
     colophon: str = ""
+    part: PartInfo | None = None
 
 
 def decode_text(data: bytes) -> str:

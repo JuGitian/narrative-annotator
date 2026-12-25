@@ -5,7 +5,7 @@
 
 import pytest
 
-from api.novel.names import apply_fixes, name_fixes
+from api.novel.names import apply_fixes, name_fixes, similar_counts
 
 
 def _text(right: str, wrong: str, rights: int, wrongs: int) -> str:
@@ -80,3 +80,14 @@ class TestApplyFixes:
     @pytest.mark.parametrize("text", ["自己紹介", "己の道"])
     def test_名前でない語は変えない(self, text: str) -> None:
         assert apply_fixes(text, {"己之助": "巳之助"}) == text
+
+
+class TestSimilarCounts:
+    """分けて呼んだ結果を通して、本文の多数を数えるための並び。"""
+
+    def test_似た字を含む漢字とカタカナの並びを数える(self) -> None:
+        text = "巳之助は来た。メーテルは巳之助を見た。"
+        assert similar_counts(text) == {"巳之助": 2, "メーテ": 1, "ーテル": 1}
+
+    def test_ひらがなの入る並びと_似た字の無い並びは数えない(self) -> None:
+        assert similar_counts("その日の朝。山田太郎。") == {}
