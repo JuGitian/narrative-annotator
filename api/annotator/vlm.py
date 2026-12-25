@@ -221,6 +221,7 @@ class VlmSceneAnnotator:
         context: str,
         start_scene: int,
         emotions: "EmotionTaxonomy | None" = None,
+        model: str | None = None,
     ) -> list[dict]:
         """ページ群をシーンに分割してアノテーションする。
 
@@ -232,6 +233,7 @@ class VlmSceneAnnotator:
             start_scene: シーン番号の開始値。話ごとに1から振り直すため
                 呼び出し側が決める。
             emotions: 感情の体系。渡すと感情の項目も推定させる。
+            model: この呼び出しだけ使うモデル（作品ごとの指定）。省略時は既定。
 
         Returns:
             シーン単位のアノテーション（panel_numbers を含む）。
@@ -243,7 +245,7 @@ class VlmSceneAnnotator:
             pages, taxonomy, characters, context, start_scene, emotions,
             cache_friendly=cache_friendly_from_env(),
         )
-        response = self._generate_with_retry(request)
+        response = self._generate_with_retry(request, model_id=model)
         return parse_scenes(response.text, characters)
 
     def _generate_with_retry(

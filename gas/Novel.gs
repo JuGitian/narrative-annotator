@@ -98,11 +98,13 @@ function ingestNovel() {
 
   // 画像・PDF では、名簿の名前と似た字を取り違えた表記（巳之助 → 己之助）を API が寄せる
   var names = novelNeedsTranscription(progress.kind) ? readCharacters_(work.name) : [];
+  // 作品ごとのモデル（works の「モデル」列）も、文字起こし（画像を見る AI）のときだけ送る
+  var visionModel = novelNeedsTranscription(progress.kind) ? work.model : '';
   var startedAt = Date.now();
   var done = false;
   for (;;) {
     var unit = progress.units[progress.next];
-    var part = callNovelApi_('/novel/ingest', novelIngestPayload(unit, names));
+    var part = callNovelApi_('/novel/ingest', novelIngestPayload(unit, names, visionModel));
     // PDF は最初の応答で全ページ数が分かるので、残りの範囲を足す
     if (progress.kind === 'pdf' && progress.next === 0 && part.source_pages) {
       progress.units = pdfPageRanges(part.source_pages, PDF_PAGES_PER_CALL).map(function (range) {

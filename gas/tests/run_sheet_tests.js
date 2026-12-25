@@ -1824,6 +1824,63 @@ test('AI の記録: 同じ実行（開始時刻）の2回目の呼び出しは�
   assert.deepStrictEqual(JSON.parse(files[0].content).records.map((r) => r.id), ['P1', 'P2']);
 });
 
+// 作品ごとのモデル（works の「モデル」列）は、文字の分析だけでなく、画像を見る AI
+// （小説の文字起こし・漫画の分析）にも効かせる（docs/NOVEL_DESIGN.md §4）
+test('小説の取り込み: PDF の文字起こしに、作品のモデルを送る', () => {
+  const context = novelContext({ model: 'gemini-3.8-flash', files: [{ id: 'pdf-1', name: 'a.pdf', content: 'x' }] });
+  vm.runInContext('ingestNovel()', context);
+  const ingest = context.__calls.find((c) => c.url.endsWith('/novel/ingest'));
+  assert.strictEqual(ingest.payload.model, 'gemini-3.8-flash');
+});
+
+test('小説の取り込み: TXT は AI を使わないので、モデルを送らない', () => {
+  const context = novelContext({ model: 'gemini-3.8-flash' });
+  vm.runInContext('ingestNovel()', context);
+  const ingest = context.__calls.find((c) => c.url.endsWith('/novel/ingest'));
+  assert.strictEqual(ingest.payload.model, undefined);
+});
+
+function mangaBatchContext(model) {
+  const context = defaultContext();
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  const row = new Array(vm.runInContext('WORKS_HEADERS.length', context)).fill('');
+  row[worksCol.NAME - 1] = '試しの漫画';
+  row[worksCol.SUFFIX - 1] = '試しの漫画';
+  row[worksCol.MODEL - 1] = model;
+  context.__sheets.works.rows.push(row);
+  vm.runInContext('resetWorkSuffixCache_()', context);
+  context.__sent = [];
+  vm.runInContext(`
+    getAnnotateProgress = function () {
+      return { work: '試しの漫画', title: '第1話', fileId: 'f', pageIndex: 0, nextScene: 1,
+        context: '', sceneCount: 0, startedAt: 0 };
+    };
+    listPagesForTitle_ = function () { return [{ volume: '1', page: 1, panels: [] }]; };
+    warmUpApi_ = function () {};
+    writeAnnotations = function () { return { updated: 0 }; };
+    recordAiOutput_ = function () { return true; };
+    saveAnnotateProgress_ = function () {};
+    finishAnnotation_ = function () {};
+    callAnnotateApi_ = function (payload) {
+      __sent.push(payload);
+      return { panels: [], characters: [], next_scene: 1, context: '', scene_count: 0, model: 'm' };
+    };`, context);
+  return context;
+}
+
+test('漫画の AI 分析: 作品のモデルを /annotate に送る', () => {
+  const context = mangaBatchContext('gemini-3.8-flash');
+  vm.runInContext('processAnnotationBatch_()', context);
+  assert.strictEqual(context.__sent.length, 1);
+  assert.strictEqual(context.__sent[0].model, 'gemini-3.8-flash');
+});
+
+test('漫画の AI 分析: 作品のモデルが空なら空で送る（API の既定を使う）', () => {
+  const context = mangaBatchContext('');
+  vm.runInContext('processAnnotationBatch_()', context);
+  assert.strictEqual(context.__sent[0].model, '');
+});
+
 test('小説の分析: 取り込む前なら、取り込みを案内して API を呼ばない', () => {
   const context = novelContext();
   vm.runInContext('runTextAnnotation()', context);

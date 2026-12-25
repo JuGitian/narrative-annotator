@@ -329,19 +329,23 @@ function mergeNovelDocs(docs) {
 }
 
 /**
- * /novel/ingest に送る中身。名簿があれば characters に入れる。
+ * /novel/ingest に送る中身。名簿があれば characters に、作品のモデルがあれば model に入れる。
  *
  * 途中の記録に残す単位（unit）は変えない。続きから進めるときに、そのときの名簿を送るため。
  *
  * @param {{drive_file_id: string, filename: string, page_range: (Array<number>|undefined)}} unit 取り込みの1回分
  * @param {Array<string>} names 登場人物の名簿（_characters_<作品>）
+ * @param {string} model 作品のモデル（文字起こしのときだけ渡す。空なら送らない）
  * @return {Object} 送る中身
  */
-function novelIngestPayload(unit, names) {
-  if (!names || names.length === 0) return unit;
+function novelIngestPayload(unit, names, model) {
+  var hasNames = Boolean(names && names.length > 0);
+  if (!hasNames && !model) return unit;
   var payload = {};
   Object.keys(unit).forEach(function (key) { payload[key] = unit[key]; });
-  payload.characters = names.slice();
+  if (hasNames) payload.characters = names.slice();
+  // 作品ごとのモデル（works の「モデル」列）。文字起こし（画像を見る AI）に使う
+  if (model) payload.model = model;
   return payload;
 }
 

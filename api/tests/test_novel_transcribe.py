@@ -246,6 +246,20 @@ class TestPageTranscriber:
         assert call["contents"][0].inline_data.data.startswith(b"\x89PNG")
         assert call["config"].temperature == 0
 
+    def test_model_for_this_call_is_sent_to_vertex(self) -> None:
+        transcriber, models = _transcriber(_answer(("body", "朝。")))
+
+        transcriber.transcribe_page(Image.new("L", (28, 40), 255), model="gemini-3.8-flash")
+
+        assert models.calls[0]["model"] == "gemini-3.8-flash"
+
+    def test_transcribe_document_passes_the_model_to_every_page(self) -> None:
+        fake = ShadeTranscriber({200: RIGHT_ANSWER, 60: LEFT_ANSWER})
+
+        transcribe_document(load_page_images(_image_bytes(_spread()), "a.png"), "題", fake, model="gemini-3.8-flash")
+
+        assert fake.models == ["gemini-3.8-flash", "gemini-3.8-flash"]
+
     def test_blocked_answer_tells_the_reason(self) -> None:
         transcriber, _ = _transcriber(None)
 
@@ -260,8 +274,10 @@ class ShadeTranscriber:
 
     def __init__(self, answers: dict[int, str | None]) -> None:
         self.answers = answers
+        self.models: list[str | None] = []
 
-    def transcribe_page(self, image: Image.Image) -> PageText:
+    def transcribe_page(self, image: Image.Image, model: str | None = None) -> PageText:
+        self.models.append(model)
         shade = image.getpixel((image.width // 2, image.height // 2))
         nearest = min(self.answers, key=lambda key: abs(key - shade))
         return parse_page_text(self.answers[nearest])

@@ -509,6 +509,8 @@ class AnnotateRequest(BaseModel):
     characters: list[str] = Field(default_factory=list)
     pages: list[AnnotatePageIn]
     context: str = ""
+    # 作品ごとのモデル（works の「モデル」列）。空なら用途 vision の既定
+    model: str = ""
 
 
 class AnnotatedPanelOut(BaseModel):
@@ -562,6 +564,7 @@ def annotate(
     複製して返す。どのシーンにも割り当たらなかったコマも空の行として返し、
     シートの行と1対1を保つ。
     """
+    model = _vision_model_or_400(request.model)
     taxonomy = Taxonomy.from_dict(request.taxonomy)
     emotions = EmotionTaxonomy.from_dict(request.emotions)
     pdf_bytes = download_pdf_or_404(drive_download, request.drive_file_id)
@@ -596,6 +599,7 @@ def annotate(
         request.context,
         request.start_scene,
         emotions,
+        model=model,
     )
 
     panel_refs = [
@@ -625,7 +629,7 @@ def annotate(
     )
 
     return AnnotateResponse(
-        model=getattr(annotator, "model_id", "unknown"),
+        model=model or getattr(annotator, "model_id", "unknown"),
         scene_count=len(scenes),
         next_scene=next_scene,
         context=context,
@@ -771,6 +775,8 @@ class NovelIngestRequest(BaseModel):
     page_range: tuple[int, int] | None = None
     # 登場人物の名簿（_characters_<作品>）。画像・PDF で、似た字を取り違えた名前を寄せる
     characters: list[str] = Field(default_factory=list)
+    # 作品ごとのモデル（works の「モデル」列）。文字起こしにだけ使う。空なら用途 vision の既定
+    model: str = ""
 
 
 @app.post("/novel/ingest", dependencies=[Depends(require_api_key)])
@@ -787,6 +793,7 @@ def novel_ingest(
     応答の method は text（TXT・EPUB）・text_layer（PDF の文字の層）・transcription（文字起こし）。URL からの取り込みはしない
     （docs/NOVEL_DESIGN.md §1）。保存と、シートへの書き込みは GAS が行う。
     """
+    model = _vision_model_or_400(request.model)
     data = download_pdf_or_404(drive_download, request.drive_file_id)
     title = PurePosixPath(request.filename).stem
     if PurePosixPath(request.filename).suffix.lower() == ".pdf":
@@ -803,7 +810,7 @@ def novel_ingest(
         for _ in images:
             require_llm_quota(limiter)
         try:
-            doc = transcribe_document(images, title, transcriber, request.characters)
+            doc = transcribe_document(images, title, transcriber, request.characters, model=model)
         except TranscriptionError as error:
             raise HTTPException(status_code=502, detail=str(error)) from None
         # PDF は GAS が page_range で分けて呼ぶので、全ページ数を返す
@@ -817,6 +824,21 @@ def novel_ingest(
     except UnsupportedNovelFormat as error:
         raise HTTPException(status_code=415, detail=str(error)) from None
     return {**document_to_dict(doc), "source_pages": None, "method": "text"}
+
+
+def _vision_model_or_400(requested: str) -> str | None:
+    """作品ごとの画像を見るモデルの指定を確かめる。空なら None（器の既定を使う）。
+
+    単価を確かめていないモデルは 400 にする（AI を呼ぶ前に止め、上限も使わない）。
+    """
+    if not requested:
+        return None
+    from api.annotator.models import model_for_purpose
+
+    try:
+        return model_for_purpose("vision", requested)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
 
 
 def _pdf_page_count(data: bytes, filename: str) -> int | None:

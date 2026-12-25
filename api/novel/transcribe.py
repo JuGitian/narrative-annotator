@@ -254,11 +254,12 @@ class PageTranscriber(VlmSceneAnnotator):
         super().__init__(model_id)
         self._client_lock = threading.Lock()
 
-    def transcribe_page(self, image: Image.Image) -> PageText:
+    def transcribe_page(self, image: Image.Image, model: str | None = None) -> PageText:
         """1ページを文字に起こす。複数のスレッドから呼んでよい。
 
         Args:
             image: ページ画像（見開きは分けておく）。
+            model: この呼び出しだけ使うモデル（作品ごとの指定）。省略時は既定。
 
         Returns:
             1ページの文字起こし。
@@ -277,7 +278,7 @@ class PageTranscriber(VlmSceneAnnotator):
             system_prompt=TRANSCRIBE_SYSTEM_PROMPT,
             temperature=0,
         )
-        response = self._generate_with_retry(request, endpoint="novel-transcribe")
+        response = self._generate_with_retry(request, model_id=model, endpoint="novel-transcribe")
         try:
             return parse_page_text(response.text)
         except TranscriptionError as error:
@@ -349,6 +350,7 @@ def transcribe_document(
     title: str,
     transcriber: PageTranscriber,
     names: Sequence[str] = (),
+    model: str | None = None,
 ) -> NovelDocument:
     """ページ画像を文字に起こし、章と段落に分ける。
 
@@ -357,6 +359,7 @@ def transcribe_document(
         title: 題名（ファイル名から付ける）。
         transcriber: 文字起こしの器。
         names: 登場人物の名簿。名前と似た字が1字違う表記を名前に寄せる（names.py）。
+        model: 全ページに使うモデル（作品ごとの指定）。省略時は既定。
 
     Returns:
         取り込んだ作品（TXT を取り込んだときと同じ形）。
@@ -367,7 +370,7 @@ def transcribe_document(
     def work(item: tuple[int, Image.Image]) -> PageText:
         number, image = item
         try:
-            return transcriber.transcribe_page(image)
+            return transcriber.transcribe_page(image, model=model)
         except TranscriptionError as error:
             raise TranscriptionError(f"{number} 枚目のページ: {error}") from error
 

@@ -2136,6 +2136,22 @@ test('AI の記録: 読めない中身は捨てずに、新しい記録の先頭
   assert.deepStrictEqual(log.records, [{ id: 'P1' }]);
 });
 
+
+// ---- 作品ごとのモデル（works の「モデル」列）を、文字起こしにも送る ----
+
+test('小説の取り込み: 作品のモデルを、文字起こしの依頼に入れる（元の unit は変えない）', () => {
+  const unit = { drive_file_id: 'f', filename: 'a.pdf', page_range: [1, 8] };
+  assert.deepStrictEqual(norm(context.novelIngestPayload(unit, [], 'gemini-3.8-flash')),
+    { drive_file_id: 'f', filename: 'a.pdf', page_range: [1, 8], model: 'gemini-3.8-flash' });
+  assert.deepStrictEqual(norm(context.novelIngestPayload(unit, ['巳之助'], 'm')).characters, ['巳之助']);
+  assert.strictEqual(unit.model, undefined);
+});
+
+test('小説の取り込み: モデルが空なら送らない（API の既定を使う）', () => {
+  const unit = { drive_file_id: 'f', filename: 'a.pdf' };
+  assert.deepStrictEqual(norm(context.novelIngestPayload(unit, [], '')), unit);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

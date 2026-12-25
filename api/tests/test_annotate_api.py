@@ -29,13 +29,17 @@ def _make_pdf(page_count: int) -> bytes:
 
 
 class FakeAnnotator:
-    """コマ番号1〜2を第1シーン、3を第2シーンに割り当てるフェイク。"""
+    """コマ番号1〜2を第1シーン、3を第2シーンに割り当てるフェイク。渡されたモデル名を覚える。"""
 
     model_id = "fake/v1"
 
+    def __init__(self) -> None:
+        self.models: list[str | None] = []
+
     def annotate_pages(
-        self, pages, taxonomy, characters, context, start_scene, emotions=None
+        self, pages, taxonomy, characters, context, start_scene, emotions=None, model=None
     ):
+        self.models.append(model)
         return [
             {
                 "scene": start_scene,
@@ -74,11 +78,13 @@ TAXONOMY = {
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("API_KEY", TEST_API_KEY)
-    app.dependency_overrides[get_annotator] = lambda: FakeAnnotator()
+    fake = FakeAnnotator()
+    app.dependency_overrides[get_annotator] = lambda: fake
     app.dependency_overrides[get_drive_downloader] = lambda: (
         lambda file_id: _make_pdf(3)
     )
     with TestClient(app) as test_client:
+        test_client.fake = fake  # type: ignore[attr-defined]
         yield test_client
     app.dependency_overrides.clear()
 
@@ -161,7 +167,7 @@ class TestAnnotate:
         class BadAnnotator(FakeAnnotator):
             def annotate_pages(
                 self, pages, taxonomy, characters, context, start,
-                emotions=None
+                emotions=None, model=None
             ):
                 return [{
                     "scene": start, "panel_numbers": [1],
@@ -185,7 +191,7 @@ class TestAnnotate:
         class PartialAnnotator(FakeAnnotator):
             def annotate_pages(
                 self, pages, taxonomy, characters, context, start,
-                emotions=None
+                emotions=None, model=None
             ):
                 return [{
                     "scene": start, "panel_numbers": [1],
@@ -262,3 +268,28 @@ def test_does_not_return_characters_already_known(client: TestClient) -> None:
     )
     assert response.status_code == 200
     assert response.json()["characters"] == []
+
+
+class TestModelPerWork:
+    """作品ごとのモデル（works の「モデル」列）を、漫画の分析にも効かせる（docs/NOVEL_DESIGN.md §4）。"""
+
+    def _post(self, client: TestClient, **overrides):
+        return client.post("/annotate", json=_payload(**overrides), headers={"X-Api-Key": TEST_API_KEY})
+
+    def test_model_override_is_passed_and_reported(self, client: TestClient) -> None:
+        body = self._post(client, model="gemini-3.8-flash").json()
+
+        assert client.fake.models == ["gemini-3.8-flash"]  # type: ignore[attr-defined]
+        assert body["model"] == "gemini-3.8-flash"
+
+    def test_without_override_uses_the_default(self, client: TestClient) -> None:
+        body = self._post(client).json()
+
+        assert client.fake.models == [None]  # type: ignore[attr-defined]
+        assert body["model"] == "fake/v1"
+
+    def test_unknown_model_override_is_400(self, client: TestClient) -> None:
+        response = self._post(client, model="some-unknown-model")
+
+        assert response.status_code == 400
+        assert client.fake.models == []  # type: ignore[attr-defined]

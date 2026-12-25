@@ -168,3 +168,15 @@ def test_off_values_keep_the_default_order(monkeypatch, value) -> None:
     monkeypatch.setenv(CACHE_ENV, value)
     call, _ = _send()
     assert _kinds(call["contents"]) == ["image", "image", "text"]
+
+
+def test_model_for_this_call_is_sent_to_vertex() -> None:
+    """作品ごとのモデルは、その呼び出しだけに使う（器の既定は変えない）。"""
+    annotator = VlmSceneAnnotator("gemini-3.5-flash-lite")
+    models = FakeModels()
+    annotator._client = SimpleNamespace(models=models)
+
+    annotator.annotate_pages(_pages(), TAXONOMY, ["人物A"], "", 1, EMOTIONS, model="gemini-3.8-flash")
+    annotator.annotate_pages(_pages(), TAXONOMY, ["人物A"], "", 1, EMOTIONS)
+
+    assert [call["model"] for call in models.calls] == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]

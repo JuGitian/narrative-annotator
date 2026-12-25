@@ -31,7 +31,9 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     app.dependency_overrides[get_drive_downloader] = lambda: files.__getitem__
     app.dependency_overrides[get_novel_transcriber] = lambda: fake
     app.dependency_overrides[get_llm_limiter] = lambda: limiter
-    yield TestClient(app)
+    test_client = TestClient(app)
+    test_client.fake = fake  # type: ignore[attr-defined]
+    yield test_client
     app.dependency_overrides.clear()
 
 
@@ -116,3 +118,26 @@ class TestSourcePages:
     def test_image_and_txt_have_no_page_count(self, client: TestClient) -> None:
         assert _ingest(client, "png", "a.png").json()["source_pages"] is None
         assert _ingest(client, "txt", "a.txt").json()["source_pages"] is None
+
+
+class TestModelPerWork:
+    """作品ごとのモデルを、小説の文字起こし（画像を見る AI）にも効かせる。"""
+
+    def test_transcription_uses_the_work_model(self, client: TestClient) -> None:
+        response = _ingest(client, "png", "a.png", model="gemini-3.8-flash")
+
+        assert response.status_code == 200
+        assert client.fake.models == ["gemini-3.8-flash", "gemini-3.8-flash"]  # type: ignore[attr-defined]
+
+    def test_without_model_uses_the_default(self, client: TestClient) -> None:
+        _ingest(client, "png", "a.png")
+
+        assert client.fake.models == [None, None]  # type: ignore[attr-defined]
+
+    def test_unknown_model_is_400_before_any_call(self, client: TestClient) -> None:
+        response = _ingest(client, "png", "a.png", model="some-unknown-model")
+
+        assert response.status_code == 400
+        assert client.fake.models == []  # type: ignore[attr-defined]
+        # 上限（3 回）を使っていない
+        assert _ingest(client, "png", "a.png").status_code == 200

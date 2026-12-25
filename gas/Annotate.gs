@@ -154,6 +154,9 @@ function processAnnotationBatch_() {
   var emotions = readEmotions_();
   var characters = readCharacters_(progress.work);
   var pages = listPagesForTitle_(progress.title, progress.work);
+  // 作品ごとのモデル（works の「モデル」列）。空なら API の既定（用途 vision）
+  var registered = findWork_(progress.work);
+  var model = registered ? registered.model : '';
 
   warmUpApi_();
 
@@ -177,6 +180,7 @@ function processAnnotationBatch_() {
         emotions: emotions,
         characters: characters,
         context: progress.context,
+        model: model,
         pages: chunk.map(function (page) {
           return {
             page: page.page,
