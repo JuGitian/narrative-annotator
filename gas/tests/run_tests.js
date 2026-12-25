@@ -2341,6 +2341,27 @@ test('段落の直し: 画面とサーバーで同じ操作を続けても、段
   }
 });
 
+test('章の直し（画面）: 分ける・つなぐ・題を、サーバーが順に当てられる形にする', () => {
+  const rows = [trow('a', '一', 1), trow('b', '二', 1, { newChapter: '後編' }), trow('c', '三', 2)];
+  assert.deepStrictEqual(norm(context.novelEditChapterOps(rows, {})), [{ op: 'splitChapter', id: 'b', title: '後編' }]);
+  // 後ろの章とつなぐのは最後の段落から、前の章とつなぐ・題は最初の段落から数える（分けた後でも合う）
+  assert.deepStrictEqual(norm(context.novelEditChapterOps(rows, { through: 'p003', title: '前編' })), [
+    { op: 'splitChapter', id: 'b', title: '後編' },
+    { op: 'mergeChapters', id: 'c', throughTitle: 'p003' },
+    { op: 'title', id: 'a', title: '前編' }]);
+  assert.deepStrictEqual(norm(context.novelEditChapterOps([rows[0]], { from: 'p001' })), [
+    { op: 'mergeChapters', fromTitle: 'p001', through: 'a' }]);
+  assert.deepStrictEqual(norm(context.novelEditChapterOps([rows[0]], {})), []);
+});
+
+test('章の直し（画面）: 題が空・同じ巻にある・ほかで付けたばかりなら、理由を返す', () => {
+  const rows = [trow('a', '一', 1), trow('b', '二', 1, { newChapter: '後編' })];
+  assert.strictEqual(context.novelEditTitleError('新', ['前編'], rows), '');
+  assert.match(context.novelEditTitleError(' ', ['前編'], rows), /空/);
+  assert.match(context.novelEditTitleError('前編', ['前編'], rows), /同じ題/);
+  assert.match(context.novelEditTitleError('後編', ['前編'], rows), /同じ題/);
+});
+
 test('小説のビューワー: ルビを読みつきの区切りに分ける（付く字の位置は本文の何文字目か）', () => {
   const parts = norm(context.novelEditRubyParts('メロスは激怒した。', [{ base: '激怒', reading: 'げきど', start: 4 }]));
   assert.deepStrictEqual(parts, [

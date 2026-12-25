@@ -87,6 +87,8 @@ function makeSheet(name, width, rows) {
         setValue(value) { return this.setValues([[value]]); },
         setBackground() { return this; },
         setFontWeight() { return this; },
+        // 題を文字として書く指定（「1-2」が日付に変わるのを防ぐ）。指定した範囲を記録する
+        setNumberFormat(format) { (sheet.formats = sheet.formats || []).push({ row, col, numRows, format }); return this; },
         insertCheckboxes() { return this; },
         // 入力規則（選択肢）を記録する。正解の入力シートの選択肢を確かめる
         setDataValidation(rule) { (sheet.validations = sheet.validations || []).push({ col, rule }); return this; },
@@ -2897,6 +2899,139 @@ test('同じ文が前の巻にもあって行の無い段落は、直しても�
   saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
   assert.strictEqual(paragraphIds(context).length, 4);
   assert.strictEqual(novelRow(context, 'tb')[col.VOLUME - 1], '前の巻');
+});
+
+// ---- 小説の章をつなぐ・分ける・題を直す ----
+
+/** 画像を1枚ずつ取り込んだ前の版の作品（1枚ごとに章ができている）を作り、分析しておく。 */
+function pagedContext() {
+  const context = novelContext();
+  const paragraph = (id, number, text) => ({ paragraph_id: id, number, text, kind: '地の文', rubies: [], break_before: false });
+  context.__ingestFor = () => ({
+    title: '話', author: '', colophon: '', paragraph_count: 6,
+    chapters: ['p001', 'p002', 'p003'].map((title, i) => ({
+      title, paragraphs: [paragraph('x' + i, 1, title + 'の一。'), paragraph('y' + i, 2, title + 'の二。')]
+    }))
+  });
+  vm.runInContext('ingestNovel()', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  // 章ごとに、シーン 1・2（あらすじは段落ごとに違う）
+  context.__novelSheet().rows.forEach((row, i) => {
+    row[col.SCENE - 1] = (i % 2) + 1;
+    row[col.SYNOPSIS - 1] = 'あらすじ' + i;
+  });
+  return context;
+}
+
+function novelColumn(context, key) {
+  return Object.fromEntries(liveIds(context).map((id) => [id, novelCell(context, id, key)]));
+}
+
+const PAGED_IDS = ['x0', 'y0', 'x1', 'y1', 'x2', 'y2'];
+const byPagedId = (values) => Object.fromEntries(PAGED_IDS.map((id, i) => [id, values[i]]));
+
+test('章をつなぐ: 後ろの章をまとめて1つにし、シーン番号を続きにして、値は変えない', () => {
+  const context = pagedContext();
+  const synopses = novelColumn(context, 'SYNOPSIS');
+
+  saveEdits(context, { chapterOps: [{ op: 'mergeChapters', id: 'y0', throughTitle: 'p003' }] });
+
+  assert.deepStrictEqual(novelJson(context, '.edited.json').chapters.map((c) => [c.title, c.paragraphs.length]), [['p001', 6]]);
+  assert.deepStrictEqual(novelColumn(context, 'TITLE'), byPagedId(Array(6).fill('p001')));
+  assert.deepStrictEqual(novelColumn(context, 'SCENE'), byPagedId([1, 2, 3, 4, 5, 6]));
+  assert.deepStrictEqual(novelColumn(context, 'PARAGRAPH'), byPagedId([1, 2, 3, 4, 5, 6]));
+  assert.deepStrictEqual(novelColumn(context, 'SYNOPSIS'), synopses);
+  assert.deepStrictEqual(editMarks(context), byPagedId(['', '', '章の区切り（要再分析）', '', '章の区切り（要再分析）', '']));
+});
+
+test('章をつなぐ: 前の章とつなぐと、前の章の題になる。シートで直した題を使う', () => {
+  const context = pagedContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  ['x0', 'y0'].forEach((id) => { novelRow(context, id)[col.TITLE - 1] = '第一章'; });
+  saveEdits(context, { chapterOps: [{ op: 'mergeChapters', fromTitle: '第一章', through: 'x1' }] });
+  assert.deepStrictEqual(novelColumn(context, 'TITLE'), byPagedId(['第一章', '第一章', '第一章', '第一章', 'p003', 'p003']));
+  assert.deepStrictEqual(novelColumn(context, 'SCENE'), byPagedId([1, 2, 3, 4, 1, 2]));
+});
+
+test('章を分ける: 後半だけシーン番号を 1 から振り直し、境目の両側に印を付ける', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  saveEdits(context, { chapterOps: [{ op: 'splitChapter', id: 'tc', title: '一の二' }] });
+
+  assert.deepStrictEqual(novelJson(context, '.edited.json').chapters.map((c) => [c.title, c.paragraphs.map((p) => p.number)]),
+    [['', [1, 2]], ['一の二', [1]], ['二', [1]]]);
+  assert.deepStrictEqual(novelColumn(context, 'TITLE'), { ta: '試しの話', tb: '試しの話', tc: '一の二', td: '二' });
+  assert.deepStrictEqual(novelColumn(context, 'SCENE'), { ta: 1, tb: 1, tc: 1, td: 1 });
+  assert.deepStrictEqual(editMarks(context), { ta: '', tb: '章の区切り（要再分析）', tc: '章の区切り（要再分析）', td: '' });
+  // 題は文字として書く（「1-2」が日付に変わらないように）
+  assert.deepStrictEqual(context.__novelSheet().formats, [{ row: 4, col: col.TITLE, numRows: 1, format: '@' }]);
+});
+
+test('章の題を直す: 題だけを変え、シーン番号は変えず、要再分析にもしない', () => {
+  const context = pagedContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  novelRow(context, 'y1')[col.SCENE - 1] = 5; // 分析者が振った、飛びのある番号
+  saveEdits(context, { chapterOps: [{ op: 'title', id: 'x1', title: '第二章' }] });
+  assert.deepStrictEqual(novelColumn(context, 'TITLE'), byPagedId(['p001', 'p001', '第二章', '第二章', 'p003', 'p003']));
+  assert.strictEqual(novelCell(context, 'y1', 'SCENE'), 5);
+  assert.deepStrictEqual(editMarks(context), byPagedId(['', '', '章の題', '', '', '']));
+});
+
+test('章の題: 同じ巻にある題と空の題は、何も書かずに止める', () => {
+  const context = pagedContext();
+  const before = JSON.stringify(context.__novelSheet().rows);
+  assert.throws(() => saveEdits(context, { chapterOps: [{ op: 'title', id: 'x1', title: 'p003' }] }), /同じ題/);
+  assert.throws(() => saveEdits(context, { chapterOps: [{ op: 'splitChapter', id: 'y1', title: 'p001' }] }), /同じ題/);
+  assert.throws(() => saveEdits(context, { chapterOps: [{ op: 'splitChapter', id: 'y1', title: ' ' }] }), /題/);
+  assert.throws(() => saveEdits(context, { chapterOps: [{ op: 'splitChapter', id: 'x1', title: '新' }] }), /先頭/);
+  assert.strictEqual(JSON.stringify(context.__novelSheet().rows), before);
+  assert.strictEqual(novelJson(context, '.edited.json'), null);
+});
+
+test('章の直し: 本文・シーンの直しと一緒に、1回の保存で送れる', () => {
+  const context = pagedContext();
+  const result = saveEdits(context, {
+    ops: [{ op: 'split', id: 'y0', at: 5, newId: 'y0-s1' }],
+    changes: [{ paragraph_id: 'y0-s1', values: { scene: 3, synopsis: '新しいシーン' } }],
+    chapterOps: [{ op: 'splitChapter', id: 'y0-s1', title: '第二章' }, { op: 'mergeChapters', id: 'y0-s1', throughTitle: 'p002' }]
+  });
+  assert.strictEqual(result.revision, novelJson(context, '.edited.json').revision);
+  assert.deepStrictEqual(liveIds(context).map((id) => [id, novelCell(context, id, 'TITLE'), novelCell(context, id, 'SCENE')]), [
+    ['x0', 'p001', 1], ['y0', 'p001', 2], ['y0-s1', '第二章', 1], ['x1', '第二章', 2], ['y1', '第二章', 3], ['x2', 'p003', 1], ['y2', 'p003', 2]]);
+  assert.strictEqual(novelCell(context, 'y0-s1', 'SYNOPSIS'), '新しいシーン');
+});
+
+test('章の直し: つないだ章を同じ所で分け直すと、直しの記録が消える', () => {
+  const context = pagedContext();
+  saveEdits(context, { chapterOps: [{ op: 'mergeChapters', id: 'y0', throughTitle: 'p002' }] });
+  saveEdits(context, { chapterOps: [{ op: 'splitChapter', id: 'x1', title: 'p002' }] });
+  assert.deepStrictEqual(novelJson(context, '.edited.json').chapters, novelJson(context, '.paragraphs.json').chapters);
+  assert.deepStrictEqual(novelColumn(context, 'SCENE'), byPagedId([1, 2, 1, 2, 1, 2]));
+  assert.strictEqual(editMarks(context).x1, '元に戻した（要再分析）');
+});
+
+test('巻を元に戻す: 章の区切り・題・シーン番号も、取り込んだときの形に戻る', () => {
+  const context = pagedContext();
+  saveEdits(context, {
+    chapterOps: [{ op: 'mergeChapters', id: 'y0', throughTitle: 'p003' }, { op: 'title', id: 'x0', title: '全部' }] });
+  saveEdits(context, { ops: [{ op: 'merge', id: 'x1', into: 'y0' }],
+    changes: [{ paragraph_id: 'y1', values: { scene: 3 } }, { paragraph_id: 'x2', values: { scene: 4 } }, { paragraph_id: 'y2', values: { scene: 5 } }] });
+  const revision = novelJson(context, '.edited.json').revision;
+
+  vm.runInContext(`restoreNovelVolume(${JSON.stringify(NOVEL)}, '${NOVEL_VOLUME}', ${revision})`, context);
+
+  assert.deepStrictEqual(liveIds(context), PAGED_IDS);
+  assert.deepStrictEqual(novelColumn(context, 'TITLE'), byPagedId(['p001', 'p001', 'p002', 'p002', 'p003', 'p003']));
+  assert.deepStrictEqual(novelColumn(context, 'SCENE'), byPagedId([1, 2, 1, 2, 1, 2]));
+  assert.deepStrictEqual(novelColumn(context, 'SYNOPSIS'), byPagedId([0, 1, 2, 3, 4, 5].map((i) => 'あらすじ' + i)));
+});
+
+test('本文の直しは、分析者がシートで直した題に触らない', () => {
+  const context = pagedContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  novelRow(context, 'x0')[col.TITLE - 1] = '第一章';
+  saveEdits(context, { ops: [{ op: 'text', id: 'x0', text: '直した。' }] });
+  assert.strictEqual(novelCell(context, 'x0', 'TITLE'), '第一章');
 });
 
 // ---- 漫画を1冊入れる通し（取り込み → 分析 → ビューワー → 取り込み直し） ----

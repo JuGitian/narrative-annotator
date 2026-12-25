@@ -228,6 +228,45 @@ function novelEditSplit(rows, index, at, newId) {
   return out;
 }
 
+/**
+ * 章の直しを、サーバーが順に当てる操作（NovelEditLogic.gs の applyNovelChapterOps）にする。
+ *
+ * 順は、分ける → つなぐ → 題。章を分けたときも合うように、前の章とつなぐ・題は最初の
+ * 段落で、後ろの章とつなぐのは最後の段落で、章を指す。
+ *
+ * @param {Array<Object>} rows 1つの章の段落の行。newChapter に題があれば、そこから新しい章
+ * @param {{from: (string|undefined), through: (string|undefined), title: (string|undefined)}} edit
+ *     つなぐ前の章の題・どの章までつなぐか・新しい題
+ * @return {Array<Object>} 操作
+ */
+function novelEditChapterOps(rows, edit) {
+  var ops = rows.filter(function (row) { return row.newChapter; }).map(function (row) {
+    return { op: 'splitChapter', id: row.paragraph_id, title: row.newChapter };
+  });
+  if (rows.length === 0) return ops;
+  var first = rows[0].paragraph_id;
+  var last = rows[rows.length - 1].paragraph_id;
+  if (edit.through) ops.push({ op: 'mergeChapters', id: last, throughTitle: edit.through });
+  if (edit.from) ops.push({ op: 'mergeChapters', fromTitle: edit.from, through: first });
+  if (edit.title) ops.push({ op: 'title', id: first, title: edit.title });
+  return ops;
+}
+
+/**
+ * 章の題として使えない理由を返す（使えるなら空文字）。章は巻と題で見分けるため、
+ * 同じ巻に同じ題は付けられない。
+ * @param {string} title 新しい題
+ * @param {Array<string>} titles 同じ巻の章の題
+ * @param {Array<Object>} rows 今の行（まだ保存していない新しい章の題も見る）
+ * @return {string} 理由
+ */
+function novelEditTitleError(title, titles, rows) {
+  var text = String(title).trim();
+  if (text === '') return '章の題を空にはできません。';
+  var taken = titles.indexOf(text) >= 0 || rows.some(function (row) { return row.newChapter === text; });
+  return taken ? 'この巻には、同じ題の章があります。別の題にしてください。' : '';
+}
+
 /** 分けた後半の ID を決める。使ったことのある番号は飛ばす。 */
 function novelEditNewId(id, usedIds) {
   var number = 1;

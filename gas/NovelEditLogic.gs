@@ -11,6 +11,8 @@
 // 直しの種類（「本文の直し」の列と、直した本文の段落の edits に残す）
 var NOVEL_EDIT_TEXT = '本文';
 var NOVEL_EDIT_BREAK = '切れ目';
+var NOVEL_EDIT_CHAPTER = '章の区切り';
+var NOVEL_EDIT_TITLE = '章の題';
 
 // 「本文の直し」の列に付ける、分析のやり直しが要る印
 var NOVEL_STALE_SUFFIX = '（要再分析）';
@@ -33,19 +35,24 @@ var NOVEL_SCENE_KEYS_ = [
  *
  * @param {Object} current 今の（直した）本文
  * @param {Object} original 元の取り込みの本文
- * @return {{doc: Object, touched: Object<string, {kind: (string|undefined)}>}} applyNovelEditOps と同じ形
+ * @return {{doc: Object, touched: Object<string, {kind: (string|undefined)}>, titles: Object<string, string>}}
+ *     元の本文と、直してあった段落・章の題の変わる段落
  */
 function restoreNovelDoc(current, original) {
   var edited = novelParagraphsById_(current);
   var touched = {};
   var doc = JSON.parse(JSON.stringify(original));
   var originals = novelParagraphsById_(doc);
+  var titles = {};
+  var currentTitles = novelChapterTitles_(current);
+  var originalTitles = novelChapterTitles_(original);
   Object.keys(originals).forEach(function (id) {
+    if (currentTitles[id] !== originalTitles[id]) titles[id] = originalTitles[id];
     if (edited[id] && !edited[id].edits) return;
     touched[id] = {};
     if (!edited[id] || edited[id].kind !== originals[id].kind) touched[id].kind = originals[id].kind;
   });
-  return { doc: doc, touched: touched };
+  return { doc: doc, touched: touched, titles: titles };
 }
 
 /**
@@ -312,6 +319,193 @@ function numberNovelParagraphs_(doc) {
   });
 }
 
+/**
+ * 章の操作を順に当てる。
+ *
+ * 操作:
+ *   `{op: 'splitChapter', id, title}` 段落 id から新しい章にする
+ *   `{op: 'mergeChapters', id または fromTitle, through または throughTitle}` 続いた章を1つにつなぐ
+ *     （題は先頭の章のもの）。段落の ID か、章の題で指す
+ *   `{op: 'title', id, title}` 段落 id のある章の題を直す
+ *
+ * 章の題は、分析者がシートで直していることがあるので、シートの題（rowTitles）を今の題とみなす。
+ *
+ * @param {Object} doc 今の本文
+ * @param {Object} original 元の取り込みの本文
+ * @param {Array<Object>} ops 操作の並び
+ * @param {{rowTitles: Object<string, string>, deletedIds: Object<string, boolean>}} options
+ *     シートの題（段落の ID ごと）と、論理削除した段落の ID
+ * @return {{doc: Object, touched: Object<string, {titleOnly: boolean}>, titles: Object<string, string>}}
+ *     新しい本文（引数は変えない）、印の変わる段落、題を書く段落
+ * @throws {Error} できない操作のとき
+ */
+function applyNovelChapterOps(doc, original, ops, options) {
+  var context = {
+    doc: JSON.parse(JSON.stringify(doc)),
+    deletedIds: options.deletedIds || {},
+    now: novelChapterTitles_(doc),
+    titles: {}
+  };
+  Object.keys(options.rowTitles || {}).forEach(function (id) {
+    if (context.now[id] !== undefined) context.now[id] = options.rowTitles[id];
+  });
+  var handlers = {
+    splitChapter: splitNovelChapter_, mergeChapters: mergeNovelChapters_, title: renameNovelChapter_
+  };
+  ops.forEach(function (op) {
+    if (!Object.prototype.hasOwnProperty.call(handlers, op.op)) throw new Error('知らない操作です: ' + op.op);
+    handlers[op.op](context, op);
+  });
+  numberNovelParagraphs_(context.doc);
+  return {
+    doc: context.doc, titles: context.titles,
+    touched: labelNovelChapters_(context.doc, original, context.deletedIds)
+  };
+}
+
+/** 段落から新しい章にする。 @private */
+function splitNovelChapter_(context, op) {
+  var at = novelChapterIndex_(context.doc, op.id);
+  var chapter = context.doc.chapters[at];
+  var position = chapter.paragraphs.map(function (p) { return p.paragraph_id; }).indexOf(op.id);
+  if (liveNovelParagraphs_(chapter.paragraphs.slice(0, position), context.deletedIds).length === 0) {
+    throw new Error('章の先頭の段落からは、新しい章にできません');
+  }
+  var added = { title: '', paragraphs: chapter.paragraphs.splice(position) };
+  context.doc.chapters.splice(at + 1, 0, added);
+  setNovelChapterTitle_(context, added, checkNovelTitle_(context, added, op.title));
+}
+
+/** 続いた章を1つにつなぐ。 @private */
+function mergeNovelChapters_(context, op) {
+  var first = novelChapterIndex_(context.doc, op.id || lastIdOfNovelTitle_(context, op.fromTitle));
+  var last = novelChapterIndex_(context.doc, op.through || lastIdOfNovelTitle_(context, op.throughTitle));
+  if (last < first) throw new Error('つなぐ章の順が違います。画面を開き直してください');
+  var chapters = context.doc.chapters.splice(first, last - first + 1);
+  var joined = chapters[0];
+  var live = liveNovelParagraphs_(joined.paragraphs, context.deletedIds)[0] || joined.paragraphs[0];
+  chapters.slice(1).forEach(function (chapter) {
+    joined.paragraphs = joined.paragraphs.concat(chapter.paragraphs);
+  });
+  context.doc.chapters.splice(first, 0, joined);
+  setNovelChapterTitle_(context, joined, context.now[live.paragraph_id]);
+}
+
+/** 章の題を直す。 @private */
+function renameNovelChapter_(context, op) {
+  var chapter = context.doc.chapters[novelChapterIndex_(context.doc, op.id)];
+  setNovelChapterTitle_(context, chapter, checkNovelTitle_(context, chapter, op.title));
+}
+
+/** 章の題を付け、その章の段落すべてに題を書くよう覚える。 @private */
+function setNovelChapterTitle_(context, chapter, title) {
+  if (novelChapterTitle_(context.doc, chapter) !== title) chapter.title = title;
+  chapter.paragraphs.forEach(function (paragraph) {
+    context.now[paragraph.paragraph_id] = title;
+    context.titles[paragraph.paragraph_id] = title;
+  });
+}
+
+/** 章は（巻, 題）で見分けるので、空の題と、同じ巻のほかの章にある題は使えない。 @private */
+function checkNovelTitle_(context, chapter, title) {
+  var text = String(title === undefined || title === null ? '' : title).trim();
+  if (text === '' || /[\r\n]/.test(text)) throw new Error('章の題を、改行を入れずに書いてください');
+  var own = {};
+  chapter.paragraphs.forEach(function (paragraph) { own[paragraph.paragraph_id] = true; });
+  var taken = Object.keys(context.now).some(function (id) { return !own[id] && context.now[id] === text; });
+  if (taken) throw new Error('この巻には、同じ題の章があります: ' + text);
+  return text;
+}
+
+/** その題の章の、最後の段落の ID。 @private */
+function lastIdOfNovelTitle_(context, title) {
+  var id = null;
+  context.doc.chapters.forEach(function (chapter) {
+    liveNovelParagraphs_(chapter.paragraphs, context.deletedIds).forEach(function (paragraph) {
+      if (context.now[paragraph.paragraph_id] === title) id = paragraph.paragraph_id;
+    });
+  });
+  if (id === null) throw new Error('つなぐ章が見つかりません: ' + title);
+  return id;
+}
+
+/** 段落のある章の位置。 @private */
+function novelChapterIndex_(doc, id) {
+  for (var i = 0; i < doc.chapters.length; i++) {
+    if (doc.chapters[i].paragraphs.some(function (p) { return p.paragraph_id === id; })) return i;
+  }
+  throw new Error('章の段落が見つかりません: ' + id);
+}
+
+/** シートに出る章の題（見出しの無い章は作品の題。buildParagraphRows と同じ）。 @private */
+function novelChapterTitle_(doc, chapter) {
+  return chapter.title || doc.title || '';
+}
+
+/** 段落の ID → 章の題。つないで消えた段落も、つないだ先の章に入れる。 @private */
+function novelChapterTitles_(doc) {
+  var titles = Object.create(null);
+  (doc.chapters || []).forEach(function (chapter) {
+    var walk = function (paragraphs) {
+      (paragraphs || []).forEach(function (paragraph) {
+        titles[paragraph.paragraph_id] = novelChapterTitle_(doc, chapter);
+        walk(paragraph.merged);
+      });
+    };
+    walk(chapter.paragraphs);
+  });
+  return titles;
+}
+
+/** 論理削除していない段落。 @private */
+function liveNovelParagraphs_(paragraphs, deletedIds) {
+  return paragraphs.filter(function (paragraph) { return !deletedIds[paragraph.paragraph_id]; });
+}
+
+/**
+ * 章の区切りと題の直しを、元の取り込みと比べて段落に記録する。
+ *
+ * 区切りは、章の先頭かどうかが元と違う段落と、新しい区切りのすぐ前の段落に付ける
+ * （どちらの章も直したと分かるように）。題は、章の先頭の段落に付ける。
+ *
+ * @return {Object<string, {titleOnly: boolean}>} 記録の変わった段落
+ * @private
+ */
+function labelNovelChapters_(doc, original, deletedIds) {
+  var heads = Object.create(null);
+  original.chapters.forEach(function (chapter) {
+    var first = liveNovelParagraphs_(chapter.paragraphs, deletedIds)[0];
+    if (first) heads[first.paragraph_id] = novelChapterTitle_(original, chapter);
+  });
+  var chapters = doc.chapters.map(function (chapter) {
+    return { title: novelChapterTitle_(doc, chapter), list: liveNovelParagraphs_(chapter.paragraphs, deletedIds) };
+  }).filter(function (chapter) { return chapter.list.length > 0; });
+
+  var touched = {};
+  chapters.forEach(function (chapter, at) {
+    var next = chapters[at + 1];
+    chapter.list.forEach(function (paragraph, index) {
+      var original = heads[paragraph.paragraph_id];
+      var isHead = index === 0;
+      var beforeNewHead = index === chapter.list.length - 1 && next && heads[next.list[0].paragraph_id] === undefined;
+      var moved = switchNovelEdit_(paragraph, NOVEL_EDIT_CHAPTER,
+        isHead !== (original !== undefined) || Boolean(beforeNewHead));
+      var renamed = switchNovelEdit_(paragraph, NOVEL_EDIT_TITLE,
+        isHead && original !== undefined && original !== chapter.title);
+      if (moved || renamed) touched[paragraph.paragraph_id] = { titleOnly: !moved };
+    });
+  });
+  return touched;
+}
+
+/** 直しの種類を付ける・外す。変わったら true。 @private */
+function switchNovelEdit_(paragraph, label, on) {
+  if (on === ((paragraph.edits || []).indexOf(label) >= 0)) return false;
+  if (on) addNovelEdit_(paragraph, label);
+  else removeNovelEdit_(paragraph, label);
+  return true;
+}
+
 /** 本文として書けるかを確かめる（画面の novelEditTextError と同じ決まり）。 @private */
 function checkNovelText_(text) {
   if (typeof text !== 'string' || text.trim() === '') throw new Error('本文が空の段落は作れません');
@@ -376,7 +570,8 @@ function novelParagraphsById_(doc) {
  * @param {Array<Array>} rows シートのデータ行（空行も含めた、シートの並び）
  * @param {Object} doc 直した本文
  * @param {Object} original 元の取り込みの本文
- * @param {{volume: string, touched: Object<string, Object>}} options 巻と、今回直した段落
+ * @param {{volume: string, touched: Object<string, Object>, titles: (Object<string, string>|undefined)}} options
+ *     巻、今回直した段落、題を書く段落（ほかの段落の題は、分析者がシートで直していることがあるので触らない）
  * @return {{rows: Array<Array>, inserts: Array<{after: number, row: Array}>, revived: Array<string>}}
  *     新しい行（引数は変えない）、差し込む行（after は rows の位置。この行の下に、並びの順で入れる）、
  *     復活させた段落の ID
@@ -408,11 +603,12 @@ function syncNovelRows(rows, doc, original, options) {
       revived.push(id);
     }
     var touched = options.touched[id];
+    if (options.titles && options.titles[id] !== undefined) row[C.TITLE - 1] = options.titles[id];
     row[C.PARAGRAPH - 1] = paragraph.number;
     row[C.OPENING - 1] = paragraph.text.slice(0, PARAGRAPH_OPENING_CHARS);
     if (touched && touched.kind) row[C.KIND - 1] = touched.kind;
     row[C.TEXT_EDIT - 1] = novelEditMark(back ? '' : row[C.TEXT_EDIT - 1], paragraph.edits,
-      Boolean(touched) || back, String(row[C.SCENE - 1]) !== '');
+      Boolean(touched) || back, String(row[C.SCENE - 1]) !== '' && !(touched && touched.titleOnly));
   });
 
   return { rows: out, inserts: novelRowInserts_(out, positions, doc), revived: revived };
@@ -468,61 +664,94 @@ function novelSplitRow(source, paragraph) {
 }
 
 /**
- * 復活させた行のシーンを、今のシーンの並びに合わせる（巻を元に戻すとき）。
+ * 復活させた行と、組み合わせの変わった章のシーン番号を合わせる（章の直しと、巻を元に戻すとき）。
  *
- * 論理削除している間にほかの行の番号が変わると、古い番号が別のシーンと重なる。
+ * 番号は章ごとに 1 からなので、章をつなぐと重なり、分けると途中から始まる。その章だけ、
+ * 出てくる順に振り直す（題を直しただけの章の番号には触らない）。
+ *
+ * 復活させた行は、論理削除している間にほかの行の番号が変わっていることがある。
  *   ・シーンの途中に戻る行は、そのシーンに入れて値をそろえる
  *   ・隣のシーンと値が同じ行は、そのシーンに入れる
- *   ・それ以外は別のシーンにして、その章の番号を振り直す
+ *   ・それ以外は別のシーンにする
  * 画面の「つなぐ前に戻す」（noveledit.html の novelEditUnmerge）と同じ規則。
  *
- * @param {Array<Array>} rows syncNovelRows の行
+ * @param {{rows: Array<Array>, inserts: Array<Object>, revived: Array<string>}} plan syncNovelRows の結果。
+ *     行のシーンを書き換える
+ * @param {Array<Array>} before 合わせる前のシートの行
  * @param {Object} doc 本文
- * @param {{volume: string, revived: Array<string>}} options 巻と、復活させた段落
- * @return {Array<Array>} 新しい行（引数は変えない）
+ * @param {string} volume 巻
  */
-function settleRevivedScenes(rows, doc, options) {
+function settleNovelScenes(plan, before, doc, volume) {
   var C = PARAGRAPHS_COL;
-  var out = rows.map(function (row) { return row.slice(); });
   var byId = Object.create(null);
-  out.forEach(function (row) {
-    if (String(row[C.VOLUME - 1]) === String(options.volume) && !isNovelRowDeleted(row)) {
-      byId[String(row[C.PARAGRAPH_ID - 1])] = row;
-    }
+  var oldTitles = Object.create(null);
+  var firstOf = Object.create(null);
+  var isLive = function (row) {
+    return String(row[C.VOLUME - 1]) === String(volume) && !isNovelRowDeleted(row);
+  };
+  before.forEach(function (row) {
+    var id = String(row[C.PARAGRAPH_ID - 1] || '');
+    if (id === '' || String(row[C.VOLUME - 1]) !== String(volume)) return;
+    oldTitles[id] = String(row[C.TITLE - 1]);
+    if (isLive(row) && firstOf[oldTitles[id]] === undefined) firstOf[oldTitles[id]] = id;
+  });
+  plan.rows.concat(plan.inserts.map(function (insert) { return insert.row; })).forEach(function (row) {
+    if (isLive(row)) byId[String(row[C.PARAGRAPH_ID - 1])] = row;
   });
 
   (doc.chapters || []).forEach(function (chapter) {
-    var list = chapter.paragraphs.map(function (paragraph) {
-      return { row: byId[paragraph.paragraph_id], revived: options.revived.indexOf(paragraph.paragraph_id) >= 0 };
-    }).filter(function (entry) { return entry.row && String(entry.row[C.SCENE - 1]) !== ''; });
-    if (!list.some(function (entry) { return entry.revived; })) return;
-
-    var group = 0;
-    list.forEach(function (entry, index) {
-      var previous = list[index - 1];
-      if (!entry.revived) {
-        entry.group = 'scene ' + entry.row[C.SCENE - 1];
-        return;
-      }
-      var next = list.slice(index + 1).filter(function (other) { return !other.revived; })[0];
-      var nextGroup = next ? 'scene ' + next.row[C.SCENE - 1] : null;
-      if (previous && previous.group === nextGroup) {
-        copyNovelSceneFields_(previous.row, entry.row);
-        entry.group = nextGroup;
-      } else if (previous && sameNovelScene_(previous.row, entry.row)) {
-        entry.group = previous.group;
-      } else if (next && sameNovelScene_(next.row, entry.row)) {
-        entry.group = nextGroup;
-      } else {
-        group += 1;
-        entry.group = 'revived ' + group;
-      }
+    var previousTitle = '';
+    var list = chapter.paragraphs.filter(function (paragraph) {
+      return byId[paragraph.paragraph_id];
+    }).map(function (paragraph) {
+      var id = paragraph.paragraph_id;
+      if (oldTitles[id] !== undefined) previousTitle = oldTitles[id];
+      return { id: id, row: byId[id], oldTitle: previousTitle, revived: plan.revived.indexOf(id) >= 0 };
     });
+    var changed = list.some(function (entry) { return entry.revived; }) || isNovelChapterRearranged_(list, firstOf);
+    if (!changed) return;
+    list = list.filter(function (entry) { return String(entry.row[C.SCENE - 1]) !== ''; });
+    groupNovelScenes_(list);
     renumberScenesPerChapter(list.map(function (entry) {
       return { title: chapter.title, scene: entry.group };
     })).forEach(function (number, index) { list[index].row[C.SCENE - 1] = number; });
   });
-  return out;
+}
+
+/**
+ * 章の段落の組み合わせが変わったか。別の章の段落が混ざったか、章の途中から始まる。
+ * @private
+ */
+function isNovelChapterRearranged_(list, firstOf) {
+  if (list.length === 0) return false;
+  if (!list.some(function (entry) { return String(entry.row[PARAGRAPHS_COL.TITLE - 1]) !== entry.oldTitle; })) return false;
+  return list.some(function (entry) { return entry.oldTitle !== list[0].oldTitle; }) ||
+    firstOf[list[0].oldTitle] !== list[0].id;
+}
+
+/** 章の中の行に、同じシーンなら同じになる鍵（group）を付ける。 @private */
+function groupNovelScenes_(list) {
+  var keyOf = function (entry) { return 'scene ' + entry.oldTitle + '\t' + entry.row[PARAGRAPHS_COL.SCENE - 1]; };
+  var revived = 0;
+  list.forEach(function (entry, index) {
+    if (!entry.revived) {
+      entry.group = keyOf(entry);
+      return;
+    }
+    var previous = list[index - 1];
+    var next = list.slice(index + 1).filter(function (other) { return !other.revived; })[0];
+    if (previous && next && previous.group === keyOf(next)) {
+      copyNovelSceneFields_(previous.row, entry.row);
+      entry.group = previous.group;
+    } else if (previous && sameNovelScene_(previous.row, entry.row)) {
+      entry.group = previous.group;
+    } else if (next && sameNovelScene_(next.row, entry.row)) {
+      entry.group = keyOf(next);
+    } else {
+      revived += 1;
+      entry.group = 'revived ' + revived;
+    }
+  });
 }
 
 /** シーン単位の項目を写す。 @private */

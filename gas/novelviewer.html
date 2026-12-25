@@ -34,6 +34,8 @@
   .tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0; font-size: 12px; }
   .stale { background: #fff3d6; border: 1px solid #e0b050; border-radius: 4px; padding: 6px 8px; margin: 8px 0; }
   .mark { display: inline-block; margin-left: 6px; font-size: 11px; color: #8a5a00; }
+  .new-chapter { background: #e4f2e4; border: 1px solid #8cbf8c; border-radius: 4px; padding: 4px 8px;
+                 margin: 4px 8px; font-size: 12px; }
   .editor textarea { width: 100%; box-sizing: border-box; font-size: 14px; line-height: 1.8; }
   .editor .original { font-size: 12px; color: #666; }
 </style>
@@ -53,16 +55,19 @@
   // ops は本文の操作（保存のときにサーバーが順に当てる）、history は「取り消す」で戻る先
   var state = { work: '', chapters: [], volume: '', title: '', original: [], rows: [],
                 categories: [], emotions: [], revision: 0, edited: false, splitIds: [],
-                ops: [], dismissStale: false, history: [], editing: null };
+                ops: [], dismissStale: false, chapterEdit: {}, history: [], editing: null };
 
   function isDirty() {
-    return state.ops.length > 0 || state.dismissStale ||
+    return state.ops.length > 0 || state.dismissStale || chapterOps().length > 0 ||
       novelEditChanges(state.original, state.rows).length > 0;
   }
 
+  function chapterOps() { return novelEditChapterOps(state.rows, state.chapterEdit); }
+
   // 直しの前の形を覚えてから、直す（行の配列は作り直すので、前の形はそのまま残る）
   function change(apply) {
-    state.history.push({ rows: state.rows, ops: state.ops, dismissStale: state.dismissStale });
+    state.history.push({ rows: state.rows, ops: state.ops, dismissStale: state.dismissStale,
+      chapterEdit: state.chapterEdit });
     apply();
     render();
   }
@@ -73,6 +78,7 @@
     state.rows = previous.rows;
     state.ops = previous.ops;
     state.dismissStale = previous.dismissStale;
+    state.chapterEdit = previous.chapterEdit;
     state.editing = null;
     render();
   }
@@ -95,7 +101,7 @@
         state.categories = data.categories; state.emotions = data.emotions;
         state.revision = data.revision || 0; state.edited = Boolean(data.edited);
         state.splitIds = data.splitIds || [];
-        state.ops = []; state.dismissStale = false; state.history = []; state.editing = null;
+        state.ops = []; state.dismissStale = false; state.chapterEdit = {}; state.history = []; state.editing = null;
         renderChapters(); render();
         setStatus((message ? message + '・' : '') + data.rows.length + ' 段落');
       })
@@ -252,6 +258,7 @@
     add('この本文にする', function () { if (setText(index, input.value)) render(); });
     add('カーソルの位置で2つに分ける', function () { splitParagraph(index, input.value, input.selectionStart); });
     if (index > 0) add('前の段落とつなぐ', function () { mergeParagraph(index, input.value); });
+    if (index > 0 && !row.newChapter) add('ここから新しい章にする', function () { startChapter(index, input.value); });
     if (novelEditCanUnmerge(row)) {
       add('つなぐ前に戻す', function () {
         if (!leaveEditor()) return;
@@ -299,6 +306,10 @@
   }
 
   function mergeParagraph(index, text) {
+    if (state.rows[index].newChapter) {
+      alert('この段落から新しい章にしているので、前の段落とはつなげません。先に「取り消す」で章の区切りを戻してください。');
+      return;
+    }
     if (!setText(index, text)) return;
     var op = { op: 'merge', id: state.rows[index].paragraph_id, into: state.rows[index - 1].paragraph_id };
     change(function () {
@@ -326,13 +337,88 @@
       box.appendChild(note);
     }
     var tools = el('div', { 'class': 'tools' });
+    addChapterButtons(tools);
     if (state.edited) {
       var restore = el('button', {}, 'この巻を元に戻す');
       restore.onclick = restoreVolume;
       tools.appendChild(restore);
     }
     box.appendChild(tools);
+    var plan = chapterPlan();
+    if (plan) box.appendChild(el('div', { 'class': 'new-chapter' }, '保存すると: ' + plan));
     return box;
+  }
+
+  // 同じ巻の章の題（画面の章の順）
+  function volumeTitles() {
+    return state.chapters.filter(function (c) { return c.volume === state.volume; })
+      .map(function (c) { return c.title; });
+  }
+
+  function chapterPlan() {
+    var edit = state.chapterEdit;
+    return [
+      edit.from ? '前の章「' + edit.from + '」とつなぎます' : '',
+      edit.through ? '「' + edit.through + '」までの章をつなぎます' : '',
+      edit.title ? '章の題を「' + edit.title + '」にします' : ''
+    ].filter(Boolean).join('。');
+  }
+
+  function setChapterEdit(field, value) {
+    if (!leaveEditor()) return;
+    change(function () {
+      var next = {};
+      Object.keys(state.chapterEdit).forEach(function (key) { next[key] = state.chapterEdit[key]; });
+      next[field] = value;
+      state.chapterEdit = next;
+    });
+  }
+
+  // 章の題を尋ねる。やめたか、使えない題なら null
+  function askTitle(message, initial) {
+    var title = prompt(message, initial);
+    if (title === null) return null;
+    var error = novelEditTitleError(title, volumeTitles(), state.rows);
+    if (error) { alert(error); return null; }
+    return title.trim();
+  }
+
+  function addChapterButtons(tools) {
+    var titles = volumeTitles();
+    var at = titles.indexOf(state.title);
+    var rename = el('button', {}, '章の題を直す');
+    rename.onclick = function () {
+      var title = askTitle('この章の新しい題', state.chapterEdit.title || state.title);
+      if (title) setChapterEdit('title', title);
+    };
+    tools.appendChild(rename);
+    if (at > 0 && !state.chapterEdit.from) {
+      var join = el('button', {}, '前の章とつなぐ');
+      join.onclick = function () { setChapterEdit('from', titles[at - 1]); };
+      tools.appendChild(join);
+    }
+    if (at >= 0 && at < titles.length - 1) {
+      // 画像1枚ごとに章が分かれた作品を、一度で1つの章に直せるようにする
+      var select = el('select', { title: 'この章から、選んだ章までを1つの章にする' });
+      select.appendChild(el('option', { value: '' }, '後ろの章とつなぐ…'));
+      titles.slice(at + 1).forEach(function (title) {
+        var option = el('option', { value: title }, '「' + title + '」まで');
+        if (title === state.chapterEdit.through) option.selected = true;
+        select.appendChild(option);
+      });
+      select.onchange = function () { setChapterEdit('through', select.value); render(); };
+      tools.appendChild(select);
+    }
+  }
+
+  function startChapter(index, text) {
+    if (!setText(index, text)) return;
+    var title = askTitle('ここから始まる新しい章の題', '');
+    if (!title) { render(); return; }
+    change(function () {
+      state.rows = novelEditCopy_(state.rows);
+      state.rows[index].newChapter = title;
+    });
   }
 
   function restoreVolume() {
@@ -364,11 +450,15 @@
         box.appendChild(sceneHead(index));
         main.appendChild(box);
       }
+      if (row.newChapter) {
+        box.appendChild(el('div', { 'class': 'new-chapter' }, '保存すると、ここから新しい章「' + row.newChapter + '」になります'));
+      }
       box.appendChild(paragraph(index));
     });
     var count = novelEditChanges(state.original, state.rows).length;
     var pending = [];
     if (state.ops.length > 0) pending.push('本文 ' + state.ops.length + ' か所');
+    if (chapterOps().length > 0) pending.push('章 ' + chapterOps().length + ' か所');
     if (count > 0) pending.push('シーンの項目 ' + count + ' 段落');
     if (state.dismissStale) pending.push('要再分析の印');
     setStatus(pending.length > 0 ? '保存していない変更: ' + pending.join('・') : state.rows.length + ' 段落',
@@ -407,7 +497,7 @@
       .withSuccessHandler(function () {
         document.body.inert = false;
         // ルビの位置・印・章の一覧はサーバーが決めるので、読み直す
-        load(state.volume, state.title, '保存しました');
+        load(state.volume, state.chapterEdit.title || state.chapterEdit.from || state.title, '保存しました');
       })
       .withFailureHandler(function (error) {
         document.body.inert = false;
@@ -415,7 +505,7 @@
       })
       .saveNovelEdits(state.work, {
         volume: state.volume, title: state.title, revision: state.revision,
-        ops: state.ops, changes: changes, dismissStale: state.dismissStale
+        ops: state.ops, changes: changes, chapterOps: chapterOps(), dismissStale: state.dismissStale
       });
   };
 

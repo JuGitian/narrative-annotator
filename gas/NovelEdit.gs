@@ -18,23 +18,39 @@ var NOVEL_EDIT_LOCK_MS = 10 * 1000;
  *
  * @param {string} workName 画面を開いたときの作品名（違えば保存しない）
  * @param {{volume: string, title: string, revision: number, ops: Array<Object>,
- *     changes: Array<Object>, dismissStale: boolean}} request 巻と章、画面を開いたときの
+ *     changes: Array<Object>, chapterOps: Array<Object>, dismissStale: boolean}} request 巻と章、画面を開いたときの
  *     本文の版、本文の操作（applyNovelEditOps）、シーンの差分（saveNovelViewerChanges）、
- *     その章の「要再分析」を外すか
+ *     章の操作（applyNovelChapterOps）、その章の「要再分析」を外すか
  * @return {{updated: number, revision: number}} シーンの差分を書いた段落の数と、本文の版
  */
 function saveNovelEdits(workName, request) {
   return withNovelEditLock_(function () {
     var work = novelWorkForEdit_(workName);
     var revision = request.revision;
-    if ((request.ops || []).length > 0) {
-      revision = rewriteNovelVolume_(work.name, request.volume, request.revision, function (docs) {
-        return applyNovelEditOps(docs.current, docs.original, request.ops, docs.ids);
-      });
+    var ops = request.ops || [];
+    var chapterOps = request.chapterOps || [];
+    var applyChapterOps = function (docs) {
+      return applyNovelChapterOps(docs.current, docs.original, chapterOps, docs.ids);
+    };
+    // 章の操作は最後に当てるので、できない操作なら、何も書かないうちに止める
+    if (chapterOps.length > 0) {
+      var docs = readNovelForEdit_(work.name, request.volume, revision);
+      docs.current = applyNovelEditOps(docs.current, docs.original, ops, docs.ids).doc;
+      applyChapterOps(docs);
+    }
+
+    // 順は、段落 → シーンの差分 → 章。画面のシーン番号は、章を直す前の並びのもの
+    if (ops.length > 0) {
+      revision = rewriteNovelVolume_(work.name, request.volume, revision, function (docs) {
+        return applyNovelEditOps(docs.current, docs.original, ops, docs.ids);
+      }, false);
     }
     var updated = (request.changes || []).length > 0
       ? saveNovelViewerChanges(work.name, request.changes).updated : 0;
     if (request.dismissStale) dismissNovelStale_(work.name, request.volume, request.title);
+    if (chapterOps.length > 0) {
+      revision = rewriteNovelVolume_(work.name, request.volume, revision, applyChapterOps, true);
+    }
     return { updated: updated, revision: revision };
   });
 }
@@ -53,7 +69,7 @@ function restoreNovelVolume(workName, volume, revision) {
     return {
       revision: rewriteNovelVolume_(work.name, volume, revision, function (docs) {
         return restoreNovelDoc(docs.current, docs.original);
-      }, settleRevivedScenes)
+      }, true)
     };
   });
 }
@@ -66,11 +82,33 @@ function restoreNovelVolume(workName, volume, revision) {
  * @param {number} revision 画面を開いたときの本文の版。今の版と違えば書かない
  * @param {function({original: Object, current: Object, ids: Object}): {doc: Object, touched: Object}} change
  *     本文の作り方。ids は applyNovelEditOps の options
- * @param {?function(Array<Array>, Object, Object): Array<Array>} settle 行を合わせた後の仕上げ
+ * @param {boolean} settle シーン番号も合わせるか（settleNovelScenes。段落の直しでは、画面が番号を送る）
  * @return {number} 新しい版
  * @private
  */
 function rewriteNovelVolume_(workName, volume, revision, change, settle) {
+  var docs = readNovelForEdit_(workName, volume, revision);
+  var result = change(docs);
+  result.doc.revision = docs.revision + 1;
+  writeNovelJsonFile_(docs.folder, volume + NOVEL_EDITED_SUFFIX, result.doc);
+
+  var plan = syncNovelRows(docs.rows, result.doc, docs.original,
+    { volume: volume, touched: result.touched, titles: result.titles });
+  if (settle) settleNovelScenes(plan, docs.rows, result.doc, volume);
+  writeNovelRowChanges_(docs.sheet, docs.rows, plan);
+  return result.doc.revision;
+}
+
+/**
+ * 直す巻の本文とシートの行を読む。直せない状態なら、理由を付けて止める。
+ *
+ * @param {string} workName 作品名
+ * @param {string} volume 巻
+ * @param {number} revision 画面を開いたときの本文の版
+ * @return {Object} readNovelDocs_ の結果に、folder・sheet・rows（シートの行）・ids（novelRowIds_）を足したもの
+ * @private
+ */
+function readNovelForEdit_(workName, volume, revision) {
   if (isNovelIngesting_(workName, volume)) {
     throw new Error('「' + volume + '」は取り込みの途中です。「小説を取り込む」で最後まで取り込んでから直してください');
   }
@@ -79,28 +117,23 @@ function rewriteNovelVolume_(workName, volume, revision, change, settle) {
   if (docs.revision !== Number(revision || 0)) {
     throw new Error('画面を開いた後に、ほかで本文が直されています。画面を開き直してから直してください');
   }
-
-  var sheet = paragraphsSheetFor_(workName);
-  var before = readAllParagraphRows_(sheet);
-  docs.ids = novelRowIds_(before, volume);
-  var result = change(docs);
-  result.doc.revision = docs.revision + 1;
-  writeNovelJsonFile_(folder, volume + NOVEL_EDITED_SUFFIX, result.doc);
-
-  var plan = syncNovelRows(before, result.doc, docs.original, { volume: volume, touched: result.touched });
-  if (settle) plan.rows = settle(plan.rows, result.doc, { volume: volume, revived: plan.revived });
-  writeNovelRowChanges_(sheet, before, plan);
-  return result.doc.revision;
+  docs.folder = folder;
+  docs.sheet = paragraphsSheetFor_(workName);
+  docs.rows = readAllParagraphRows_(docs.sheet);
+  docs.ids = novelRowIds_(docs.rows, volume);
+  return docs;
 }
 
-/** シートで使っている ID と、その巻で論理削除した段落の ID。 @private */
+/** シートで使っている ID と、その巻で論理削除した段落の ID・段落ごとの題。 @private */
 function novelRowIds_(rows, volume) {
-  var ids = { usedIds: {}, deletedIds: {} };
+  var ids = { usedIds: {}, deletedIds: {}, rowTitles: {} };
   rows.forEach(function (row) {
     var id = String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1] || '');
     if (id === '') return;
     ids.usedIds[id] = true;
-    if (isNovelRowDeleted(row) && String(row[PARAGRAPHS_COL.VOLUME - 1]) === String(volume)) ids.deletedIds[id] = true;
+    if (String(row[PARAGRAPHS_COL.VOLUME - 1]) !== String(volume)) return;
+    ids.rowTitles[id] = String(row[PARAGRAPHS_COL.TITLE - 1]);
+    if (isNovelRowDeleted(row)) ids.deletedIds[id] = true;
   });
   return ids;
 }
@@ -151,8 +184,32 @@ function readAllParagraphRows_(sheet) {
 function writeChangedParagraphColumns_(sheet, before, after) {
   PARAGRAPHS_HEADERS.forEach(function (header, index) {
     var changed = after.some(function (row, i) { return row[index] !== before[i][index]; });
-    if (changed) writeColumn_(sheet, after, index + 1);
+    if (!changed) return;
+    if (index + 1 === PARAGRAPHS_COL.TITLE) writeNovelTitles_(sheet, before, after);
+    else writeColumn_(sheet, after, index + 1);
   });
+}
+
+/**
+ * 題の変わった行だけを、文字として書く。
+ *
+ * 書式を指定しないと、「1-2」のような題が日付に変わり、章を見分けられなくなる。
+ * 列の全体に書くと、もう日付になっているほかの題まで変わるので、続いた行ごとに書く。
+ * @private
+ */
+function writeNovelTitles_(sheet, before, after) {
+  var column = PARAGRAPHS_COL.TITLE;
+  var changed = function (index) {
+    return index < after.length && after[index][column - 1] !== before[index][column - 1];
+  };
+  for (var start = 0; start < after.length; start++) {
+    if (!changed(start)) continue;
+    var end = start;
+    while (changed(end)) end += 1;
+    var titles = after.slice(start, end).map(function (row) { return [row[column - 1]]; });
+    sheet.getRange(start + 2, column, titles.length, 1).setNumberFormat('@').setValues(titles);
+    start = end;
+  }
 }
 
 /** 「分析はこのままでよい」: その章の「要再分析」を外す。 @private */
