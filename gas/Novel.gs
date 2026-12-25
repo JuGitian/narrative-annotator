@@ -127,8 +127,10 @@ function ingestNovel() {
         return { drive_file_id: unit.drive_file_id, filename: unit.filename, page_range: range };
       });
     }
-    var doc = mergeNovelDocs(soFar ? [soFar, part] : [part]);
     var sheet = paragraphsSheetFor_(work.name);
+    // 別の巻と同じ文の段落は、ID に巻を付けて重ならないようにする
+    var doc = scopeNovelParagraphIds(mergeNovelDocs(soFar ? [soFar, part] : [part]),
+      progress.volume, otherVolumeParagraphIds_(sheet, progress.volume));
     // TXT・EPUB の取り込み直し: 本文が前回と同じなら何も増えない。違えば書かずに止める
     if (progress.next === 0 && !novelNeedsTranscription(progress.kind)) {
       var edited = readEditedNovelJson_(folder, progress.volume);
@@ -137,6 +139,12 @@ function ingestNovel() {
         ? Object.keys(novelParagraphsById_(readNovelJson_(folder, progress.volume)))
         : volumeParagraphIds_(sheet, progress.volume);
       var changes = before.length > 0 ? novelDocChanges(before, doc) : { added: 0, missing: 0 };
+      // 以前の作りでは、別の巻と同じ文の段落の行が作られなかった。その分だけが増えるなら、
+      // 本文は前回と同じなので止めずに行を足す
+      if (!edited && changes.missing === 0 && changes.added > 0 &&
+          novelDocChanges(before.concat(overlappingParagraphIds_(sheet, progress.volume, doc)), doc).added === 0) {
+        changes = { added: 0, missing: 0 };
+      }
       if (changes.added > 0 || changes.missing > 0) {
         clearNovelIngestProgress_();
         ui.alert('「' + progress.volume + '」の本文が前回と違います',
@@ -218,6 +226,33 @@ function volumeParagraphIds_(sheet, volume) {
         String(row[PARAGRAPHS_COL.DELETED - 1]).toUpperCase() !== 'TRUE';
     })
     .map(function (row) { return String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1]); });
+}
+
+/** 別の巻の段落の ID の集合（論理削除した行も含む。ID は使い回さない）。 @private */
+function otherVolumeParagraphIds_(sheet, volume) {
+  var ids = {};
+  readParagraphRows_(sheet).forEach(function (row) {
+    if (String(row[PARAGRAPHS_COL.VOLUME - 1]) === String(volume)) return;
+    ids[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])] = true;
+  });
+  return ids;
+}
+
+/**
+ * doc の段落のうち、以前の作りで別の巻の行と重なって行が作られなかったもの。
+ * 印の付いた ID の元の ID が、別の巻の行にあるものを返す。 @private
+ */
+function overlappingParagraphIds_(sheet, volume, doc) {
+  var others = otherVolumeParagraphIds_(sheet, volume);
+  var suffix = NOVEL_VOLUME_ID_MARK + volume;
+  var ids = [];
+  (doc.chapters || []).forEach(function (chapter) {
+    (chapter.paragraphs || []).forEach(function (paragraph) {
+      var id = String(paragraph.paragraph_id);
+      if (id.slice(-suffix.length) === suffix && others[id.slice(0, -suffix.length)]) ids.push(id);
+    });
+  });
+  return ids;
 }
 
 /** 選んだ取り込み元から、呼び出しの単位の一覧を作る。 @private */

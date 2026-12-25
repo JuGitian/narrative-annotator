@@ -46,6 +46,33 @@ function isNovelWork(work) {
   return Boolean(work) && String(work.kind || '').trim() === NOVEL_KIND;
 }
 
+/** 別の巻と重なった段落の ID に付ける印。ID は「<元の ID>~<巻>」になる。 */
+var NOVEL_VOLUME_ID_MARK = '~';
+
+/**
+ * 同じ作品の別の巻に同じ ID の段落があれば、その段落の ID に巻を付ける。
+ *
+ * ID は本文から作るので、別の巻に同じ文（「はい」など）があると重なる。重なったままだと、
+ * 後の巻の段落の行が作られない。先に取り込んだ巻の ID は変えず、後の巻の側だけを変える。
+ * 同じシートの状態からは毎回同じ ID になるので、取り込み直しても行は増えない。
+ *
+ * @param {Object} doc /novel/ingest の応答（書き換えない）
+ * @param {string} volume 取り込む巻
+ * @param {Object<string, boolean>} otherVolumeIds 別の巻の段落の ID
+ * @return {Object} ID を直した doc
+ */
+function scopeNovelParagraphIds(doc, volume, otherVolumeIds) {
+  var copy = JSON.parse(JSON.stringify(doc));
+  (copy.chapters || []).forEach(function (chapter) {
+    (chapter.paragraphs || []).forEach(function (paragraph) {
+      if (otherVolumeIds[paragraph.paragraph_id]) {
+        paragraph.paragraph_id = paragraph.paragraph_id + NOVEL_VOLUME_ID_MARK + volume;
+      }
+    });
+  });
+  return copy;
+}
+
 /**
  * 取り込みの結果から、シートに足す段落の行を作る。
  *

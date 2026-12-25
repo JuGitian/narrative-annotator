@@ -1772,6 +1772,66 @@ test('小説の取り込み: TXT が複数あれば番号で選ぶ', () => {
   assert.ok(context.__prompts[0].includes('ginga.txt'));
 });
 
+function ingestTwoVolumesWithSameText_() {
+  const context = novelContext({ extraFiles: [{ id: 'txt-2', name: 'ginga.txt', content: '本文' }] });
+  // 2 つの巻の本文が同じ（「はい」など同じ文の段落が別の巻にある場合を、極端にしたもの）
+  context.__promptAnswers.push('2');
+  vm.runInContext('ingestNovel()', context);
+  context.__promptAnswers.push('1');
+  vm.runInContext('ingestNovel()', context);
+  return context;
+}
+
+test('小説の取り込み: 別の巻に同じ文の段落があっても、後の巻の行を作る', () => {
+  const context = ingestTwoVolumesWithSameText_();
+
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows.filter((row) => String(row[col.PARAGRAPH_ID - 1] || '') !== '');
+  assert.strictEqual(rows.length, 8);
+  const ids = rows.map((row) => row[col.PARAGRAPH_ID - 1]);
+  assert.strictEqual(new Set(ids).size, 8, 'ID は作品の中で重ならない');
+  const ginga = rows.filter((row) => row[col.VOLUME - 1] === 'ginga');
+  assert.strictEqual(ginga.length, 4);
+  // 保存した本文の ID も、シートの行と同じ
+  const json = Object.values(context.__files).find((f) => f.name === 'ginga.paragraphs.json');
+  const jsonIds = JSON.parse(json.content).chapters
+    .flatMap((chapter) => chapter.paragraphs.map((p) => p.paragraph_id));
+  assert.deepStrictEqual(jsonIds, ginga.map((row) => row[col.PARAGRAPH_ID - 1]));
+});
+
+test('小説の取り込み: 別の巻と同じ文の段落がある巻を取り込み直しても、行は増えず止まらない', () => {
+  const context = ingestTwoVolumesWithSameText_();
+  context.__promptAnswers.push('1');
+  vm.runInContext('ingestNovel()', context);
+
+  assert.strictEqual(paragraphIds(context).length, 8);
+  assert.ok(!context.__alerts.some((a) => a.includes('前回と違')), '本文が違うとは言わない');
+});
+
+test('小説の取り込み: 以前の不具合で行が作られなかった段落は、取り込み直しで足す', () => {
+  const context = novelContext({ extraFiles: [{ id: 'txt-2', name: 'ginga.txt', content: '本文' }] });
+  context.__promptAnswers.push('2');
+  vm.runInContext('ingestNovel()', context);
+  // 以前の作り: 後の巻では、同じ ID の段落の行が作られなかった（ここでは 1 行だけ作られた形にする）
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const row = context.__novelSheet().rows[0].slice();
+  row[col.VOLUME - 1] = 'ginga';
+  row[col.PARAGRAPH_ID - 1] = 'tz';
+  context.__novelSheet().rows.push(row);
+  context.__ingestFor = () => {
+    const doc = ingestResponse();
+    doc.chapters[0].paragraphs.unshift({ paragraph_id: 'tz', number: 0, text: '別の段落。', kind: '地の文', break_before: false });
+    return doc;
+  };
+
+  context.__promptAnswers.push('1');
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(!context.__alerts.some((a) => a.includes('前回と違')), '欠けた行を足すだけなので止めない');
+  const ginga = context.__novelSheet().rows.filter((r) => r[col.VOLUME - 1] === 'ginga');
+  assert.strictEqual(ginga.length, 5);
+});
+
 test('小説の取り込み: 漫画の作品では止めて、小説の追加を案内する', () => {
   const context = novelContext();
   vm.runInContext('setActiveWork(' + JSON.stringify(WORK) + ')', context);
