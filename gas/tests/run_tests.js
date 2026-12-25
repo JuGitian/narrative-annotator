@@ -1939,10 +1939,36 @@ test('小説のビューワー: シーン単位の項目の修正は、同じシ
   assert.deepStrictEqual(rows.map((r) => r.midCat), ['衝突', '衝突', '衝突', '到来', '到来']);
 });
 
-test('小説のビューワー: まだシーンの無い段落にも、区切りで番号が付く', () => {
+// 分析は、シーンの番号が入った段落を「分析済み」と見なす（nextTextChunk）。分析の前に
+// 画面で番号を振って保存すると、AI の分析が飛ばされ「分析の済んでいない段落はありません」になる
+test('小説のビューワー: 分析前の段落（シーンが空）の前では、区切りを置けない', () => {
   const rows = [vrow('a', 1), vrow('b', ''), vrow('c', '')];
-  const result = norm(context.novelEditToggleBreak(rows, 1));
-  assert.deepStrictEqual(result.map((r) => r.scene), [1, 2, 2]);
+  assert.deepStrictEqual(norm(context.novelEditToggleBreak(rows, 1)).map((r) => r.scene), [1, '', '']);
+  assert.deepStrictEqual(norm(context.novelEditToggleBreak(rows, 2)).map((r) => r.scene), [1, '', '']);
+});
+
+test('小説のビューワー: 全部が分析前なら、どこでも区切れない', () => {
+  const rows = [vrow('a', ''), vrow('b', ''), vrow('c', '')];
+  assert.deepStrictEqual(norm(context.novelEditToggleBreak(rows, 1)).map((r) => r.scene), ['', '', '']);
+});
+
+test('小説のビューワー: 途中まで分析した章で区切っても、分析前の段落は空のまま（続きの分析が進む）', () => {
+  const rows = [vrow('a', 1), vrow('b', 1), vrow('c', 2), vrow('d', ''), vrow('e', '')];
+  assert.deepStrictEqual(norm(context.novelEditToggleBreak(rows, 1)).map((r) => r.scene), [1, 2, 3, '', '']);
+  assert.deepStrictEqual(norm(context.novelEditToggleBreak(rows, 2)).map((r) => r.scene), [1, 1, 1, '', '']);
+});
+
+test('小説のビューワー: シーン単位の項目は、分析前の段落には入らない', () => {
+  const rows = [vrow('a', 1), vrow('b', ''), vrow('c', '')];
+  assert.deepStrictEqual(norm(context.novelEditSetSceneField(rows, 1, 'midCat', '到来')).map((r) => r.midCat), ['', '', '']);
+  assert.deepStrictEqual(norm(context.novelEditSetSceneField(rows, 0, 'midCat', '到来')).map((r) => r.midCat), ['到来', '', '']);
+});
+
+test('小説のビューワー: 分析前の段落は、前のシーンとは別のまとまり（未分析）として出す', () => {
+  const rows = [vrow('a', 1), vrow('b', 1), vrow('c', ''), vrow('d', '')];
+  assert.deepStrictEqual(norm(context.novelEditSceneStarts(rows)), [true, false, true, false]);
+  assert.strictEqual(context.novelEditIsUnanalyzed(rows[2]), true);
+  assert.strictEqual(context.novelEditIsUnanalyzed(rows[0]), false);
 });
 
 test('小説のビューワー: 保存するのは、変わった段落の変わった項目だけ', () => {

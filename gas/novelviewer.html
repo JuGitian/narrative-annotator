@@ -19,6 +19,7 @@
                 box-sizing: border-box; min-width: 0; }
   .scene-head input[type=checkbox] { width: auto; align-self: flex-start; }
   .scene-title { grid-column: 1 / -1; font-weight: bold; }
+  .unanalyzed { grid-column: 1 / -1; color: #8a5a00; }
   .para { display: flex; gap: 8px; padding: 4px 8px; border-top: 1px dashed #e3e3e3; line-height: 1.9; }
   .para .num { color: #999; width: 32px; text-align: right; flex: none; font-size: 12px; }
   .para .who { color: #36c; width: 72px; flex: none; font-size: 12px; }
@@ -123,8 +124,15 @@
   function sceneHead(index) {
     var row = state.rows[index];
     var head = el('div', { 'class': 'scene-head' });
-    head.appendChild(el('div', { 'class': 'scene-title' },
-      'シーン ' + (row.scene === '' ? '（未分析）' : row.scene)));
+    if (novelEditIsUnanalyzed(row)) {
+      // 分析前の段落は直せない（番号や項目を入れると、AI の分析が飛ばされる）
+      head.appendChild(el('div', { 'class': 'scene-title' }, '（未分析）'));
+      head.appendChild(el('div', { 'class': 'unanalyzed' },
+        'ここから下はまだ分析していません。先にメニュー「小説」→「AIで物語構造を分析（小説）」を選び、' +
+        '終わってからこの画面を開き直すと、区切りとカテゴリを直せます。'));
+      return head;
+    }
+    head.appendChild(el('div', { 'class': 'scene-title' }, 'シーン ' + row.scene));
     head.appendChild(labeled('主語', textField(index, 'subject', row.subject)));
     head.appendChild(labeled('中カテゴリ', selectField(index, 'midCat', row.midCat,
       state.categories.map(function (c) { return c.mid; }))));
@@ -158,7 +166,7 @@
       body.appendChild(ruby);
     });
     line.appendChild(body);
-    if (index > 0) {
+    if (index > 0 && !novelEditIsUnanalyzed(row) && !novelEditIsUnanalyzed(state.rows[index - 1])) {
       var cut = el('button', { 'class': 'cut', title: 'この段落の前で、シーンを分ける・つなぐ' },
         isSceneStart(index) ? 'ここで分けない' : 'ここで分ける');
       cut.onclick = function () { state.rows = novelEditToggleBreak(state.rows, index); render(); };
@@ -167,11 +175,10 @@
     return line;
   }
 
-  // 区切りの操作（noveledit.html）と同じまとまりで判定する。シーンの無い
-  // 段落は、前のシーンの続きとして同じ箱に入る
+  // 区切りの操作（noveledit.html）と同じまとまりで判定する。分析前の段落は、
+  // 前のシーンに混ぜず「未分析」の箱に入る
   function isSceneStart(index) {
-    var segments = novelEditSegments_(state.rows);
-    return index === 0 || segments[index] !== segments[index - 1];
+    return novelEditSceneStarts(state.rows)[index];
   }
 
   function render() {

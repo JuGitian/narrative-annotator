@@ -2192,6 +2192,23 @@ test('小説のビューワー: 保存は paragraph_id で突き合わせ、決�
   assert.strictEqual(rows[0][col.SCENE - 1], 1);
 });
 
+test('小説のビューワー: シートでまだ分析していない段落（シーンが空）には書かない', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  rows[3][col.SCENE - 1] = '';
+  rows[3][col.SYNOPSIS - 1] = '';
+  const id = rows[3][col.PARAGRAPH_ID - 1];
+
+  const result = norm(vm.runInContext(`saveNovelViewerChanges(${JSON.stringify(NOVEL)}, [
+    { paragraph_id: ${JSON.stringify(id)}, values: { scene: 4, synopsis: '先に書いた' } }
+  ])`, context));
+
+  assert.strictEqual(result.updated, 0);
+  assert.strictEqual(rows[3][col.SCENE - 1], '');
+  assert.strictEqual(rows[3][col.SYNOPSIS - 1], '');
+});
+
 test('小説のビューワー: 開いた後に作業中の作品が変わっていたら、保存しない', () => {
   const context = viewerContext();
   assert.throws(() => vm.runInContext("saveNovelViewerChanges('別の作品', [])", context), /作品/);

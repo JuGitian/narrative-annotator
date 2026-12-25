@@ -23,20 +23,36 @@ function novelEditCopy_(rows) {
 }
 
 /**
+ * まだ分析していない段落か（シーンが空）。
+ *
+ * 分析（nextTextChunk）は、シーンの番号が入った段落を分析済みと見なす。分析前の段落に
+ * 画面で番号や項目を入れて保存すると、AI の分析が飛ばされるので、画面では触らせない。
+ */
+function novelEditIsUnanalyzed(row) {
+  return String(row.scene == null ? '' : row.scene) === '';
+}
+
+/**
  * 各行がどのシーンのまとまりに入るかを返す。
- * まだシーンの無い段落は、前の段落のシーンの続きとして扱う。
+ * 分析前の段落が続く所は、前のシーンに混ぜず、1つの「未分析」のまとまりにする。
  */
 function novelEditSegments_(rows) {
   var segments = [];
   var current = -1;
   var previous = null;
   rows.forEach(function (row, index) {
-    var scene = String(row.scene == null ? '' : row.scene);
-    if (index === 0 || (scene !== '' && scene !== previous)) current += 1;
-    if (scene !== '') previous = scene;
+    var scene = novelEditIsUnanalyzed(row) ? '' : String(row.scene);
+    if (index === 0 || scene !== previous) current += 1;
+    previous = scene;
     segments.push(current);
   });
   return segments;
+}
+
+/** 各段落が、画面でシーン（または未分析のまとまり）の先頭か。 */
+function novelEditSceneStarts(rows) {
+  var segments = novelEditSegments_(rows);
+  return rows.map(function (row, index) { return index === 0 || segments[index] !== segments[index - 1]; });
 }
 
 /** まとまりの順に、シーン番号を 1 から振る。 */
@@ -44,6 +60,8 @@ function novelEditRenumber_(rows, segments) {
   var number = 0;
   var last = null;
   rows.forEach(function (row, index) {
+    // 分析前の段落は空のまま残す（番号を入れると分析済みと見なされる）
+    if (novelEditIsUnanalyzed(row)) return;
     if (segments[index] !== last) { number += 1; last = segments[index]; }
     row.scene = number;
   });
@@ -69,6 +87,8 @@ function novelEditCopyFields_(from, to) {
 function novelEditToggleBreak(rows, index) {
   var out = novelEditCopy_(rows);
   if (index <= 0 || index >= out.length) return out;
+  // 分析前の段落とその境目では区切れない
+  if (novelEditIsUnanalyzed(out[index]) || novelEditIsUnanalyzed(out[index - 1])) return out;
 
   var segments = novelEditSegments_(out);
   var before = segments[index - 1];
@@ -104,6 +124,7 @@ function novelEditToggleBreak(rows, index) {
 function novelEditSetSceneField(rows, index, field, value) {
   var out = novelEditCopy_(rows);
   if (NOVEL_EDIT_SCENE_FIELDS.indexOf(field) < 0) return out;
+  if (novelEditIsUnanalyzed(out[index])) return out;
   var segments = novelEditSegments_(out);
   out.forEach(function (row, i) {
     if (segments[i] === segments[index]) row[field] = value;

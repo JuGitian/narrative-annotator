@@ -3,6 +3,7 @@
 指標は docs/NOVEL_DESIGN.md §5 で結果を見る前に決めたもの。
 """
 
+from api.annotator.repair import CategoryStatus
 from api.eval.text_compare import (
     boundary_agreement,
     category_agreement,
@@ -13,7 +14,7 @@ from api.eval.text_compare import (
 )
 
 
-def row(pid, scene, mid="衝突", sub="口論", status="ok", title="一", number=1,
+def row(pid, scene, mid="衝突", sub="口論", status=CategoryStatus.OK, title="一", number=1,
         subject="メロス", chars="メロス", summary="あらすじ"):
     return {"paragraph_id": pid, "number": number, "scene": scene, "mid_category": mid,
             "sub_category": sub, "category_status": status, "subject": subject,
@@ -22,8 +23,8 @@ def row(pid, scene, mid="衝突", sub="口論", status="ok", title="一", number
 
 ROWS = [
     row("a", 1, number=1), row("b", 1, number=2),
-    row("c", 2, mid="到来", sub="初出", status="normalized", number=3),
-    row("d", 3, mid="謎", sub="謎", status="invalid", number=4),
+    row("c", 2, mid="到来", sub="初出", status=CategoryStatus.NORMALIZED, number=3),
+    row("d", 3, mid="謎", sub="謎", status=CategoryStatus.INVALID, number=4),
 ]
 
 
@@ -42,6 +43,21 @@ class TestSceneSummaries:
 class TestStatusCounts:
     def test_counts_scenes_not_paragraphs(self) -> None:
         assert status_counts(ROWS) == {"scenes": 3, "ok": 1, "repaired": 1, "invalid": 1}
+
+    def test_counts_the_status_values_the_api_returns(self) -> None:
+        """/annotate-text は状態を日本語（CategoryStatus の値）で返す。
+
+        英語の語で数えていたため、12/25 の測定では「中カテゴリ補正」と「要確認」が
+        どちらも 0 と表示された。
+        """
+        rows = [
+            row("a", 1, status=CategoryStatus.OK),
+            row("b", 2, status=CategoryStatus.NORMALIZED),
+            row("c", 3, status=CategoryStatus.MID_CORRECTED),
+            row("d", 4, status=CategoryStatus.SIMILAR),
+            row("e", 5, status=CategoryStatus.INVALID),
+        ]
+        assert status_counts(rows) == {"scenes": 5, "ok": 1, "repaired": 3, "invalid": 1}
 
 
 class TestNameVariants:

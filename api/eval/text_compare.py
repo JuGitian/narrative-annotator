@@ -12,7 +12,12 @@
 
 from collections.abc import Mapping, Sequence
 
-REPAIRED_STATUSES = {"normalized", "mid_corrected", "similar"}
+from api.annotator.repair import CategoryStatus
+
+# /annotate-text が返す category_status の値（日本語）で数える
+REPAIRED_STATUSES = {
+    CategoryStatus.NORMALIZED.value, CategoryStatus.MID_CORRECTED.value, CategoryStatus.SIMILAR.value,
+}
 
 
 def _scene_key(row: Mapping) -> tuple:
@@ -43,8 +48,8 @@ def status_counts(rows: Sequence[Mapping]) -> dict[str, int]:
     counts = {"scenes": 0, "ok": 0, "repaired": 0, "invalid": 0}
     for scene in scene_summaries(rows):
         counts["scenes"] += 1
-        status = str(scene.get("category_status") or "")
-        if status == "invalid":
+        status = scene.get("category_status") or ""
+        if status == CategoryStatus.INVALID.value:
             counts["invalid"] += 1
         elif status in REPAIRED_STATUSES:
             counts["repaired"] += 1

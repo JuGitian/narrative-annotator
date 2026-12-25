@@ -114,6 +114,9 @@ function saveNovelViewerChanges(workName, changes) {
   (changes || []).forEach(function (change) {
     var i = index[change.paragraph_id];
     if (i === undefined) return;
+    // まだ分析していない段落には書かない。番号や項目が入ると分析済みと見なされ、
+    // 「AIで物語構造を分析（小説）」がその段落を飛ばす
+    if (String(data[i][PARAGRAPHS_COL.SCENE - 1]) === '') return;
     Object.keys(change.values || {}).forEach(function (field) {
       var key = NOVEL_VIEWER_COLUMNS_[field];
       if (!key) return;
