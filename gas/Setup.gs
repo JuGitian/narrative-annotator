@@ -85,9 +85,14 @@ function setupSheets() {
 
   var works = readWorks();
   works.forEach(function (work) {
-    setupPanelsSheet_(panelsSheetFor_(work.name));
-    setupPagesSheet_(pagesSheetFor_(work.name));
-    chaptersSheetFor_(work.name);
+    // 小説の作品は段落のシートだけを使う。漫画のシートを作ると、空のシートが増えて紛らわしい
+    if (isNovelWork(work)) {
+      paragraphsSheetFor_(work.name);
+    } else {
+      setupPanelsSheet_(panelsSheetFor_(work.name));
+      setupPagesSheet_(pagesSheetFor_(work.name));
+      chaptersSheetFor_(work.name);
+    }
     charactersSheetFor_(work.name);
   });
 

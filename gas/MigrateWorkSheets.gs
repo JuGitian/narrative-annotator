@@ -332,6 +332,12 @@ function describeMigrationCheck_() {
   }
   var lines = ['✓ 移行は完了しています（旧い形式のシートは残っていません）'];
   readWorks().forEach(function (work) {
+    // 小説の作品は段落の行数を出す（コマのシートを作らない）
+    if (isNovelWork(work)) {
+      lines.push('  「' + work.name + '」: 段落 ' +
+        Math.max(0, paragraphsSheetFor_(work.name).getLastRow() - 1) + ' 行');
+      return;
+    }
     lines.push('  「' + work.name + '」: コマ ' + countPanelRows_(panelsSheetFor_(work.name)) +
       ' 行 / ページ ' + Math.max(0, pagesSheetFor_(work.name).getLastRow() - 1) + ' 枚');
   });

@@ -3178,6 +3178,19 @@ test('初期セットアップ: 完了の画面に、作った共通のシート
   });
 });
 
+test('初期セットアップ: 小説の作品には、コマ・ページ・話構成のシートを作らず、段落のシートを作る', () => {
+  const context = novelContext();
+  vm.runInContext('setupSheets()', context);
+  const names = Object.keys(context.__sheets);
+  ['panels_', 'pages_', 'chapters_'].forEach((prefix) => {
+    assert.ok(!names.includes(prefix + NOVEL), prefix + NOVEL + ' ができている');
+  });
+  assert.ok(names.includes('paragraphs_' + NOVEL), '段落のシートが無い');
+  assert.ok(names.includes('_characters_' + NOVEL), '人物のシートが無い');
+  const done = context.__alerts.find((text) => text.includes('セットアップ完了'));
+  assert.match(done, new RegExp('「' + NOVEL + '」: 段落 '));
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
