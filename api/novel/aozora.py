@@ -234,6 +234,7 @@ def _extract_ruby(text: str) -> tuple[str, list[Ruby]]:
     out: list[str] = []
     rubies: list[Ruby] = []
     marker: int | None = None  # 「｜」の位置（out の長さ）
+    last_end = 0  # 前のルビの付く字の終わり。後のルビの付く字を、ここより前に広げない
     index = 0
     while index < len(text):
         char = text[index]
@@ -248,10 +249,11 @@ def _extract_ruby(text: str) -> tuple[str, list[Ruby]]:
                 index += 1
                 continue
             reading = text[index + 1:end]
-            start = marker if marker is not None else _kanji_run_start(out)
+            start = marker if marker is not None else max(_kanji_run_start(out), last_end)
             base = "".join(out[start:])
             if base:
                 rubies.append(Ruby(base=base, reading=reading, start=start))
+                last_end = len(out)
             marker = None
             index = end + 1
             continue

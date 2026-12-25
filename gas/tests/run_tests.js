@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -1728,6 +1728,42 @@ test('小説: 章が変わればシーン番号は 1 から、流れも引き継
   assert.strictEqual(chunk.context, '');
 });
 
+test('小説の費用: 見込みは、実績（12/25 のゴーシュ 6.80 円・ランプ 4.87 円）を下回らず、3 割増しまで', () => {
+  // 字数・段落・話者のある段落の数は実測。2 回に分けて送った
+  const work = (chars, paragraphs, speeches) => [0, 1].map(() => ({
+    paragraphs: Array.from({ length: Math.round(paragraphs / 2) }, (_, i) => ({
+      text: 'あ'.repeat(Math.round(chars / paragraphs)), kind: i < speeches / 2 ? '会話' : '地の文'
+    }))
+  }));
+  const yen = (chunks) => chunks.reduce(
+    (sum, chunk) => sum + context.estimateTextChunkYen(chunk, 'gemini-3.5-flash-lite', '2026-12-25'), 0);
+  const gauche = yen(work(11632, 191, 114));
+  const lamp = yen(work(11842, 158, 41));
+  assert.ok(gauche >= 6.80 && gauche <= 6.80 * 1.3, 'ゴーシュ ' + gauche);
+  assert.ok(lamp >= 4.87 && lamp <= 4.87 * 1.3, 'ランプ ' + lamp);
+});
+
+test('小説の費用: 単価は日付で変わり（3.8-flash は 2027-01-01 から倍）、知らないモデルは null', () => {
+  assert.strictEqual(context.novelModelPrice('gemini-3.8-flash', '2026-12-31').output, 3.75);
+  assert.strictEqual(context.novelModelPrice('gemini-3.8-flash', '2027-01-01').output, 7.5);
+  assert.strictEqual(context.novelModelPrice('', '2026-12-31').output, 2.5);
+  assert.strictEqual(context.novelModelPrice('toString', '2026-12-31'), null);
+});
+
+test('小説の費用: 上限の設定が空・数でない・負なら既定の 100 円。0 は「始めない」', () => {
+  [null, '', ' ', 'たくさん', '-5'].forEach((text) => assert.strictEqual(context.novelCostLimitYen(text), 100, String(text)));
+  assert.strictEqual(context.novelCostLimitYen('250'), 250);
+  assert.strictEqual(context.novelCostLimitYen('0'), 0);
+});
+
+test('小説の費用: 残りの分け方は、実際に送る分け方と同じ', () => {
+  const chunks = norm(context.remainingTextChunks(volumes(), state({}), 10));
+  assert.deepStrictEqual(chunks.map((c) => c.paragraphs.map((p) => p.paragraph_id)), [['ta'], ['tb', 'tc'], ['td']]);
+  const original = state({});
+  context.remainingTextChunks(volumes(), original, 6000);
+  assert.deepStrictEqual(norm(original), norm(state({})), '元の状態を書き換えない');
+});
+
 test('小説: シートに無い段落と、消した段落は送らない', () => {
   const s = state({ tb: { deleted: true } });
   delete s.ta;
@@ -2725,6 +2761,74 @@ test('出典: works に著作者名も出典URL も無いとき、配布条件�
   assert.strictEqual(context.workCreditText({ name: '架空の作品', author: '', sourceUrl: '' }), '');
 });
 
+
+// ---- 承認者の確認（ApproverCheckLogic.gs） ----
+
+function approverFacts(overrides) {
+  return Object.assign({
+    legacyKinds: [],
+    works: [{ name: '作品A', kind: '', author: '著者', url: 'https://example.com', volumes: ['1巻'],
+      analyzedLaterVolumes: [], damage: { total: 0, sure: 0 } }]
+  }, overrides || {});
+}
+
+test('承認者の確認: 移行が済んでいなければ、★ を押すことだけを示す', () => {
+  const result = context.approverCheckSteps(approverFacts({ legacyKinds: ['panels'] }));
+  assert.strictEqual(result.done, false);
+  assert.match(result.next, /★ 最初にこれを押す/);
+  assert.strictEqual(result.items.length, 1);
+});
+
+test('承認者の確認: 何も無ければ、ここで終わりと示す', () => {
+  const result = context.approverCheckSteps(approverFacts());
+  assert.strictEqual(result.done, true);
+  assert.match(result.next, /ここで終わり/);
+  assert.ok(result.items.every((item) => item.ok));
+});
+
+test('承認者の確認: 出典が空の作品があれば、works に書くことを示す', () => {
+  const facts = approverFacts();
+  facts.works[0].author = '';
+  const result = context.approverCheckSteps(facts);
+  assert.strictEqual(result.done, false);
+  assert.match(result.next, /works/);
+  assert.ok(result.items.some((item) => !item.ok && item.label.includes('作品A')));
+});
+
+test('承認者の確認: 2 巻目以降に分析の値があれば、その巻を示す', () => {
+  const facts = approverFacts();
+  facts.works[0].volumes = ['1巻', '2巻'];
+  facts.works[0].analyzedLaterVolumes = ['2巻'];
+  const result = context.approverCheckSteps(facts);
+  assert.strictEqual(result.done, false);
+  assert.ok(result.items.some((item) => !item.ok && item.detail.includes('2巻')));
+  assert.match(result.next, /ビューワー/);
+});
+
+test('承認者の確認: 複数巻でも 2 巻目以降が未分析なら、問題にしない', () => {
+  const facts = approverFacts();
+  facts.works[0].volumes = ['1巻', '2巻'];
+  const result = context.approverCheckSteps(facts);
+  assert.strictEqual(result.done, true);
+});
+
+test('承認者の確認: 伝播の影響があれば、版のコピーを作る手順を示す', () => {
+  const facts = approverFacts();
+  facts.works[0].damage = { total: 3, sure: 2 };
+  const result = context.approverCheckSteps(facts);
+  assert.strictEqual(result.done, false);
+  assert.match(result.next, /変更履歴/);
+  assert.ok(result.items.some((item) => !item.ok && item.detail.includes('3')));
+});
+
+test('承認者の確認: やることが複数あれば、手順書の順で最初のものを次に示す', () => {
+  const facts = approverFacts();
+  facts.works[0].author = '';
+  facts.works[0].damage = { total: 1, sure: 1 };
+  const result = context.approverCheckSteps(facts);
+  assert.match(result.next, /works/);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
@@ -2738,3 +2842,4 @@ for (const { name, fn } of tests) {
 }
 console.log(failed === 0 ? `\n${tests.length} tests passed` : `\n${failed}/${tests.length} tests FAILED`);
 process.exit(failed === 0 ? 0 : 1);
+

@@ -118,6 +118,47 @@ class TestIngestEpub:
         assert [r["reading"] for r in two["paragraphs"][2]["rubies"]] == ["はな", "こ"]
 
 
+class TestEpubFromCommonTools:
+    """よく使われる作り方の EPUB（縦書き・見出しの class・挿絵・縦中横・傍点）。"""
+
+    def _one(self, body: str) -> dict:
+        css = "html { writing-mode: vertical-rl; -epub-writing-mode: vertical-rl; }"
+        opf = _opf('<itemref idref="c1"/>', '<item id="css" href="style/v.css" media-type="text/css"/>'
+                   '<item id="i1" href="images/i1.png" media-type="image/png"/>')
+        data = _epub({
+            "META-INF/container.xml": CONTAINER,
+            "OEBPS/content.opf": opf,
+            "OEBPS/style/v.css": css,
+            "OEBPS/images/i1.png": b"\x89PNG\r\n",
+            "OEBPS/text/one.xhtml": _xhtml(body),
+        })
+        return document_to_dict(ingest_bytes(data, "a.epub"))
+
+    def test_class_に_midashi_の付いた段落を章の見出しにする(self) -> None:
+        data = self._one('<p class="o-midashi">一</p><p>\u3000朝が来た。</p>'
+                         '<div class="naka-midashi"><a id="m2">二</a></div><p>\u3000夜が来た。</p>')
+
+        assert [c["title"] for c in data["chapters"]] == ["一", "二"]
+        assert [p["text"] for c in data["chapters"] for p in c["paragraphs"]] == ["朝が来た。", "夜が来た。"]
+
+    def test_挿絵と縦中横と傍点で本文が崩れない(self) -> None:
+        data = self._one('<h3>一</h3><p>\u3000太郎は<span class="tcy">12</span>歳で'
+                         '<em class="sesame_dot">峠</em>を越えた。</p>'
+                         '<div class="illust"><img src="../images/i1.png" alt="挿絵"/></div>'
+                         '<p>「着いた。」</p>')
+
+        paragraphs = data["chapters"][0]["paragraphs"]
+        assert [p["text"] for p in paragraphs] == ["太郎は12歳で峠を越えた。", "「着いた。」"]
+        assert paragraphs[1]["break_before"] is False
+
+    def test_ルビが続いても読みを前の字に広げない(self) -> None:
+        data = self._one('<h3>一</h3><p>\u3000<ruby>眼鏡<rt>めがね</rt></ruby>'
+                         '<ruby>越<rt>ご</rt></ruby>しに見た。</p>')
+
+        assert data["chapters"][0]["paragraphs"][0]["rubies"] == [
+            {"base": "眼鏡", "reading": "めがね", "start": 0}, {"base": "越", "reading": "ご", "start": 2}]
+
+
 class TestBrokenEpub:
     def test_zip_でなければ断る(self) -> None:
         with pytest.raises(UnsupportedNovelFormat, match="EPUB"):

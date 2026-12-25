@@ -821,22 +821,24 @@ function showDetectionStatus() {
 }
 
 /**
- * メニュー「実行中の処理を中止」。検出・AI分析をまとめて止める。
+ * メニュー「実行中の処理を中止」。検出・AI分析・小説の処理をまとめて止める。
  */
 function cancelAllProcesses() {
   var ui = SpreadsheetApp.getUi();
   var detect = getDetectProgress();
   var annotate = getAnnotateProgress();
 
-  if (!detect && !annotate) {
+  var novel = currentNovelRun_();
+
+  if (!detect && !annotate && !novel) {
     ui.alert('進行中の処理はありません');
     return;
   }
 
   var answer = ui.alert(
     '実行中の処理を中止',
-    (detect ? 'コマ検出' : '') + (detect && annotate ? ' と ' : '') +
-    (annotate ? 'AI分析' : '') +
+    [detect ? 'コマ検出' : '', annotate ? 'AI分析' : '', novel ? '小説の' + novel.label : '']
+      .filter(Boolean).join(' と ') +
     ' を中止します。\n取り込み済みの結果は残ります。\n\n続けますか？',
     ui.ButtonSet.OK_CANCEL
   );
@@ -844,7 +846,9 @@ function cancelAllProcesses() {
 
   clearDetectProgress();
   clearAnnotateProgress();
-  ui.alert('中止しました', '取り込み済みの結果はそのまま残っています。', ui.ButtonSet.OK);
+  if (novel) requestNovelCancel_();
+  ui.alert('中止しました', '取り込み済みの結果はそのまま残っています。' +
+    (novel ? '\n小説の' + novel.label + 'は、送信中の 1 回が終わったところで止まります。' : ''), ui.ButtonSet.OK);
 }
 
 /** 保存された進捗を返す。 */

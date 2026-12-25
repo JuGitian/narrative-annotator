@@ -913,6 +913,16 @@ class AnnotatedParagraphOut(BaseModel):
     speaker: str = ""
 
 
+class LlmUsageOut(BaseModel):
+    """1回の依頼で使ったトークン数と概算の費用。"""
+
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    thinking_tokens: int
+    cost_usd: float
+
+
 class AnnotateTextResponse(BaseModel):
     """文字だけの分析の結果。"""
 
@@ -922,6 +932,8 @@ class AnnotateTextResponse(BaseModel):
     context: str
     characters: list[str]
     paragraphs: list[AnnotatedParagraphOut]
+    # GAS が費用の上限で止まるために使う。使用量が取れなければ None
+    usage: LlmUsageOut | None = None
 
 
 @app.post(
@@ -938,6 +950,7 @@ def annotate_text(
     共有する。小説に固有の視点・回想はシーンから、話者は段落ごとに付ける。
     """
     from api.annotator.models import model_for_purpose
+    from api.annotator.usage import collect_usage
 
     try:
         model = model_for_purpose("text", request.model) if request.model else None
@@ -947,10 +960,11 @@ def annotate_text(
     taxonomy = _taxonomy_or_400(request.taxonomy)
     emotions = EmotionTaxonomy.from_dict(request.emotions)
     paragraphs = [paragraph.model_dump() for paragraph in request.paragraphs]
-    scenes = annotator.annotate_paragraphs(
-        paragraphs, taxonomy, request.characters, request.context,
-        request.start_scene, emotions, model=model,
-    )
+    with collect_usage() as usage:
+        scenes = annotator.annotate_paragraphs(
+            paragraphs, taxonomy, request.characters, request.context,
+            request.start_scene, emotions, model=model,
+        )
 
     # 段落の番号は、送った順の 1 から（build_text_request の [番号]）
     refs = [
@@ -1015,6 +1029,7 @@ def annotate_text(
         context=context,
         characters=new_characters,
         paragraphs=out,
+        usage=usage.total(),
     )
 
 

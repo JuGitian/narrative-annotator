@@ -140,3 +140,24 @@ class TestDecodeText:
 
     def test_crlf_becomes_lf(self) -> None:
         assert decode_text("一\r\n二".encode("cp932")) == "一\n二"
+
+
+class TestConsecutiveRuby:
+    """ルビが続くとき、後のルビの付く字を、前のルビの付く字まで広げない。"""
+
+    def _rubies(self, line: str) -> list[tuple[str, str, int]]:
+        doc = parse_aozora(f"架空の峠\n山田花子\n\n{line}\n")
+        paragraph = doc.chapters[0].paragraphs[0]
+        return [(r.base, r.reading, r.start) for r in paragraph.rubies]
+
+    def test_漢字が続いても_後のルビは前のルビの後ろの字だけに付く(self) -> None:
+        assert self._rubies("　太郎は眼鏡《めがね》越《ご》しに見た。") == [
+            ("眼鏡", "めがね", 3), ("越", "ご", 5)]
+
+    def test_二つ目の熟語にも別に付く(self) -> None:
+        assert self._rubies("「一寸《ちょっと》挨拶《あいさつ》してください。」") == [
+            ("一寸", "ちょっと", 1), ("挨拶", "あいさつ", 3)]
+
+    def test_縦棒で始めたルビの後も同じ(self) -> None:
+        assert self._rubies("　｜太郎《たろう》峠《とうげ》を越えた。") == [
+            ("太郎", "たろう", 0), ("峠", "とうげ", 2)]

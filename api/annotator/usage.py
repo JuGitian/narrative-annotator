@@ -8,6 +8,9 @@ Vertex AI には無料枠が無いため、費用は実際に使ったトーク�
 import json
 import logging
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from api.annotator.vertex import estimate_cost_usd
 
@@ -32,6 +35,42 @@ def _configure_logger() -> None:
 
 
 _configure_logger()
+
+# 集計の対象になる数の項目（log_usage の記録と同じ名前）
+_TOKEN_KEYS = ("input_tokens", "cached_tokens", "output_tokens", "thinking_tokens")
+
+
+class UsageCollector:
+    """collect_usage の間に記録された使用量を集める。"""
+
+    def __init__(self) -> None:
+        self.records: list[dict] = []
+
+    def total(self) -> dict | None:
+        """使用量の合計。1件も無ければ None（使用量が分からない）。"""
+        if not self.records:
+            return None
+        total = {key: sum(record[key] for record in self.records) for key in _TOKEN_KEYS}
+        total["cost_usd"] = round(sum(record["cost_usd"] for record in self.records), 6)
+        return total
+
+
+_collector: ContextVar[UsageCollector | None] = ContextVar("usage_collector", default=None)
+
+
+@contextmanager
+def collect_usage() -> Iterator[UsageCollector]:
+    """この中で log_usage が記録した使用量を集める。
+
+    アノテーターは複数の要求で共有されるので、アノテーターには持たせない
+    （ContextVar は要求ごとに分かれる）。
+    """
+    collector = UsageCollector()
+    token = _collector.set(collector)
+    try:
+        yield collector
+    finally:
+        _collector.reset(token)
 
 
 def log_usage(model_id: str, endpoint: str, response: object) -> dict:
@@ -71,4 +110,7 @@ def log_usage(model_id: str, endpoint: str, response: object) -> dict:
         ),
     }
     logger.info(json.dumps(record, ensure_ascii=False))
+    collector = _collector.get()
+    if collector is not None:
+        collector.records.append(record)
     return record

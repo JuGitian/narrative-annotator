@@ -71,18 +71,20 @@ function addNovelWork() {
  * シートに足す。取り込み直しても、同じ段落（同じ paragraph_id）の行は増えない。
  *
  * PDF は 8 ページずつ、画像は 1 枚ずつ文字に起こし（1ページ約 0.3 円）、
- * 1つの本文にまとめる。時間切れで止まったら、次の実行で続きから進む。
+ * 1つの本文にまとめる。時間切れ・中止・失敗で止まったら、次の実行で続きから進む。
+ * どこまで済んだかは、保存した本文の JSON の ingest に、本文と一緒に書く（別々に書くと、
+ * 間で失敗したときに、同じページを 2 度起こして本文が重なる）。
  */
 function ingestNovel() {
   if (stopIfNotMigrated_()) return;
   var ui = SpreadsheetApp.getUi();
   var work = activeNovelWork_();
-  if (!work) return;
+  if (!work || stopIfNovelRunning_()) return;
 
   var folderId = ensureSourceFolder_(work.name);
   var folder = DriveApp.getFolderById(folderId);
 
-  var progress = resumableNovelIngest_(ui, work.name);
+  var progress = resumableNovelIngest_(ui, folder, work.name);
   if (progress && progress.cancelled) return;
   if (!progress) {
     var choices = novelIngestChoices(listFolderFiles_(folder));
@@ -95,7 +97,8 @@ function ingestNovel() {
     if (!choice) return;
     // PDF・画像の取り込み直しは、費用がかかり、文字起こしが毎回少しずつ違うので本文が変わる
     // （段落の行が重なる）。AI を呼ぶ前に止める
-    var already = volumeParagraphIds_(paragraphsSheetFor_(work.name), choice.volume);
+    progress = unfinishedNovelIngest_(folder, work.name, choice);
+    var already = progress ? [] : volumeParagraphIds_(paragraphsSheetFor_(work.name), choice.volume);
     if (already.length > 0 && novelNeedsTranscription(choice.kind)) {
       ui.alert('「' + choice.volume + '」は取り込み済みです（途中までを含む。段落 ' + already.length + '）',
         'PDF・画像をもう一度取り込むと、文字起こしの費用がかかり、本文が少し変わるため、段落の行が重なります。\n\n' +
@@ -103,21 +106,45 @@ function ingestNovel() {
         ui.ButtonSet.OK);
       return;
     }
-    progress = startNovelIngest_(work.name, choice);
+    progress = progress || startNovelIngest_(work.name, choice);
   }
 
+  if (!beginNovelRun_('取り込み')) return;
+  var message;
+  try {
+    message = ingestNovelUnits_(folder, work, progress);
+  } finally {
+    endNovelRun_();
+  }
+  ui.alert(message.title, message.body, ui.ButtonSet.OK);
+}
+
+/**
+ * 取り込みの残りを、終わるか・時間切れか・中止まで進める。
+ * @param {GoogleAppsScript.Drive.Folder} folder 元データフォルダ
+ * @param {Object} work works の1件
+ * @param {Object} progress 取り込みの単位の一覧（units）と、済んだ数（next）
+ * @return {{title: string, body: string}} 終わりに出す案内
+ * @private
+ */
+function ingestNovelUnits_(folder, work, progress) {
+  var transcribes = novelNeedsTranscription(progress.kind);
   // 画像・PDF では、名簿の名前と似た字を取り違えた表記（巳之助 → 己之助）を API が寄せる
-  var names = novelNeedsTranscription(progress.kind) ? readCharacters_(work.name) : [];
+  var names = transcribes ? readCharacters_(work.name) : [];
   // 作品ごとのモデル（works の「モデル」列）も、文字起こし（画像を見る AI）のときだけ送る
-  var visionModel = novelNeedsTranscription(progress.kind) ? work.model : '';
+  var visionModel = transcribes ? work.model : '';
+  var sheet = paragraphsSheetFor_(work.name);
   var startedAt = Date.now();
-  var done = false;
-  for (;;) {
+  var part = {};
+  var doc = progress.next === 0 ? null : readNovelJson_(folder, progress.volume);
+  // 前の実行が、本文を保存した後・行を足す前に止まっていれば、その行を足す（API は呼ばない）
+  if (doc) appendNovelDocRows_(sheet, work.name, progress.volume, doc);
+
+  while (progress.next < progress.units.length) {
     var unit = progress.units[progress.next];
-    var soFar = progress.next === 0 ? null : readNovelJson_(folder, progress.volume);
-    var part = callNovelApi_('/novel/ingest',
-      novelIngestPayload(unit, novelNamesToSend(names, soFar), visionModel));
-    if (novelNeedsTranscription(progress.kind)) {
+    part = callNovelApi_('/novel/ingest',
+      novelIngestPayload(unit, novelNamesToSend(names, doc), visionModel));
+    if (transcribes) {
       // 画像の題はファイル名（p001 など）なので、作品名にする。PDF はファイル名（巻数）のまま
       part = nameNovelPart(part, progress.kind === 'image' ? work.name : progress.volume);
     }
@@ -127,69 +154,81 @@ function ingestNovel() {
         return { drive_file_id: unit.drive_file_id, filename: unit.filename, page_range: range };
       });
     }
-    var sheet = paragraphsSheetFor_(work.name);
     // 別の巻と同じ文の段落は、ID に巻を付けて重ならないようにする
-    var doc = scopeNovelParagraphIds(mergeNovelDocs(soFar ? [soFar, part] : [part]),
+    doc = scopeNovelParagraphIds(mergeNovelDocs(doc ? [doc, part] : [part]),
       progress.volume, otherVolumeParagraphIds_(sheet, progress.volume));
-    // TXT・EPUB の取り込み直し: 本文が前回と同じなら何も増えない。違えば書かずに止める
-    if (progress.next === 0 && !novelNeedsTranscription(progress.kind)) {
-      var edited = readEditedNovelJson_(folder, progress.volume);
-      // 直した巻は、シートの段落をつないだり分けたりしているので、元の取り込みの本文と比べる
-      var before = edited
-        ? Object.keys(novelParagraphsById_(readNovelJson_(folder, progress.volume)))
-        : volumeParagraphIds_(sheet, progress.volume);
-      var changes = before.length > 0 ? novelDocChanges(before, doc) : { added: 0, missing: 0 };
-      // 以前の作りでは、別の巻と同じ文の段落の行が作られなかった。その分だけが増えるなら、
-      // 本文は前回と同じなので止めずに行を足す
-      if (!edited && changes.missing === 0 && changes.added > 0 &&
-          novelDocChanges(before.concat(overlappingParagraphIds_(sheet, progress.volume, doc)), doc).added === 0) {
-        changes = { added: 0, missing: 0 };
-      }
-      if (changes.added > 0 || changes.missing > 0) {
-        clearNovelIngestProgress_();
-        ui.alert('「' + progress.volume + '」の本文が前回と違います',
-          '前回だけの段落 ' + changes.missing + '、今回だけの段落 ' + changes.added + '。\n' +
-          '書き込むと段落の行が重なるので、シートと保存した本文は前のままにしました。\n\n' +
-          '直した本文を使うときは、メニュー「小説」→「分析対象を追加（小説）」で別の作品として追加してください。',
-          ui.ButtonSet.OK);
-        return;
-      }
-      if (edited) {
-        clearNovelIngestProgress_();
-        ui.alert('「' + progress.volume + '」の本文は前回と同じです',
-          'ビューワーで直した本文を、そのまま使います（何も書き換えていません）。\n\n' +
-          '取り込んだときの本文に戻すときは、段落のビューワーの「この巻を元に戻す」を使ってください。',
-          ui.ButtonSet.OK);
-        return;
-      }
+    if (!transcribes) {
+      var stop = checkNovelReingest_(folder, sheet, progress.volume, doc);
+      if (stop) return stop;
     }
-    saveNovelJson_(folder, progress.volume, doc);
-    appendParagraphRows_(sheet, buildParagraphRows(doc, {
-      work: work.name, volume: progress.volume, existingIds: existingParagraphIds_(sheet)
-    }));
     progress.next += 1;
-    if (progress.next >= progress.units.length) { done = true; break; }
-    saveNovelIngestProgress_(progress);
-    if (Date.now() - startedAt >= NOVEL_INGEST_DEADLINE_MS) break;
+    if (transcribes) doc.ingest = { units: progress.units, done: progress.next };
+    saveNovelJson_(folder, progress.volume, doc);
+    if (transcribes) saveNovelIngestProgress_(progress);
+    appendNovelDocRows_(sheet, work.name, progress.volume, doc);
+
+    if (progress.next >= progress.units.length) break;
+    var cancelled = isNovelCancelRequested_();
+    if (cancelled || Date.now() - startedAt >= NOVEL_INGEST_DEADLINE_MS) {
+      return {
+        title: cancelled ? '中止しました' : '時間切れで一時停止しました',
+        body: progress.next + ' / ' + progress.units.length + ' 回分を取り込みました。\n' +
+          'もう一度「小説を取り込む」を選ぶと、続きから進みます。'
+      };
+    }
   }
 
-  if (!done) {
-    ui.alert('時間切れで一時停止しました',
-      progress.next + ' / ' + progress.units.length + ' 回分を取り込みました。\n' +
-      'もう一度「小説を取り込む」を選ぶと、続きから進みます。', ui.ButtonSet.OK);
-    return;
-  }
   clearNovelIngestProgress_();
-  ui.alert(
-    '取り込みました: ' + (doc.title || progress.volume),
-    '段落 ' + doc.paragraph_count + '\n章 ' + (doc.chapters || []).length + '\n' +
-    // 文字の層のある PDF は、API が AI を使わずに読む（method: 'text_layer'）
-    (!(part.method ? part.method === 'transcription' : novelNeedsTranscription(progress.kind)) ? '' :
-      '\n文字起こしの結果です。ルビの読みは誤りが多いので、分析には本文だけを使います。\n') +
-    (doc.colophon ? '\n底本などの記載:\n' + String(doc.colophon).slice(0, 200) + '\n' : '') +
-    '\n次にメニュー「小説」→「AIで物語構造を分析（小説）」を選んでください。',
-    ui.ButtonSet.OK
-  );
+  return {
+    title: '取り込みました: ' + (doc.title || progress.volume),
+    body: '段落 ' + doc.paragraph_count + '\n章 ' + (doc.chapters || []).length + '\n' +
+      // 文字の層のある PDF は、API が AI を使わずに読む（method: 'text_layer'）
+      (!(part.method ? part.method === 'transcription' : transcribes) ? '' :
+        '\n文字起こしの結果です。ルビの読みは誤りが多いので、分析には本文だけを使います。\n') +
+      (doc.colophon ? '\n底本などの記載:\n' + String(doc.colophon).slice(0, 200) + '\n' : '') +
+      '\n次にメニュー「小説」→「AIで物語構造を分析（小説）」を選んでください。'
+  };
+}
+
+/** 本文の段落のうち、まだシートに無いものの行を足す。 @private */
+function appendNovelDocRows_(sheet, workName, volume, doc) {
+  appendParagraphRows_(sheet, buildParagraphRows(doc, {
+    work: workName, volume: volume, existingIds: existingParagraphIds_(sheet)
+  }));
+}
+
+/**
+ * TXT・EPUB の取り込み直しを確かめる。本文が前回と同じなら何も増えない。違えば書かずに止める。
+ * @return {?{title: string, body: string}} 止めるときの案内。続けてよければ null
+ * @private
+ */
+function checkNovelReingest_(folder, sheet, volume, doc) {
+  var edited = readEditedNovelJson_(folder, volume);
+  // 直した巻は、シートの段落をつないだり分けたりしているので、元の取り込みの本文と比べる
+  var before = edited
+    ? Object.keys(novelParagraphsById_(readNovelJson_(folder, volume)))
+    : volumeParagraphIds_(sheet, volume);
+  var changes = before.length > 0 ? novelDocChanges(before, doc) : { added: 0, missing: 0 };
+  // 以前の作りでは、別の巻と同じ文の段落の行が作られなかった。その分だけが増えるなら、
+  // 本文は前回と同じなので止めずに行を足す
+  if (!edited && changes.missing === 0 && changes.added > 0 &&
+      novelDocChanges(before.concat(overlappingParagraphIds_(sheet, volume, doc)), doc).added === 0) {
+    changes = { added: 0, missing: 0 };
+  }
+  if (changes.added > 0 || changes.missing > 0) {
+    return {
+      title: '「' + volume + '」の本文が前回と違います',
+      body: '前回だけの段落 ' + changes.missing + '、今回だけの段落 ' + changes.added + '。\n' +
+        '書き込むと段落の行が重なるので、シートと保存した本文は前のままにしました。\n\n' +
+        '直した本文を使うときは、メニュー「小説」→「分析対象を追加（小説）」で別の作品として追加してください。'
+    };
+  }
+  if (!edited) return null;
+  return {
+    title: '「' + volume + '」の本文は前回と同じです',
+    body: 'ビューワーで直した本文を、そのまま使います（何も書き換えていません）。\n\n' +
+      '取り込んだときの本文に戻すときは、段落のビューワーの「この巻を元に戻す」を使ってください。'
+  };
 }
 
 /**
@@ -197,22 +236,54 @@ function ingestNovel() {
  * @return {?Object} 続ける記録。無い・破棄したなら null。キャンセルなら {cancelled: true}
  * @private
  */
-function resumableNovelIngest_(ui, workName) {
+function resumableNovelIngest_(ui, folder, workName) {
   var saved = PropertiesService.getDocumentProperties().getProperty(NOVEL_INGEST_PROGRESS_KEY);
   if (!saved) return null;
   var progress = JSON.parse(saved);
   if (progress.work !== workName) return null;
+  if (!folder.getFilesByName(progress.volume + NOVEL_JSON_SUFFIX).hasNext()) {
+    // 保存した本文が消されていれば、続けられない。記録も消して選び直せるようにする
+    clearNovelIngestProgress_();
+    return null;
+  }
+  var doc = readNovelJson_(folder, progress.volume);
+  if (doc.ingest) {
+    progress.units = doc.ingest.units;
+    progress.next = doc.ingest.done;
+  }
   var answer = ui.alert('取り込みの続きがあります',
     progress.volume + ': ' + progress.next + ' / ' + progress.units.length + ' 回分まで済んでいます。\n' +
     '「はい」で続きから、「いいえ」で破棄して選び直します（途中まで取り込んだ PDF・画像は、\n' +
     '行が重なるのを防ぐため、同じものをもう一度は取り込めません）。', ui.ButtonSet.YES_NO_CANCEL);
   if (answer === ui.Button.YES) return progress;
   if (answer === ui.Button.NO) {
+    delete doc.ingest;
+    saveNovelJson_(folder, progress.volume, doc);
     clearNovelIngestProgress_();
     return null;
   }
   // キャンセル: 記録は残したまま、何もしない
   return { cancelled: true };
+}
+
+/**
+ * 選んだ PDF・画像が取り込みの途中なら、続きの記録を返す。
+ *
+ * 途中の記録は 1 件だけなので、間に別の作品を取り込むと消える。そのときも、保存した本文から
+ * 続きが分かる。本文を直した巻は、続きを足すと直しとずれるので続けない。
+ * @return {?Object} 続きの記録。途中でなければ null
+ * @private
+ */
+function unfinishedNovelIngest_(folder, workName, choice) {
+  if (!novelNeedsTranscription(choice.kind)) return null;
+  if (!folder.getFilesByName(choice.volume + NOVEL_JSON_SUFFIX).hasNext()) return null;
+  var ingest = readNovelJson_(folder, choice.volume).ingest;
+  if (!ingest || ingest.done >= ingest.units.length) return null;
+  if (ingest.units[0].drive_file_id !== choice.files[0].id) return null;
+  if (readEditedNovelJson_(folder, choice.volume)) return null;
+  return {
+    work: workName, kind: choice.kind, volume: choice.volume, units: ingest.units, next: ingest.done
+  };
 }
 
 /**
@@ -265,10 +336,16 @@ function startNovelIngest_(workName, choice) {
   return { work: workName, kind: choice.kind, volume: choice.volume, units: units, next: 0 };
 }
 
-/** 取り込みの途中の記録を残す。 @private */
+/**
+ * 取り込みの途中の記録を残す。単位の一覧は本文の JSON に置く
+ * （画像が多いと、プロパティの 1 件の上限 9KB を超えるため）。
+ * @private
+ */
 function saveNovelIngestProgress_(progress) {
   PropertiesService.getDocumentProperties()
-    .setProperty(NOVEL_INGEST_PROGRESS_KEY, JSON.stringify(progress));
+    .setProperty(NOVEL_INGEST_PROGRESS_KEY, JSON.stringify({
+      work: progress.work, kind: progress.kind, volume: progress.volume, next: progress.next
+    }));
 }
 
 /** 取り込みの途中の記録を消す。 @private */
@@ -280,18 +357,16 @@ function clearNovelIngestProgress_() {
  * メニュー「AIで物語構造を分析（小説）」。
  *
  * まだシーンの無い段落を、章ごとに約 6,000 字ずつ API に送り、結果を
- * 段落の行に書く。人が入力済みの値は上書きしない。時間切れで止まっても、
+ * 段落の行に書く。人が入力済みの値は上書きしない。時間切れ・中止・失敗で止まっても、
  * もう一度実行すれば続きから進む（進み具合はシートのシーン番号から読む）。
  */
 function runTextAnnotation() {
   if (stopIfNotMigrated_()) return;
   var ui = SpreadsheetApp.getUi();
   var work = activeNovelWork_();
-  if (!work) return;
+  if (!work || stopIfNovelRunning_()) return;
 
-  var startedAt = Date.now();
-  var sheet = paragraphsSheetFor_(work.name);
-  var rows = readParagraphRows_(sheet);
+  var rows = readParagraphRows_(paragraphsSheetFor_(work.name));
   var volumes = readNovelVolumes_(work.name, rows);
   if (rows.length === 0 || volumes.length === 0) {
     ui.alert('まだ段落がありません。先にメニュー「小説」→「小説を取り込む（TXT・EPUB・PDF・画像）」を選んでください。');
@@ -309,23 +384,108 @@ function runTextAnnotation() {
     );
     return;
   }
+
+  var remaining = remainingTextChunks(volumes, paragraphState_(rows), TEXT_CHUNK_CHARS);
+  if (remaining.length > 0 && !confirmNovelCost_(ui, work, remaining)) return;
+
+  if (!beginNovelRun_('分析')) return;
+  var outcome;
+  try {
+    outcome = annotateNovelText_(work, volumes, taxonomy);
+  } finally {
+    endNovelRun_();
+  }
+
+  if (outcome.calls === 0 && outcome.restored === 0 && outcome.status === 'finished') {
+    ui.alert('分析の済んでいない段落はありません。');
+    return;
+  }
+  ui.alert(
+    {
+      finished: '分析しました', cancelled: '中止しました', timeout: '時間切れで一時停止しました',
+      limit: '費用の上限に達するので、次の章を送らずに止まりました'
+    }[outcome.status],
+    'API の呼び出し ' + outcome.calls + ' 回 / シーン ' + outcome.scenes +
+    ' / 費用 約 ' + outcome.yen.toFixed(1) + ' 円\n' +
+    (outcome.restored > 0 ? '前の実行で書けなかった応答を、API を呼ばずに書きました\n' : '') +
+    (outcome.unassigned > 0
+      ? 'シーンの付かなかった段落 ' + outcome.unassigned + '（もう一度選ぶと、その段落だけを送り直します）\n'
+      : '') + '\n' +
+    (outcome.status === 'finished'
+      ? 'シーン・カテゴリ・感情・話者を、段落のシートに書きました。'
+      : '続きは、もう一度「AIで物語構造を分析（小説）」を選ぶと進みます。'),
+    ui.ButtonSet.OK
+  );
+}
+
+/**
+ * まだシーンの無い段落を、終わるか・時間切れか・中止まで分析する。
+ * @param {Object} work works の1件
+ * @param {Array<Object>} volumes readNovelVolumes_ の結果
+ * @param {Object} taxonomy カテゴリの体系
+ * @return {{status: string, calls: number, scenes: number, restored: number,
+ *     unassigned: number, yen: number}} status は finished / cancelled / timeout / limit。
+ *     restored は控えから書いた応答の数、unassigned は AI がシーンを付けなかった段落の数
+ * @private
+ */
+function annotateNovelText_(work, volumes, taxonomy) {
+  var sheet = paragraphsSheetFor_(work.name);
+  var run = {
+    work: work, sheet: sheet, startedAt: Date.now(),
+    // 実行中の印を付けた後に読む（前に読むと、ほかの実行が済ませた章を送り直す）
+    rows: readParagraphRows_(sheet), characters: readCharacters_(work.name)
+  };
   var emotions = readEmotions_();
-  var characters = readCharacters_(work.name);
-  var calls = 0;
-  var scenes = 0;
-  var finished = false;
+  var outcome = { status: 'timeout', calls: 0, scenes: 0, restored: 0, unassigned: 0, yen: 0 };
+  var meter = openNovelCostMeter_(work);
 
-  while (Date.now() - startedAt < TEXT_ANNOTATE_DEADLINE_MS) {
-    var chunk = nextTextChunk(volumes, paragraphState_(rows), TEXT_CHUNK_CHARS);
-    if (!chunk) { finished = true; break; }
+  var pending = readPendingTextResult_(work.name);
+  if (pending) {
+    storeTextResult_(run, pending);
+    clearPendingTextResult_(work.name);
+    outcome.restored = 1;
+  }
 
-    var result = callNovelApi_('/annotate-text', {
-      taxonomy: taxonomy,
-      emotions: emotions,
-      characters: characters,
+  var sent = {};
+  try {
+    annotateNovelChunks_(run, volumes, { taxonomy: taxonomy, emotions: emotions }, meter, sent, outcome);
+  } finally {
+    // 途中で失敗しても、かかった分は残す
+    meter.save(outcome.status === 'finished' || outcome.status === 'limit');
+  }
+
+  var last = paragraphState_(run.rows);
+  outcome.unassigned = Object.keys(sent).filter(function (id) {
+    return last[id] && String(last[id].scene) === '';
+  }).length;
+  outcome.yen = meter.spent();
+  return outcome;
+}
+
+/**
+ * 残りを 1 回分ずつ送って書く。送った段落（sent）と結果（outcome）を書き換える。
+ * @private
+ */
+function annotateNovelChunks_(run, volumes, vocabulary, meter, sent, outcome) {
+  for (;;) {
+    // この実行で送ったのにシーンの付かなかった段落は飛ばす（飛ばさないと、時間切れまで送り続ける）
+    var state = paragraphState_(run.rows);
+    Object.keys(sent).forEach(function (id) {
+      if (state[id] && String(state[id].scene) === '') state[id].deleted = true;
+    });
+    var chunk = nextTextChunk(volumes, state, TEXT_CHUNK_CHARS);
+    if (!chunk) { outcome.status = 'finished'; break; }
+    if (isNovelCancelRequested_()) { outcome.status = 'cancelled'; break; }
+    if (meter.exceeds(chunk)) { outcome.status = 'limit'; break; }
+    if (Date.now() - run.startedAt >= TEXT_ANNOTATE_DEADLINE_MS) break;
+
+    var result = callAnnotateTextApi_(chunk, meter, {
+      taxonomy: vocabulary.taxonomy,
+      emotions: vocabulary.emotions,
+      characters: run.characters,
       context: chunk.context,
       start_scene: chunk.startScene,
-      model: work.model,
+      model: run.work.model,
       paragraphs: chunk.paragraphs.map(function (paragraph) {
         return {
           paragraph_id: paragraph.paragraph_id,
@@ -336,34 +496,59 @@ function runTextAnnotation() {
         };
       })
     });
-
-    applyTextResults(rows, result.paragraphs || []);
-    writeTextAnnotationColumns_(sheet, rows);
-    clearNovelStaleForIds_(sheet, (result.paragraphs || []).map(function (p) { return p.paragraph_id; }));
-    // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
-    recordAiOutput_(work.name, 'paragraphs', startedAt, result.model, result.paragraphs || []);
-    characters = characters.concat(
-      appendCharacters_(characters, result.characters || [], work.name)
-    );
-    calls += 1;
-    scenes += result.scene_count || 0;
+    chunk.paragraphs.forEach(function (paragraph) { sent[paragraph.paragraph_id] = true; });
+    try {
+      storeTextResult_(run, result);
+    } catch (error) {
+      savePendingTextResult_(run.work.name, result);
+      throw error;
+    }
+    outcome.calls += 1;
+    outcome.scenes += result.scene_count || 0;
     showProgressToast_(SpreadsheetApp.getActiveSpreadsheet(),
-      chunk.title + ' を分析しました（' + calls + ' 回目・' + (result.model || '') + '）',
+      chunk.title + ' を分析しました（' + outcome.calls + ' 回目・' + (result.model || '') + '）',
       'AI分析（小説） 実行中');
   }
+}
 
-  if (calls === 0 && finished) {
-    ui.alert('分析の済んでいない段落はありません。');
-    return;
+/** /annotate-text を呼び、かかった費用を足す。 @private */
+function callAnnotateTextApi_(chunk, meter, payload) {
+  var result;
+  try {
+    result = callNovelApi_('/annotate-text', payload);
+  } catch (error) {
+    // 4xx（上限・入力の誤り）は AI を呼ぶ前に断られるので、費用はかからない
+    if (!/^API エラー \(4/.test(error.message)) meter.add(chunk, null);
+    throw error;
   }
-  ui.alert(
-    finished ? '分析しました' : '時間切れで一時停止しました',
-    'API の呼び出し ' + calls + ' 回 / シーン ' + scenes + '\n\n' +
-    (finished
-      ? 'シーン・カテゴリ・感情・話者を、段落のシートに書きました。'
-      : '続きは、もう一度「AIで物語構造を分析（小説）」を選ぶと進みます。'),
-    ui.ButtonSet.OK
+  meter.add(chunk, result);
+  return result;
+}
+
+/**
+ * 分析の応答を、段落のシート・名簿・AI の記録に書く。
+ *
+ * もうシーンのある段落には書かない（控えから書くときに、人が付けたシーンを変えないため）。
+ * @param {Object} run annotateNovelText_ の実行の状態（rows と characters を更新する）
+ * @param {Object} result /annotate-text の応答
+ * @private
+ */
+function storeTextResult_(run, result) {
+  var state = paragraphState_(run.rows);
+  var results = (result.paragraphs || []).filter(function (entry) {
+    var current = state[entry.paragraph_id];
+    return current && !current.deleted && String(current.scene) === '';
+  });
+  if (results.length > 0) {
+    applyTextResults(run.rows, results);
+    writeTextAnnotationColumns_(run.sheet, run.rows);
+    clearNovelStaleForIds_(run.sheet, results.map(function (p) { return p.paragraph_id; }));
+  }
+  run.characters = run.characters.concat(
+    appendCharacters_(run.characters, result.characters || [], run.work.name)
   );
+  // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
+  recordAiOutput_(run.work.name, 'paragraphs', run.startedAt, result.model, result.paragraphs || []);
 }
 
 // ---- 内部の処理 ----
@@ -527,6 +712,7 @@ function appendParagraphRows_(sheet, rows) {
  * 分析が書く列だけをシートへ書き戻す（行全体は書かない）。
  *
  * 行はシートの上から読んだ順のまま。ほかの列（備考・確認済など）には触れない。
+ * シーンは最後に書く。途中で止まったときに、ほかの列が空のまま分析済みと見なさないため。
  * @private
  */
 function writeTextAnnotationColumns_(sheet, rows) {
@@ -536,9 +722,9 @@ function writeTextAnnotationColumns_(sheet, rows) {
   var merged = all.map(function (row) {
     return byId[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])] || row;
   });
-  ['SCENE', 'SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS', 'SCENE_CHARS',
+  ['SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS', 'SCENE_CHARS',
    'PARAGRAPH_CHARS', 'SCENE_EMOTION', 'PARAGRAPH_EMOTION', 'VIEWPOINT', 'FLASHBACK',
-   'SPEAKER'].forEach(function (key) {
+   'SPEAKER', 'SCENE'].forEach(function (key) {
     writeColumn_(sheet, merged, PARAGRAPHS_COL[key]);
   });
 }

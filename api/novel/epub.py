@@ -6,7 +6,7 @@
 - 読む順: META-INF/container.xml → OPF の spine の順。目次（properties="nav"）と
   linear="no" の文書は読まない
 - ルビ（ruby/rt）は ｜漢字《かんじ》 にする。rp（読みを囲む括弧）は捨てる
-- h1〜h6 は章の見出し、空の段落（<p><br/></p>）は場面の区切りにする
+- h1〜h6 と、class に midashi を含むまとまりは章の見出し、空の段落（<p><br/></p>）は場面の区切りにする
 - 新しい部品は使わない（標準ライブラリの zipfile・xml.etree・html.parser）
 """
 
@@ -142,6 +142,13 @@ def _escape(text: str) -> str:
     return text.replace("《", "≪").replace("》", "≫").replace("｜", "|").replace("［＃", "［")
 
 
+def _is_heading_class(attrs: list[tuple[str, str | None]]) -> bool:
+    """class に midashi を含むまとまりか（青空文庫から EPUB を作る道具は、見出しを
+    `<p class="o-midashi">` や `<div class="naka-midashi">` で書くことがある）。"""
+    classes = " ".join(value or "" for name, value in attrs if name == "class")
+    return "midashi" in classes.lower()
+
+
 class _BodyParser(HTMLParser):
     """XHTML の本文を、青空文庫の形の行にする。"""
 
@@ -162,7 +169,7 @@ class _BodyParser(HTMLParser):
             return
         elif tag in _BLOCKS:
             self.flush()
-            self._heading = tag in _HEADINGS
+            self._heading = tag in _HEADINGS or _is_heading_class(attrs)
         elif tag == "br":
             self._rows.append("")
         elif tag == "hr":

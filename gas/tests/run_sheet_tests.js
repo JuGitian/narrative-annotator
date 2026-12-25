@@ -32,9 +32,9 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
+  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
-  'PropagationRestore.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
+  'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
 ];
 
@@ -319,7 +319,9 @@ function makeContext(shape) {
     Utilities: { base64Encode: () => '', base64Decode: () => [], formatDate: () => '' },
     LockService: { getDocumentLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
     Session: { getScriptTimeZone: () => 'Asia/Tokyo' },
-    MimeType: { PDF: 'application/pdf' }
+    MimeType: { PDF: 'application/pdf' },
+    // 再開の予約は無い（予約の中身を見るテストは、それぞれで差し替える）
+    ScriptApp: { getProjectTriggers: () => [] }
   };
 
   const context = vm.createContext(sandbox);
@@ -1168,7 +1170,9 @@ test('移行前の防止: メニューの操作は、許したもの以外すべ
   // 操作（中止・状況の確認）だけは、移行前でも使えるようにする
   const allowed = new Set([
     'setupSheets', 'addWork', 'cancelAllProcesses',
-    'showDetectionStatus', 'showDataDiagnosis', 'showAbout'
+    'showDetectionStatus', 'showDataDiagnosis', 'showAbout',
+    // 承認者の確認は読むだけで、移行の前なら移行を促す（ApproverCheck.gs）
+    'checkForApprover'
   ]);
   const sources = fs.readdirSync(GAS_DIR)
     .filter((file) => file.endsWith('.gs'))
@@ -2316,6 +2320,39 @@ test('伝播の影響: メニューの「確認」の並びにある', () => {
   assert.ok(top.items.some((item) => item.handler === 'checkPropagationDamage'));
 });
 
+
+test('承認者の確認: 読むだけで、伝播の影響があれば次に押すものを示す', () => {
+  const context = damagedContext();
+  const before = JSON.stringify(context.__sheets);
+
+  vm.runInContext('checkForApprover()', context);
+
+  assert.strictEqual(JSON.stringify(context.__sheets), before, 'シートは変わらない');
+  const html = context.__dialogs[0].html;
+  assert.ok(html.includes('次に押すもの'), html);
+  assert.ok(html.includes('伝播'), html);
+});
+
+test('承認者の確認: 移行の前でも止まらず、★ を押すように示す', () => {
+  const context = preSplitContext([WORK]);
+  const headers = vm.runInContext('PANELS_HEADERS', context);
+  context.__sheets.panels = makeSheetWithHeaders('panels', Array.from(headers), [
+    legacyPanelRow(context, headers, WORK, 4, 'p004-a')
+  ]);
+
+  vm.runInContext('checkForApprover()', context);
+
+  const html = context.__dialogs[0].html;
+  assert.ok(html.includes('★ 最初にこれを押す'), html);
+  assert.ok(!context.__alerts.some((a) => a.includes('先に初期セットアップ')), '移行を促す警告では止めない');
+});
+
+test('承認者の確認: メニューの一番上の近くにある', () => {
+  const context = defaultContext();
+  vm.runInContext('onOpen()', context);
+  const top = context.__menus.find((menu) => menu.title === 'コマ注釈');
+  assert.ok(top.items.slice(0, 3).some((item) => item.handler === 'checkForApprover'));
+});
 
 // ---- 伝播の影響を戻す（PropagationRestore.gs） ----
 
@@ -3878,6 +3915,464 @@ test('初期セットアップ: 小説の作品には、コマ・ページ・話
   assert.ok(names.includes('_characters_' + NOVEL), '人物のシートが無い');
   const done = context.__alerts.find((text) => text.includes('セットアップ完了'));
   assert.match(done, new RegExp('「' + NOVEL + '」: 段落 '));
+});
+
+// ---- 小説: 長い作品（100 章 × 3 巻）を、途中で止まっても続きから進める ----
+//
+// GAS の1回の実行は 6 分で打ち切られるので、長い作品は何回にも分けて進む。
+// 有料の呼び出しを同じ段落に2度しないことを、偽物の API に届いた呼び出しで確かめる。
+
+const LONG_VOLUMES = ['1巻', '2巻', '3巻'];
+const LONG_CHAPTERS = 100;
+
+/** 1巻分の取り込みの応答。100 章、1章に 3 段落。 */
+function longIngestResponse(filename) {
+  const volume = filename.replace('.txt', '');
+  const chapters = Array.from({ length: LONG_CHAPTERS }, (_, c) => ({
+    title: '第' + (c + 1) + '章',
+    paragraphs: [1, 2, 3].map((n) => ({
+      paragraph_id: [volume, c + 1, n].join('-'), number: n, text: volume + 'の' + (c + 1) + '章の段落' + n + '。',
+      kind: '地の文', rubies: [], break_before: false
+    }))
+  }));
+  return { title: volume, author: '', colophon: '', paragraph_count: LONG_CHAPTERS * 3, chapters };
+}
+
+/**
+ * 時計を偽物にし、API を1回呼ぶごとに secondsPerCall だけ進める。
+ * hook(url, payload, 何回目か) が値を返せばそれを応答にする（例外を投げれば、API の失敗になる）。
+ */
+function useFakeClock(context, secondsPerCall, hook) {
+  context.__clock = { now: Date.UTC(2026, 11, 26, 3, 0, 0) };
+  vm.runInContext('Date.now = function () { return __clock.now; };', context);
+  const original = context.UrlFetchApp.fetch;
+  let count = 0;
+  context.UrlFetchApp.fetch = (url, params) => {
+    context.__clock.now += secondsPerCall * 1000;
+    count += 1;
+    const response = original(url, params);
+    const body = hook && hook(url, params.payload ? JSON.parse(params.payload) : null, count);
+    return body ? { getResponseCode: () => 200, getContentText: () => JSON.stringify(body) } : response;
+  };
+}
+
+/** Script Properties の1件の上限（9KB）を、本物と同じように超えたら失敗させる。 */
+function limitPropertySize(context) {
+  vm.runInContext('__store = PropertiesService.getDocumentProperties(); __set = __store.setProperty;', context);
+  context.__store.setProperty = (key, value) => {
+    if (Buffer.byteLength(String(value), 'utf8') > 9 * 1024) throw new Error('引数が大きすぎます: value');
+    return context.__set(key, value);
+  };
+}
+
+/** 3 巻を取り込んだ状態を作る。 */
+function longNovelContext() {
+  const context = novelContext({
+    files: LONG_VOLUMES.map((volume, i) => ({ id: 'txt-' + i, name: volume + '.txt', content: '' }))
+  });
+  context.__ingestFor = (payload) => longIngestResponse(payload.filename);
+  LONG_VOLUMES.forEach((_, i) => {
+    context.__promptAnswers.push(String(i + 1));
+    vm.runInContext('ingestNovel()', context);
+  });
+  context.__calls.length = 0;
+  // 300 章の見込みは既定の上限（100 円）を超えるので、上げておく
+  context.PropertiesService.getScriptProperties().setProperty('NOVEL_COST_LIMIT_YEN', '1000');
+  return context;
+}
+
+/** /annotate-text に送った段落の ID（送った順）。 */
+function sentParagraphs(context) {
+  return context.__calls.filter((c) => c.url.endsWith('/annotate-text'))
+    .flatMap((c) => c.payload.paragraphs.map((p) => p.paragraph_id));
+}
+
+/** 「分析しました」と出るまで分析を繰り返し、実行の回数を返す。 */
+function analyzeToEnd(context, maxRuns) {
+  for (let run = 1; run <= maxRuns; run++) {
+    vm.runInContext('runTextAnnotation()', context);
+    if (lastAlert(context).startsWith('分析しました')) return run;
+  }
+  throw new Error(maxRuns + ' 回の実行で終わらない: ' + lastAlert(context));
+}
+
+function lastAlert(context) { return context.__alerts[context.__alerts.length - 1]; }
+
+function sceneOf(context, id) {
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  return context.__novelSheet().rows.find((r) => r[col.PARAGRAPH_ID - 1] === id)[col.SCENE - 1];
+}
+
+test('長い小説: 100 章 × 3 巻を取り込むと、900 段落の行ができ、巻ごとに API は1回', () => {
+  const context = longNovelContext();
+  assert.strictEqual(paragraphIds(context).length, 900);
+  assert.strictEqual(new Set(paragraphIds(context)).size, 900);
+});
+
+test('長い小説の分析: 時間切れで何度止まっても続きから進み、どの段落も1度しか送らない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+
+  vm.runInContext('runTextAnnotation()', context);
+  assert.match(lastAlert(context), /時間切れで一時停止/);
+  const firstRun = sentParagraphs(context);
+  assert.ok(firstRun.length > 0 && firstRun.length < 900);
+  const runs = analyzeToEnd(context, 60);
+
+  assert.ok(runs > 10, '何回にも分かれる: ' + runs);
+  assert.deepStrictEqual(sentParagraphs(context), paragraphIds(context), '送った順はシートの順。重なりも抜けも無い');
+  assert.strictEqual(context.__calls.length, 300, '1章に1回');
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  assert.ok(context.__novelSheet().rows.every((r) => r[col.SCENE - 1] !== ''));
+  assert.ok(context.__calls.every((c) => c.payload.start_scene === 1), 'シーン番号は章ごとに 1 から');
+
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(context.__calls.length, 300, '済んだ後は送らない');
+});
+
+test('長い小説の分析: 途中で API が失敗しても、済んだ章は送り直さない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25, (url, payload, count) => {
+    if (count === 5) throw new Error('接続できません');
+  });
+  assert.throws(() => vm.runInContext('runTextAnnotation()', context), /接続できません/);
+  const failed = context.__calls.pop();
+  analyzeToEnd(context, 60);
+
+  assert.deepStrictEqual(sentParagraphs(context), paragraphIds(context));
+  assert.strictEqual(context.__calls[4].payload.paragraphs[0].paragraph_id, failed.payload.paragraphs[0].paragraph_id);
+});
+
+test('長い小説の分析: 応答を受け取った後の書き込みに失敗しても、次の実行はその応答を書き、同じ章を送らない', () => {
+  // 書き込みの始め（列）・名簿への追加のどちらで失敗しても同じ
+  ['writeTextAnnotationColumns_', 'appendCharacters_'].forEach((name) => {
+    const context = longNovelContext();
+    useFakeClock(context, 25);
+    vm.runInContext(`__original = ${name}; __writes = 0;
+      ${name} = function () {
+        __writes += 1;
+        if (__writes === 3) throw new Error('スプレッドシートのサービスに接続できません');
+        return __original.apply(null, arguments);
+      };`, context);
+
+    assert.throws(() => vm.runInContext('runTextAnnotation()', context), /サービスに接続/);
+    assert.strictEqual(context.__calls.length, 3);
+    analyzeToEnd(context, 60);
+
+    assert.deepStrictEqual(sentParagraphs(context), paragraphIds(context), name);
+    assert.strictEqual(sceneOf(context, '1巻-3-1'), 1);
+  });
+});
+
+test('長い小説の分析: 取っておいた応答は1度だけ使う（シーンを空にした段落は、新しく分析する）', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext(`__original = writeTextAnnotationColumns_;
+    writeTextAnnotationColumns_ = function () { throw new Error('書けません'); };`, context);
+  assert.throws(() => vm.runInContext('runTextAnnotation()', context), /書けません/);
+  vm.runInContext('writeTextAnnotationColumns_ = __original; runTextAnnotation();', context);
+  assert.deepStrictEqual(sentParagraphs(context), ['ta', 'tb', 'tc', 'td']);
+
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  context.__novelSheet().rows.forEach((r) => { r[col.SCENE - 1] = ''; });
+  vm.runInContext('runTextAnnotation()', context);
+  assert.deepStrictEqual(sentParagraphs(context), ['ta', 'tb', 'tc', 'td', 'ta', 'tb', 'tc', 'td']);
+});
+
+test('小説の分析: AI がシーンを付けなかった段落を、同じ実行の中で送り続けない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  context.__calls.length = 0;
+  useFakeClock(context, 25, (url, payload) => {
+    const body = fakeAnnotateText(payload);
+    body.paragraphs.forEach((p) => { if (p.paragraph_id === 'tb') p.scene = null; });
+    return body;
+  });
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.deepStrictEqual(sentParagraphs(context), ['ta', 'tb', 'tc', 'td']);
+  assert.match(lastAlert(context), /シーンの付かなかった段落 1/);
+});
+
+test('長い小説の分析: 「実行中の処理を中止」で、次の章を送らずに止まり、次の実行で続きから進む', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25, (url, payload, count) => {
+    if (count === 3) vm.runInContext('cancelAllProcesses()', context);
+  });
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, 3, '中止の後は送らない');
+  assert.match(lastAlert(context), /中止しました/);
+  assert.strictEqual(sceneOf(context, '1巻-3-1'), 1, '受け取った応答は書く');
+  analyzeToEnd(context, 60);
+  assert.deepStrictEqual(sentParagraphs(context), paragraphIds(context));
+});
+
+test('小説の分析: 実行中にもう一度選んでも、2つ目は API を呼ばずに止まる', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25, (url, payload, count) => {
+    if (count === 1) vm.runInContext('runTextAnnotation()', context);
+  });
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const sent = sentParagraphs(context);
+  assert.strictEqual(new Set(sent).size, sent.length, '同じ段落を2度送らない');
+  assert.ok(context.__alerts.some((a) => a.includes('実行中です')));
+});
+
+test('小説の分析: 打ち切られて実行中の印が残っても、時間がたてば始められる', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext("beginNovelRun_('分析');", context);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(context.__calls.length, 0);
+
+  context.__clock.now += 10 * 60 * 1000;
+  vm.runInContext('runTextAnnotation()', context);
+  assert.ok(context.__calls.length > 0);
+});
+
+/** 画像の1枚を1段落にした偽の取り込み。 */
+function imageIngest(payload) {
+  return {
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1, method: 'transcription',
+    chapters: [{ title: '', paragraphs: [{
+      paragraph_id: payload.drive_file_id, number: 1, text: payload.filename + 'の本文。', kind: '地の文', rubies: [], break_before: false
+    }] }]
+  };
+}
+
+/** 画像 300 枚の作品（1冊分）。 */
+function manyImagesContext() {
+  const context = novelContext({ files: Array.from({ length: 300 }, (_, i) => ({
+    // 本物の Drive の ID と同じ 33 字にする（途中の記録の大きさが変わる）
+    id: 'img-' + String(i + 1).padStart(29, '0'), name: 'p' + String(i + 1).padStart(3, '0') + '.png', content: ''
+  })) });
+  context.__ingestFor = imageIngest;
+  limitPropertySize(context);
+  return context;
+}
+
+function sentIngest(context) {
+  return context.__calls.filter((c) => c.url.endsWith('/novel/ingest'))
+    .map((c) => c.payload.filename + (c.payload.page_range ? ':' + c.payload.page_range.join('-') : ''));
+}
+
+function ingestToEnd(context, maxRuns) {
+  for (let run = 1; run <= maxRuns; run++) {
+    context.__alertAnswers.length = 0;
+    if (context.__alerts.length > 0) context.__alertAnswers.push('YES');
+    vm.runInContext('ingestNovel()', context);
+    if (lastAlert(context).startsWith('取り込みました')) return run;
+  }
+  throw new Error(maxRuns + ' 回の実行で終わらない: ' + lastAlert(context));
+}
+
+test('長い小説の取り込み（画像 300 枚）: 途中の記録が上限を超えず、同じ画像を2度送らない', () => {
+  const context = manyImagesContext();
+  useFakeClock(context, 20);
+
+  const runs = ingestToEnd(context, 60);
+
+  assert.ok(runs > 10, '何回にも分かれる: ' + runs);
+  assert.strictEqual(sentIngest(context).length, 300);
+  assert.strictEqual(new Set(sentIngest(context)).size, 300);
+  assert.strictEqual(paragraphIds(context).length, 300);
+});
+
+test('長い小説の取り込み（PDF 3 巻、各 800 ページ）: 巻ごとに続きから進み、同じ範囲を2度送らない', () => {
+  const context = novelContext({ files: LONG_VOLUMES.map((v, i) => ({ id: 'pdf-' + i, name: v + '.pdf', content: '' })) });
+  limitPropertySize(context);
+  context.__ingestFor = (payload) => Object.assign(pdfIngest(payload), { source_pages: 800 });
+  useFakeClock(context, 25);
+
+  LONG_VOLUMES.forEach((_, i) => {
+    context.__promptAnswers.push(String(i + 1));
+    ingestToEnd(context, 60);
+    context.__alerts.length = 0;
+  });
+
+  assert.strictEqual(sentIngest(context).length, 300);
+  assert.strictEqual(new Set(sentIngest(context)).size, 300);
+  assert.strictEqual(new Set(paragraphIds(context)).size, 600);
+});
+
+test('小説の取り込み（PDF）: 起こした後の書き込みに失敗しても、同じ範囲を送り直さず、本文も重ならない', () => {
+  // 1 回目の範囲・途中の範囲・最後の範囲のどこで失敗しても同じ
+  [1, 2, 3].forEach((failAt) => {
+    const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+    context.__ingestFor = pdfIngest;
+    vm.runInContext(`__original = appendParagraphRows_; __writes = 0;
+      appendParagraphRows_ = function (sheet, rows) {
+        __writes += 1;
+        if (__writes === ${failAt}) throw new Error('書けません');
+        return __original(sheet, rows);
+      };`, context);
+
+    assert.throws(() => vm.runInContext('ingestNovel()', context), /書けません/);
+    context.__alertAnswers.push('YES');
+    vm.runInContext('ingestNovel()', context);
+
+    assert.deepStrictEqual(sentIngest(context), ['melos.pdf:1-8', 'melos.pdf:9-16', 'melos.pdf:17-20']);
+    assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b', 'p9a', 'p9b', 'p17a', 'p17b']);
+    const json = Object.values(context.__files).find((f) => f.name === 'melos.paragraphs.json');
+    assert.strictEqual(JSON.parse(json.content).paragraph_count, 6);
+  });
+});
+
+test('小説の取り込み（PDF）: 途中で「実行中の処理を中止」を選ぶと止まり、続きから進められる', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = pdfIngest;
+  useFakeClock(context, 25, (url, payload, count) => {
+    if (count === 2) vm.runInContext('cancelAllProcesses()', context);
+  });
+
+  vm.runInContext('ingestNovel()', context);
+  assert.match(lastAlert(context), /中止しました/);
+  assert.strictEqual(sentIngest(context).length, 2);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('ingestNovel()', context);
+
+  assert.deepStrictEqual(sentIngest(context), ['melos.pdf:1-8', 'melos.pdf:9-16', 'melos.pdf:17-20']);
+});
+
+test('小説の取り込み（PDF）: 途中の記録が別の取り込みで消えても、同じ PDF を選べば続きから進む', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = pdfIngest;
+  vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 0; ingestNovel(); clearNovelIngestProgress_(); NOVEL_INGEST_DEADLINE_MS = 60000;', context);
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.deepStrictEqual(sentIngest(context), ['melos.pdf:1-8', 'melos.pdf:9-16', 'melos.pdf:17-20']);
+  assert.strictEqual(paragraphIds(context).length, 6);
+});
+
+test('小説の取り込み（PDF）: 前の版が残した途中の記録（範囲の一覧つき）からも、続きへ進む', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = pdfIngest;
+  vm.runInContext('NOVEL_INGEST_DEADLINE_MS = 0; ingestNovel(); NOVEL_INGEST_DEADLINE_MS = 60000;', context);
+  const json = Object.values(context.__files).find((f) => f.name === 'melos.paragraphs.json');
+  const doc = JSON.parse(json.content);
+  delete doc.ingest;
+  json.content = JSON.stringify(doc);
+  const units = [[1, 8], [9, 16], [17, 20]].map((range) => ({ drive_file_id: 'pdf-1', filename: 'melos.pdf', page_range: range }));
+  context.__old = JSON.stringify({ work: NOVEL, kind: 'pdf', volume: 'melos', units, next: 1 });
+  vm.runInContext('PropertiesService.getDocumentProperties().setProperty(NOVEL_INGEST_PROGRESS_KEY, __old)', context);
+
+  context.__alertAnswers.push('YES');
+  vm.runInContext('ingestNovel()', context);
+
+  assert.deepStrictEqual(sentIngest(context), ['melos.pdf:1-8', 'melos.pdf:9-16', 'melos.pdf:17-20']);
+  assert.strictEqual(paragraphIds(context).length, 6);
+});
+
+// ---- 小説: 分析の費用の見込みと上限（NovelCost.gs） ----
+
+const COST_LIMIT_KEY = 'NOVEL_COST_LIMIT_YEN';
+
+/** 1回ごとに yen 円かかったと返す API にして、長い作品の分析を試す状態を作る。 */
+function costContext(limit, yen, usage) {
+  const context = longNovelContext();
+  const props = context.PropertiesService.getScriptProperties();
+  if (limit === null) props.deleteProperty(COST_LIMIT_KEY);
+  else props.setProperty(COST_LIMIT_KEY, limit);
+  useFakeClock(context, 25, (url, payload) => Object.assign(fakeAnnotateText(payload),
+    usage === null ? {} : { usage: { cost_usd: yen / 160 } }));
+  context.__alerts.length = 0;
+  return context;
+}
+
+test('小説の費用: 始める前に、残りの章・字数・見込みの金額・上限を示し、キャンセルなら API を呼ばない', () => {
+  const context = costContext('500', 1);
+  context.__alertAnswers.push('CANCEL');
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, 0);
+  assert.strictEqual(context.__alerts.length, 1);
+  const text = context.__alerts[0];
+  assert.match(text, /残り 300 章・900 段落・約 [\d,]+ 字/);
+  assert.match(text, /費用の見込み 約 \d+ 円/);
+  assert.match(text, /上限 500 円/);
+  assert.match(text, /gemini-3\.5-flash-lite/);
+});
+
+test('小説の費用: 見込みが上限（未設定なら 100 円）を超えるなら始めず、上げ方を案内する', () => {
+  const context = costContext(null, 1);
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, 0);
+  assert.match(lastAlert(context), /上限（100 円）を超える/);
+  assert.match(lastAlert(context), /NOVEL_COST_LIMIT_YEN/);
+});
+
+test('小説の費用: 見込みは、まだ分析していない章だけで数える', () => {
+  const context = costContext('500', 1);
+  vm.runInContext('runTextAnnotation()', context);
+  const done = context.__calls.length;
+  context.__alertAnswers.push('CANCEL');
+  vm.runInContext('runTextAnnotation()', context);
+  assert.match(lastAlert(context), new RegExp('残り ' + (300 - done) + ' 章'));
+  assert.match(lastAlert(context), new RegExp('これまでの実績 ' + done + '\\.0 円'));
+});
+
+test('小説の費用: 実績が見込みより高く、上限に達しそうなら次の章を送らずに止まる。続きは次の実行で進む', () => {
+  const context = costContext('300', 40);
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  // 40 円 × 7 回 = 280 円。次も 40 円なら 300 円を超えるので送らない
+  assert.strictEqual(context.__calls.length, 7);
+  assert.match(lastAlert(context), /費用の上限/);
+
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(context.__calls.length, 14, '確かめ直して始めると、上限はまた 0 円から数える');
+  const sent = sentParagraphs(context);
+  assert.strictEqual(new Set(sent).size, sent.length);
+});
+
+test('小説の費用: 時間切れをまたいで実績を足し、合わせて上限で止まる', () => {
+  // 1 回 20 円 × 1 実行 11 回 = 220 円なので、1 回目は時間切れ、2 回目の途中で 300 円に届く
+  const context = costContext('300', 20);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.match(lastAlert(context), /時間切れ/);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.match(lastAlert(context), /費用の上限/);
+  assert.strictEqual(context.__calls.length, 15);
+});
+
+test('小説の費用: API が使用量を返さなければ（前の版の API）、見込みで数える', () => {
+  const context = costContext('500', 0, null);
+  vm.runInContext('runTextAnnotation()', context);
+  const ledger = Object.values(context.__files).find((f) => f.name === '分析の費用.json');
+  assert.ok(JSON.parse(ledger.content).total > 0);
+});
+
+test('小説の費用: API が失敗しても、それまでの実績は残る', () => {
+  const context = costContext('500', 10);
+  const fetch = context.UrlFetchApp.fetch;
+  let count = 0;
+  context.UrlFetchApp.fetch = (url, params) => {
+    count += 1;
+    if (count === 4) return { getResponseCode: () => 429, getContentText: () => '上限' };
+    return fetch(url, params);
+  };
+  assert.throws(() => vm.runInContext('runTextAnnotation()', context), /429/);
+  const ledger = Object.values(context.__files).find((f) => f.name === '分析の費用.json');
+  assert.strictEqual(JSON.parse(ledger.content).total, 30, '断られた呼び出し（429）は数えない');
+});
+
+test('小説の費用: 単価の分からないモデルなら、API を呼ばずに止める', () => {
+  const context = novelContext({ model: 'some-unknown-model' });
+  vm.runInContext('ingestNovel()', context);
+  context.__calls.length = 0;
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(context.__calls.length, 0);
+  assert.match(lastAlert(context), /単価/);
 });
 
 let failed = 0;

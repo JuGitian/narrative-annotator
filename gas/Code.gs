@@ -46,6 +46,8 @@ function onOpen() {
   }
   menu
     .addItem('ビューワーを開く', 'openViewer')
+    // 承認者が手順書の読むだけの確認をまとめて行う（ApproverCheck.gs）
+    .addItem('承認者の確認（読むだけ）', 'checkForApprover')
     .addSeparator()
     .addSubMenu(works)
     .addSeparator()
