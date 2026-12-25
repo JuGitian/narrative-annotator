@@ -199,6 +199,24 @@ function readChapterRows_(sheet) {
 }
 
 /**
+ * その巻の話構成に、分析者が確認済にした行があるか。
+ * @param {string} work 作品名
+ * @param {string} volume 巻
+ * @return {boolean} 1行でも確認済なら true
+ * @private
+ */
+function hasCheckedChapters_(work, volume) {
+  var sheet = existingWorkSheet_('chapters', work);
+  if (!sheet) return false;
+  return readChapterRows_(sheet).some(function (row) {
+    return sameVolume(row[CHAPTERS_COL.VOLUME - 1], volume) &&
+      sameWork(row[CHAPTERS_COL.WORK - 1], work) &&
+      (row[CHAPTERS_COL.CHECKED - 1] === true ||
+        String(row[CHAPTERS_COL.CHECKED - 1]).toUpperCase() === 'TRUE');
+  });
+}
+
+/**
  * chapters シートから話一覧を読む。
  * @return {Array<{number: number, title: string, startPage: number,
  *     endPage: number}>} 話一覧

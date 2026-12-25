@@ -2520,6 +2520,7 @@ function walkContext() {
     run(`saveEdits('${WALK}', '1巻', ${page}, ${JSON.stringify(edits)})`);
   };
   walk.alerts = context.__alerts;
+  walk.context = context;
   return walk;
 }
 
@@ -2543,6 +2544,65 @@ test('取り込み直し: 同じ巻は、コマの数が前と違っても行を
   walk.panelsPerPage = 5;
   walk.detect('1巻,' + PDF_1);
   assert.strictEqual(JSON.stringify(walk.rows()), before);
+});
+
+// 手で直した chapters は、確認済の印があれば取り込み直しで消さない（読み直すと手直しが消える）
+function fixChaptersByHand(walk) {
+  const sheet = walk.context.__sheets['chapters_' + WALK];
+  const ccol = walk.run('CHAPTERS_COL');
+  // 第1話を 2〜6 ページ、第2話を 7〜9 ページに直し、題も直して確認済にする
+  sheet.rows.forEach((row) => {
+    if (row[ccol.TITLE - 1] === '第1話') { row[ccol.END_PAGE - 1] = 6; row[ccol.TITLE - 1] = '第一話 はじまり'; }
+    if (row[ccol.TITLE - 1] === '第2話') { row[ccol.START_PAGE - 1] = 7; }
+    if (row[ccol.TITLE - 1]) row[ccol.CHECKED - 1] = true;
+  });
+  return { sheet, ccol };
+}
+
+test('取り込み直し: 確認済の chapters は読み直さず、手で直した区切りと題を使う', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const { sheet, ccol } = fixChaptersByHand(walk);
+  const chaptersBefore = JSON.stringify(sheet.rows);
+  walk.calls.length = 0;
+
+  walk.detect('1巻,' + PDF_1, { replaceExisting: true });
+
+  assert.strictEqual(walk.calls.filter((c) => c.endpoint === '/extract-structure').length, 0,
+    '作品構造を読み直さない（費用と時間がかからない）');
+  assert.strictEqual(JSON.stringify(sheet.rows), chaptersBefore, 'chapters は手直しのまま');
+  const page6 = walk.rows('1巻').filter((row) => row[walk.col.PAGE - 1] === 6);
+  assert.ok(page6.length > 0);
+  assert.ok(page6.every((row) => row[walk.col.TITLE - 1] === '第一話 はじまり'), '手で直した区切りで題が付く');
+  assert.ok(sheet.rows.some((row) => row[ccol.CHECKED - 1] === true));
+});
+
+test('取り込み直し: 置き換えを選ばなくても、確認済の chapters は読み直さず残す', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const { sheet } = fixChaptersByHand(walk);
+  const chaptersBefore = JSON.stringify(sheet.rows);
+  walk.calls.length = 0;
+  walk.detect('1巻,' + PDF_1);
+  assert.strictEqual(walk.calls.filter((c) => c.endpoint === '/extract-structure').length, 0);
+  assert.strictEqual(JSON.stringify(sheet.rows), chaptersBefore);
+});
+
+test('取り込み直し: 確認済の印が無い chapters は、今までどおり読み直す', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.calls.length = 0;
+  walk.detect('1巻,' + PDF_1, { replaceExisting: true });
+  assert.ok(walk.calls.some((c) => c.endpoint === '/extract-structure'));
+});
+
+test('取り込み直し: 確認済の chapters は、別の巻の取り込みでは使わない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  fixChaptersByHand(walk);
+  walk.calls.length = 0;
+  walk.detect('2巻,' + PDF_2);
+  assert.ok(walk.calls.some((c) => c.endpoint === '/extract-structure'), '2巻は読む');
 });
 
 test('取り込み直し: 巻数が「1」でシートが数値に変えても、行が重ならない', () => {

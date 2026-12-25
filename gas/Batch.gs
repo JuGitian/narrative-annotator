@@ -446,6 +446,11 @@ function processDetectionBatch_() {
  * @private
  */
 function stepStructure_(progress) {
+  // 分析者が確認済にした話構成がある巻は、読み直さずにそれを使う。読み直すと
+  // 手直しが消え、約20分と AI の費用もかかる
+  if (progress.structureNextPage === 1 && hasCheckedChapters_(progress.work, progress.volume)) {
+    return completeStructurePhase_(progress, readChapters(progress.work, progress.volume));
+  }
   // 最初のチャンクで pages シートに構造情報の見出しを用意する
   if (progress.structureNextPage === 1) prepareStructureColumns_(progress.work);
 
@@ -483,13 +488,18 @@ function stepStructure_(progress) {
 /**
  * 構造読み取りを終え、話構成を確定して検出フェーズへ移る。
  * @param {Object} progress 進捗（更新される）
+ * @param {Array<Object>=} checkedChapters 確認済の話構成（渡せば読み直した結果を使わず、
+ *     chapters シートも書き換えない）
  * @return {string} 'done' または 'continue'
  * @private
  */
-function completeStructurePhase_(progress) {
-  var pageInfos = readPageStructure_(progress.work, progress.volume);
-  var chapters = crossCheckWithToc(buildChapters(pageInfos), progress.tocTitles);
-  writeChapters(chapters, progress.work, progress.volume);
+function completeStructurePhase_(progress, checkedChapters) {
+  var chapters = checkedChapters;
+  if (!chapters) {
+    var pageInfos = readPageStructure_(progress.work, progress.volume);
+    chapters = crossCheckWithToc(buildChapters(pageInfos), progress.tocTitles);
+    writeChapters(chapters, progress.work, progress.volume);
+  }
 
   if (chapters.length === 0) {
     throw new Error(

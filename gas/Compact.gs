@@ -46,6 +46,7 @@ function rewritePanelRows_(sheet, ordered) {
 
 /**
  * 指定の作品・巻に属する行を panels / pages / chapters から消す。
+ * chapters は、確認済の行が1つでもあればその巻の分を残す。
  *
  * 検出をやり直すときに、古い結果を残さないために使う。行は物理削除する
  * （論理削除は「そのコマは無い」を表す印で、取り込み自体のやり直しには
@@ -58,6 +59,8 @@ function rewritePanelRows_(sheet, ordered) {
  */
 function removeVolumeRows_(work, volume) {
   var removed = { panels: 0, pages: 0, chapters: 0 };
+  // 分析者が確認済にした話構成は、コマを検出し直しても残す（取り込み直しでそのまま使う）
+  var keepChapters = hasCheckedChapters_(work, volume);
   [
     {
       key: 'panels', width: PANELS_COLUMN_COUNT,
@@ -72,6 +75,7 @@ function removeVolumeRows_(work, volume) {
       workColumn: CHAPTERS_COL.WORK, volumeColumn: CHAPTERS_COL.VOLUME
     }
   ].forEach(function (target) {
+    if (target.key === 'chapters' && keepChapters) return;
     var sheet = existingWorkSheet_(target.key, work);
     if (!sheet || sheet.getLastRow() < 2) return;
 
