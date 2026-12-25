@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs',
+  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'AiLogLogic.gs', 'AiLog.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'NovelViewer.gs',
   'Code.gs'
@@ -1587,9 +1587,33 @@ function novelContext(options) {
     let i = 0;
     return { hasNext: () => i < list.length, next: () => fileObject(list[i++]) };
   };
+  // 元データフォルダの中のサブフォルダ（AI の記録）。名前ごとにファイルを持つ
+  const subfolders = {};
+  const subfolderObject = (name) => {
+    const own = subfolders[name];
+    return {
+      getId: () => 'sub-' + name, getName: () => name,
+      getFilesByName: (fileName) => iterator(Object.values(own).filter((f) => f.name === fileName)),
+      createFile: (fileName, content) => {
+        const f = { id: 'sub-' + name + '-' + Object.keys(own).length, name: fileName, content };
+        own[f.id] = f;
+        return fileObject(f);
+      }
+    };
+  };
   context.DriveApp = {
     getFolderById: () => ({
       getId: () => 'novel-src',
+      getFoldersByName: (name) => {
+        const list = subfolders[name] ? [name] : [];
+        let i = 0;
+        return { hasNext: () => i < list.length, next: () => subfolderObject(list[i++]) };
+      },
+      createFolder: (name) => {
+        if (context.__failCreateFolder) throw new Error('Drive に書けません');
+        subfolders[name] = subfolders[name] || {};
+        return subfolderObject(name);
+      },
       getFiles: () => iterator(Object.values(files)),
       getFilesByName: (name) => iterator(Object.values(files).filter((f) => f.name === name)),
       createFile: (name, content) => {
@@ -1617,6 +1641,7 @@ function novelContext(options) {
   vm.runInContext("PropertiesService.getScriptProperties().setProperty('API_URL', 'https://api.example');" +
     "PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');", context);
   context.__files = files;
+  context.__subfolders = subfolders;
   context.__calls = calls;
   context.__novelSheet = () => context.__sheets['paragraphs_' + NOVEL];
   return context;
@@ -1748,6 +1773,55 @@ test('小説の分析: works の「モデル」列の指定を API に渡す', (
 
   const sent = context.__calls.filter((c) => c.url.endsWith('/annotate-text'));
   assert.strictEqual(sent[0].payload.model, 'gemini-3.8-flash');
+});
+
+// AI の記録: 分析者が直すと、シートの列の AI の値は消える。後で AI と人の値を比べられるよう、
+// AI が返した値を作品の「01_元データ/AIの記録」に JSON で残す
+function aiLogs(context, prefix) {
+  return Object.values(context.__subfolders['AIの記録'] || {})
+    .filter((f) => f.name.startsWith(prefix))
+    .map((f) => JSON.parse(f.content));
+}
+
+test('小説の分析: AI が返した値を「AIの記録」に残す（人が入力済みでシートに書かなかった値も）', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  const ta = rows.find((r) => r[col.PARAGRAPH_ID - 1] === 'ta');
+  ta[col.MID_CAT - 1] = '人の値';
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const logs = aiLogs(context, 'ai_paragraphs_');
+  assert.strictEqual(logs.length, 1, '1回の分析で1ファイル');
+  assert.strictEqual(logs[0].kind, 'paragraphs');
+  assert.strictEqual(logs[0].work, NOVEL);
+  assert.deepStrictEqual(logs[0].records.map((r) => r.id).sort(), ['ta', 'tb', 'tc', 'td']);
+  const record = logs[0].records.find((r) => r.id === 'ta');
+  assert.strictEqual(record.mid_category, '衝突', 'AI の値を残す');
+  assert.strictEqual(record.model, 'gemini-3.5-flash-lite');
+  assert.strictEqual(ta[col.MID_CAT - 1], '人の値', 'シートの人の値はそのまま');
+});
+
+test('小説の分析: AI の記録に失敗しても、分析は止めない', () => {
+  const context = novelContext();
+  context.__failCreateFolder = true;
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.ok(context.__alerts.some((a) => a.includes('分析しました')));
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  assert.strictEqual(context.__novelSheet().rows[0][col.MID_CAT - 1], '衝突');
+});
+
+test('AI の記録: 同じ実行（開始時刻）の2回目の呼び出しは、同じファイルに書き足す', () => {
+  const context = novelContext();
+  const started = Date.UTC(2026, 11, 25, 12, 40, 5);
+  vm.runInContext(`recordAiOutput_(${JSON.stringify(NOVEL)}, 'panels', ${started}, 'm', [{ panel_id: 'P1', scene: 1, mid_category: '衝突' }]);` +
+    `recordAiOutput_(${JSON.stringify(NOVEL)}, 'panels', ${started}, 'm', [{ panel_id: 'P2', scene: 2 }]);`, context);
+  const files = Object.values(context.__subfolders['AIの記録']);
+  assert.deepStrictEqual(files.map((f) => f.name), ['ai_panels_20261225-124005Z.json']);
+  assert.deepStrictEqual(JSON.parse(files[0].content).records.map((r) => r.id), ['P1', 'P2']);
 });
 
 test('小説の分析: 取り込む前なら、取り込みを案内して API を呼ばない', () => {

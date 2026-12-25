@@ -110,6 +110,28 @@ python scripts/audit_annotation.py out/ch1/annotation.json --taxonomy data/taxon
 
 カテゴリが**正しいか**は、正解（評価セット）が無いと分かりません。
 
+## AI の記録（分析者が直す前の AI の値）
+
+分析者がシートやビューワーで値を直すと、その列の AI の値は消えます（AI と人の値を分けて
+持つのは枠の `bbox_ai` / `bbox_final` だけ）。そこで、AI 分析のたびに AI が返した値を
+Drive に残します（2026-12-25 から）。分析者の直しがたまったら、「AI の値」と「人が直した
+シートの値」を、コマの `panel_id` / 段落の `paragraph_id` で突き合わせて比べられます。
+
+- 置き場所: 作品の `01_元データ/AIの記録/`。1回の分析ごとに1ファイル
+  （`ai_panels_<開始時刻 UTC>.json`・`ai_paragraphs_<開始時刻 UTC>.json`）。
+  一時停止・自動の再開をまたいでも、同じ実行なら同じファイルに書き足す
+- 中身: `format`（`narrative-annotator-ai-log`）・`version`・`kind`・`work`・`started_at`・`records`。
+  `records` の1行は `id`・`scene`・`subject`・`mid_category`・`sub_category`・`object`・`summary`・
+  `scene_characters`・`unit_characters`（コマ／段落の登場人物）・`scene_emotions`・`unit_emotions`・
+  `confidence`・`category_status`・`reason`・`model`・`at`。段落は `speaker`・`viewpoint`・`flashback` も持つ
+- 人が入力済みで AI がシートに書かなかった値も、AI の提案として残る
+- 作品の本文は入れない（AI が返した値だけ）。記録に失敗しても分析は止めない
+- 同じコマを何度も分析し直したときは、ファイルが複数になる。比べるときは、直す前の最後の実行を使う
+- 漫画の分析ではシーン番号を最後に話ごとに振り直すので、`scene` は API が返した番号（振り直す前）
+
+AI の値を見ずに付ける評価セット（`_gold_<作品>`）と違い、人の値は AI の値を見て直したものなので、
+AI に引きずられやすい（直されなかった所が正しいとは限らない）。一致率は甘めに出ると考えて読むこと。
+
 ## 評価セットの形式
 
 正解・予測とも、スプレッドシートの `panels_<作品名>` シートを

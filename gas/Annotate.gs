@@ -190,6 +190,8 @@ function processAnnotationBatch_() {
       });
 
       writeAnnotations(result.panels, progress.work);
+      // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
+      recordAiOutput_(progress.work, 'panels', progress.startedAt, result.model, result.panels);
       // AI が読み取った人物名を名簿に残す。次のチャンクへ渡すことで
       // 同じ人物の表記が揃い、人手で _characters を埋める必要が無くなる
       characters = characters.concat(

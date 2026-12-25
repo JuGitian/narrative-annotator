@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -2075,6 +2075,67 @@ test('戻す: 書き戻すのは「版の値に戻す」の行だけで、panel_
   assert.deepStrictEqual(writes, { b1: { synopsis: '元の夜', subject: '出久' } });
 });
 
+
+// ---- AI の記録（AiLogLogic.gs）: 分析者が直す前の AI の値を残す ----
+
+test('AI の記録: ファイル名は種類と開始時刻（UTC）で決まる', () => {
+  assert.strictEqual(context.aiLogFileName('panels', Date.UTC(2026, 11, 25, 12, 40, 5)),
+    'ai_panels_20261225-124005Z.json');
+  assert.strictEqual(context.aiLogFileName('paragraphs', Date.UTC(2026, 0, 2, 3, 4, 5)),
+    'ai_paragraphs_20260102-030405Z.json');
+});
+
+test('AI の記録: コマは panel_id と、AI が返した項目を残す（人が直す列の元の値）', () => {
+  const records = norm(context.aiLogRecords('panels', [{
+    panel_id: 'P1', scene: 3, subject: 'メロス', mid_category: '衝突', sub_category: '口論',
+    object: '王', summary: '王と言い争う', scene_characters: 'メロス,王', panel_characters: 'メロス',
+    scene_emotions: 'メロス:怒り:王', panel_emotions: '', confidence: 0.8, category_status: 'OK',
+    reason: '理由', extra: '残さない'
+  }], { model: 'gemini-3.5-flash-lite', at: '2026-12-25T12:40:05Z' }));
+  assert.deepStrictEqual(records, [{
+    id: 'P1', scene: 3, subject: 'メロス', mid_category: '衝突', sub_category: '口論', object: '王',
+    summary: '王と言い争う', scene_characters: 'メロス,王', unit_characters: 'メロス',
+    scene_emotions: 'メロス:怒り:王', unit_emotions: '', confidence: 0.8, category_status: 'OK',
+    reason: '理由', model: 'gemini-3.5-flash-lite', at: '2026-12-25T12:40:05Z'
+  }]);
+});
+
+test('AI の記録: 段落は paragraph_id と、話者・視点・回想も残す', () => {
+  const [record] = norm(context.aiLogRecords('paragraphs', [{
+    paragraph_id: 't1', scene: 1, subject: 'メロス', mid_category: '衝突', sub_category: '口論',
+    paragraph_characters: 'メロス', paragraph_emotions: 'メロス:怒り', speaker: 'メロス',
+    viewpoint: '語り手', flashback: true
+  }], { model: 'm', at: 't' }));
+  assert.strictEqual(record.id, 't1');
+  assert.strictEqual(record.unit_characters, 'メロス');
+  assert.strictEqual(record.unit_emotions, 'メロス:怒り');
+  assert.strictEqual(record.speaker, 'メロス');
+  assert.strictEqual(record.viewpoint, '語り手');
+  assert.strictEqual(record.flashback, true);
+});
+
+test('AI の記録: ID の無い行とシーンの無い行は残さない', () => {
+  const records = context.aiLogRecords('panels', [{ scene: 1 }, { panel_id: 'P2', scene: null }], { model: 'm', at: 't' });
+  assert.strictEqual(records.length, 0);
+});
+
+test('AI の記録: 新しいファイルを作り、2回目以降は書き足す', () => {
+  const header = { kind: 'panels', work: '作品', started_at: '2026-12-25T12:40:05Z' };
+  const first = context.appendAiLog('', header, [{ id: 'P1' }]);
+  const second = norm(JSON.parse(context.appendAiLog(first, header, [{ id: 'P2' }])));
+  assert.deepStrictEqual(second, {
+    format: 'narrative-annotator-ai-log', version: 1, kind: 'panels', work: '作品',
+    started_at: '2026-12-25T12:40:05Z', records: [{ id: 'P1' }, { id: 'P2' }]
+  });
+});
+
+test('AI の記録: 読めない中身は捨てずに、新しい記録の先頭に残す', () => {
+  const header = { kind: 'panels', work: '作品', started_at: 's' };
+  const log = norm(JSON.parse(context.appendAiLog('{壊れた', header, [{ id: 'P1' }])));
+  assert.strictEqual(log.unreadable_previous, '{壊れた');
+  assert.deepStrictEqual(log.records, [{ id: 'P1' }]);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
@@ -2088,4 +2149,3 @@ for (const { name, fn } of tests) {
 }
 console.log(failed === 0 ? `\n${tests.length} tests passed` : `\n${failed}/${tests.length} tests FAILED`);
 process.exit(failed === 0 ? 0 : 1);
-

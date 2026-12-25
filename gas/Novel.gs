@@ -236,6 +236,8 @@ function runTextAnnotation() {
 
     applyTextResults(rows, result.paragraphs || []);
     writeTextAnnotationColumns_(sheet, rows);
+    // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
+    recordAiOutput_(work.name, 'paragraphs', startedAt, result.model, result.paragraphs || []);
     characters = characters.concat(
       appendCharacters_(characters, result.characters || [], work.name)
     );
