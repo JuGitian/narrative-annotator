@@ -224,3 +224,36 @@ class TestRecordUsage:
         first = json.loads(lines[0])
         assert first == {"at": "2026-12-26T01:00:00Z", "model": "m", "form": "pdf-vertical", "pages": 3,
                          "input_tokens": 1000, "output_tokens": 500, "usd": 0.01, "yen": 1.6}
+
+
+class TestBlankLines:
+    """空行（シーンの区切りの候補）を、正解と起こした結果で突き合わせる。"""
+
+    BLANK_TEXT = (
+        "架空の峠\n山田花子\n\n　太郎は歩いた。\n　次郎も来た。\n\n　花子は待った。\n\n底本：「架空全集」\n"
+    ).encode()
+    BLANK_LAYOUT = measure.Layout(chars_per_line=10, lines_per_page=10, size=20)
+
+    def test_空行を起こせば一致する(self) -> None:
+        sample = measure.load_truth(self.BLANK_TEXT, self.BLANK_LAYOUT)
+        page = PageText((Block("body", "太郎は歩いた。"), Block("body", "次郎も来た。"),
+                         Block("break", ""), Block("body", "花子は待った。")), False)
+
+        assert measure.score(sample, [page]).blank_lines == (1, 1, 1)
+
+    def test_空行を落とせば数に出る(self) -> None:
+        sample = measure.load_truth(self.BLANK_TEXT, self.BLANK_LAYOUT)
+        page = _body("太郎は歩いた。", "次郎も来た。", "花子は待った。")
+
+        result = measure.score(sample, [page])
+
+        assert result.blank_lines == (0, 1, 0)
+        assert "空行" in measure.format_score(result)
+
+    def test_違う位置の空行は一致にしない(self) -> None:
+        sample = measure.load_truth(self.BLANK_TEXT, self.BLANK_LAYOUT)
+        page = PageText((Block("body", "太郎は歩いた。"), Block("break", ""),
+                         Block("body", "次郎も来た。"), Block("body", "花子は待った。")), False)
+
+        assert measure.score(sample, [page]).blank_lines == (0, 1, 1)
+

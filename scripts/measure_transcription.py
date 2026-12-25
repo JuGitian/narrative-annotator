@@ -166,6 +166,8 @@ class Score:
         paragraphs: （正解の段落数, 起こした段落数）。
         breaks: 段落の切れ目の一致。
         differences: （ページ, 正解, 起こした字）の違い。
+        blank_lines: 空行（シーンの区切りの候補）の（一致した数, 正解の数, 起こした数）。
+            空行の後の段落の書き出しで突き合わせる。
     """
 
     cer: float
@@ -176,6 +178,7 @@ class Score:
     paragraphs: tuple[int, int]
     breaks: Breaks
     differences: list[tuple[int, str, str]]
+    blank_lines: tuple[int, int, int] = (0, 0, 0)
 
 
 class UsageMeter(logging.Handler):
@@ -614,7 +617,28 @@ def score(sample: Sample, pages: Sequence[PageText | None]) -> Score:
         paragraphs=(len(sample.paragraphs), len(transcribed)),
         breaks=_match_breaks(sample, pages, document),
         differences=differences,
+        blank_lines=_match_blank_lines(sample.paragraphs, transcribed),
     )
+
+
+BLANK_LINE_KEY_CHARS = 6
+
+
+def _match_blank_lines(
+    expected: Sequence[Paragraph], actual: Sequence[Paragraph]
+) -> tuple[int, int, int]:
+    """空行の後の段落を、書き出しの数字で突き合わせる（一致した数, 正解の数, 起こした数）。"""
+    def keys(paragraphs: Sequence[Paragraph]) -> list[str]:
+        return [normalize(p.text)[:BLANK_LINE_KEY_CHARS] for p in paragraphs if p.break_before]
+
+    truth, found = keys(expected), keys(actual)
+    remaining = list(truth)
+    matched = 0
+    for key in found:
+        if key in remaining:
+            remaining.remove(key)
+            matched += 1
+    return matched, len(truth), len(found)
 
 
 def _match_breaks(
@@ -710,6 +734,8 @@ def format_score(result: Score) -> str:
         f"段落の切れ目: 正解 {breaks.expected} / 起こした数 {breaks.actual} / 一致 {breaks.matched}",
         *(f"  落とした切れ目 {n}: {text}" for n, text in breaks.missing),
         *(f"  余分な切れ目 {n}: {text}" for n, text in breaks.extra),
+        f"空行（シーンの区切りの候補）: 正解 {result.blank_lines[1]} / 起こした数 {result.blank_lines[2]}"
+        f" / 一致 {result.blank_lines[0]}",
         f"ページごとの CER: {cers}",
         f"違い（先頭の {MAX_DIFFERENCES} 件。ページ: 正解 → 起こした字）:",
     ]
