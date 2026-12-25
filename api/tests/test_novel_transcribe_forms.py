@@ -204,3 +204,23 @@ class TestMainForms:
 
         assert "見積もり" in capsys.readouterr().out
         assert (tmp_path / "out" / "pdf-scan.pdf").exists()
+
+
+class TestRecordUsage:
+    """測定の実績（費用と使用量）を、出力先のファイルに必ず残す（画面だけだと取り落とす）。"""
+
+    def test_appends_one_line_per_run(self, tmp_path):
+        UsageMeter, record_usage = measure.UsageMeter, measure.record_usage
+
+        meter = UsageMeter()
+        meter.input_tokens, meter.output_tokens, meter.usd = 1000, 500, 0.01
+        record_usage(tmp_path, meter, yen_per_usd=160, model="m", form="pdf-vertical", pages=3,
+                     at="2026-12-26T01:00:00Z")
+        record_usage(tmp_path, meter, yen_per_usd=160, model="m", form="pdf-vertical", pages=3,
+                     at="2026-12-26T02:00:00Z")
+
+        lines = (tmp_path / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+        first = json.loads(lines[0])
+        assert first == {"at": "2026-12-26T01:00:00Z", "model": "m", "form": "pdf-vertical", "pages": 3,
+                         "input_tokens": 1000, "output_tokens": 500, "usd": 0.01, "yen": 1.6}

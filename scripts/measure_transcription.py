@@ -29,6 +29,7 @@ import hashlib
 import html
 import io
 import json
+from datetime import datetime, timezone
 import logging
 import subprocess
 import sys
@@ -201,6 +202,30 @@ class UsageMeter(logging.Handler):
     def __exit__(self, *_: object) -> None:
         """数え終える。"""
         usage_logger.removeHandler(self)
+
+
+def record_usage(
+    out: Path, meter: UsageMeter, *, yen_per_usd: float, model: str, form: str, pages: int,
+    at: str | None = None,
+) -> dict:
+    """測定 1 回の実績（費用と使用量）を、出力先の usage.jsonl に 1 行足す。
+
+    画面に出すだけだと、出力を絞ったときに取り落とす（12/26 の PDF の形の測定で実際に起きた）。
+    同じ出力先で測り直すと行が増える。合計は行を足し上げる。
+
+    Returns:
+        書いた 1 行の中身。
+    """
+    record = {
+        "at": at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model": model, "form": form, "pages": pages,
+        "input_tokens": meter.input_tokens, "output_tokens": meter.output_tokens,
+        "usd": round(meter.usd, 6), "yen": round(meter.usd * yen_per_usd, 2),
+    }
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "usage.jsonl").open("a", encoding="utf-8") as file:
+        file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return record
 
 
 def load_truth(data: bytes, layout: Layout) -> Sample:
@@ -763,12 +788,17 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(f"見積もりが上限（{args.max_yen:g} 円）を超えるので始めません")
 
     with UsageMeter() as meter:
-        pages = transcribe_pages(
-            sample.images, PageTranscriber(model), args.out / f"pages-{_cache_key(model, sample.images)}",
-            lambda: meter.usd * args.yen_per_usd >= args.max_yen,
-        )
+        try:
+            pages = transcribe_pages(
+                sample.images, PageTranscriber(model), args.out / f"pages-{_cache_key(model, sample.images)}",
+                lambda: meter.usd * args.yen_per_usd >= args.max_yen,
+            )
+        finally:
+            # 途中で止まっても、それまでの実績を残す
+            record_usage(args.out, meter, yen_per_usd=args.yen_per_usd, model=model, form=args.form,
+                         pages=len(sample.images))
     print(f"実績: 入力 {meter.input_tokens:,} / 出力 {meter.output_tokens:,} トークン"
-          f" = 約 {meter.usd * args.yen_per_usd:.2f} 円")
+          f" = 約 {meter.usd * args.yen_per_usd:.2f} 円（{args.out / 'usage.jsonl'} に記録）")
     if not any(pages):
         sys.exit("1 ページも起こせませんでした")
     _report(score(sample, pages), args.out)
