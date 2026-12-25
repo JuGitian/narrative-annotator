@@ -124,33 +124,50 @@ function computeKomaNumbers(rows) {
  * コマ番号が巻全体で一意なのに対し、シーン番号は話ごとの連番にする。
  * 元の番号に隙間があっても、出現順に詰めて振り直す。
  *
- * @param {Array<{title: string, scene: (string|number)}>} rows 行順の配列
+ * 同じ題の話が別の巻にもあるので、`volume` が違えば別の話として数える。
+ * 話の境目が変わったときは、変わる前の題を `previousTitle` に渡す。渡さないと、
+ * 前の話から移ってきたシーンと元からあるシーンが、番号が同じだけで1つに混ざる。
+ * 論理削除した行（`deleted`）は新しい番号を取らない。古い番号が残っていると、
+ * 生きているシーンの順番が崩れるため。
+ *
+ * @param {Array<{title: string, scene: (string|number), volume: (string|undefined),
+ *     previousTitle: (string|undefined), deleted: (boolean|undefined)}>} rows 行順の配列
  * @return {Array<number|string>} 各行の新しいシーン番号。
  *     シーン未設定の行は空文字のまま。
  */
 function renumberScenesPerChapter(rows) {
-  // 話キー → （元のシーン値 → 新しい番号）
+  var text = function (value) { return String(value == null ? '' : value); };
+  var chapterKey = function (row) {
+    return text(row.volume) + '\u0000' + text(row.title);
+  };
+  var sceneInChapter = function (row) {
+    var previous = row.previousTitle === undefined ? row.title : row.previousTitle;
+    return text(previous) + '\u0000' + sceneKey_(row.scene);
+  };
+
+  // 話キー → （元のシーン → 新しい番号）
   var mapping = {};
   var nextNumber = {};
 
   rows.forEach(function (row) {
-    var scene = sceneKey_(row.scene);
-    if (scene === null) return;
+    if (sceneKey_(row.scene) === null || row.deleted === true) return;
 
-    var title = String(row.title == null ? '' : row.title);
-    if (!mapping[title]) {
-      mapping[title] = {};
-      nextNumber[title] = 1;
+    var chapter = chapterKey(row);
+    if (!mapping[chapter]) {
+      mapping[chapter] = {};
+      nextNumber[chapter] = 1;
     }
-    if (mapping[title][scene] === undefined) {
-      mapping[title][scene] = nextNumber[title]++;
+    var scene = sceneInChapter(row);
+    if (mapping[chapter][scene] === undefined) {
+      mapping[chapter][scene] = nextNumber[chapter]++;
     }
   });
 
   return rows.map(function (row) {
-    var scene = sceneKey_(row.scene);
-    if (scene === null) return '';
-    return mapping[String(row.title == null ? '' : row.title)][scene];
+    if (sceneKey_(row.scene) === null) return '';
+    var number = (mapping[chapterKey(row)] || {})[sceneInChapter(row)];
+    // 削除した行だけに残る番号は、対応する先が無いのでそのままにする
+    return number === undefined ? row.scene : number;
   });
 }
 

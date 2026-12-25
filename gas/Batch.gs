@@ -272,6 +272,8 @@ function startDetectionFromForm(form) {
     );
   }
 
+  stopIfSamePdfInOtherVolume_(work, queue);
+
   var scanStructure = form.scanStructure !== false;
   var range = null;
   if (!scanStructure) {
@@ -338,6 +340,34 @@ function startDetectionFromForm(form) {
 }
 
 /**
+ * 同じ PDF が別の巻数で指定されていたら、取り込む前に止める。
+ * @param {string} work 作品名
+ * @param {Array<{fileId: string, volume: string}>} queue これから取り込む指定
+ * @private
+ */
+function stopIfSamePdfInOtherVolume_(work, queue) {
+  var files = readVolumeFiles_();
+  var sheet = existingWorkSheet_('panels', work);
+  var imported = !sheet ? [] : Object.keys(files)
+    .filter(function (key) { return key.indexOf(volumeFileKey_(work, '')) === 0; })
+    .map(function (key) {
+      return { fileId: files[key], volume: key.slice(volumeFileKey_(work, '').length) };
+    })
+    // 記録だけが残っていて行が無い巻は、取り込み済みとみなさない
+    .filter(function (entry) {
+      return Object.keys(importedPagesInVolume_(sheet, work, entry.volume)).length > 0;
+    });
+
+  var found = findSamePdfInOtherVolume(queue, imported);
+  if (!found) return;
+  throw new Error(
+    '同じ PDF が「' + found.other + '」と「' + found.volume + '」の2つの巻数で' +
+    '指定されています。このまま取り込むと同じコマの行が重なるため、止めました。' +
+    '取り込み済みの巻をやり直すときは、前と同じ巻数を指定してください'
+  );
+}
+
+/**
  * トリガーからの再開用エントリポイント。
  *
  * 例外が漏れるとトリガーが再作成されず処理が永久に止まるため、
@@ -376,10 +406,13 @@ function processDetectionBatch_() {
         stepped = stepDetect_(progress);
       }
     } catch (error) {
+      // 中止・選び直しのあとに失敗を記録すると、進捗が復活してしまう
+      if (!isSameRun(getDetectProgress(), progress)) return;
       if (!handleBatchFailure_(progress, error, spreadsheet)) return;
       continue;
     }
 
+    if (stepped === 'stopped') return;
     if (stepped === 'done') {
       if (!advanceToNextVolume(progress)) {
         finishBatch_(progress);
@@ -409,7 +442,7 @@ function processDetectionBatch_() {
 /**
  * 構造読み取りを1チャンク進める。
  * @param {Object} progress 進捗（更新される）
- * @return {string} 'done'（全フェーズ完了）または 'continue'
+ * @return {string} 'done'（全フェーズ完了）、'continue'、'stopped'（中止された）
  * @private
  */
 function stepStructure_(progress) {
@@ -426,6 +459,7 @@ function stepStructure_(progress) {
     drive_file_id: progress.fileId,
     page_range: [progress.structureNextPage, to]
   });
+  if (!isSameRun(getDetectProgress(), progress)) return 'stopped';
   writePageStructure_(result.pages, progress.work, progress.volume);
   (result.toc_titles || []).forEach(function (title) {
     if (progress.tocTitles.indexOf(title) === -1) progress.tocTitles.push(title);
@@ -503,7 +537,7 @@ function completeStructurePhase_(progress) {
 /**
  * コマ検出を1チャンク進める。
  * @param {Object} progress 進捗（更新される）
- * @return {string} 'done' または 'continue'
+ * @return {string} 'done'・'continue'・'stopped'（中止された）
  * @private
  */
 function stepDetect_(progress) {
@@ -539,6 +573,7 @@ function stepDetect_(progress) {
     title: progress.volume,
     include_images: true
   });
+  if (!isSameRun(getDetectProgress(), progress)) return 'stopped';
   var summary = writeDetectionResult(
     result, progress.work, progress.volume, progress.volume, false
   );
@@ -556,7 +591,7 @@ function stepDetect_(progress) {
  * 検出をやり直さずに画像だけ取り直す。
  *
  * @param {Object} progress 進捗（更新される）
- * @return {string} 'done' または 'continue'
+ * @return {string} 'done'・'continue'・'stopped'（中止された）
  * @private
  */
 function stepImages_(progress) {
@@ -572,6 +607,7 @@ function stepImages_(progress) {
     drive_file_id: progress.fileId,
     pages: chunk
   });
+  if (!isSameRun(getDetectProgress(), progress)) return 'stopped';
   storePageImages(result.pages, progress.work, progress.volume);
 
   progress.imageIndex += chunk.length;

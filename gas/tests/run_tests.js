@@ -574,6 +574,39 @@ test('シーン採番: 同じ話が離れて現れても同じ採番系列にな
   assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), [1, 1, 2]);
 });
 
+test('シーンの振り直し: 同じ題でも巻が違えば、別々に1から振る', () => {
+  const rows = [
+    { volume: '1巻', title: '第1話', scene: 4 },
+    { volume: '2巻', title: '第1話', scene: 4 },
+    { volume: '2巻', title: '第1話', scene: 6 }
+  ];
+  assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), [1, 1, 2]);
+});
+
+test('シーンの振り直し: 削除だけに残る番号は変えず、生きているシーンの番号を取らない', () => {
+  const rows = [
+    { title: 'A', scene: 9, deleted: true },
+    { title: 'A', scene: 3 },
+    { title: 'A', scene: 3, deleted: true }
+  ];
+  assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), [9, 1, 1]);
+});
+
+test('実行の見分け: 中止済み・選び直し後の進捗は、同じ実行とみなさない', () => {
+  assert.strictEqual(context.isSameRun({ startedAt: 1 }, { startedAt: 1 }), true);
+  assert.strictEqual(context.isSameRun({ startedAt: 2 }, { startedAt: 1 }), false);
+  assert.strictEqual(context.isSameRun(null, { startedAt: 1 }), false);
+});
+
+test('同じ PDF: 別の巻数なら見つけ、同じ巻数のやり直しは通す', () => {
+  const imported = [{ fileId: 'f1', volume: '1巻' }];
+  assert.strictEqual(
+    context.findSamePdfInOtherVolume([{ fileId: 'f1', volume: '1巻' }], imported), null);
+  assert.deepStrictEqual(
+    norm(context.findSamePdfInOtherVolume([{ fileId: 'f1', volume: '2巻' }], imported)),
+    { volume: '2巻', other: '1巻' });
+});
+
 // ---- 話タイトルの割り当て（Structure.gs） ----
 
 const CHAPTERS = [

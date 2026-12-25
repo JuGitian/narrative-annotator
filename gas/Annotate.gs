@@ -47,7 +47,8 @@ function runAnnotation() {
       processAnnotationBatch_();
       return;
     }
-    clearAnnotateProgress();
+    // 前の続きは、新しい分析を始めるときに破棄する。選び直しを途中で
+    // やめたときに、続きから再開できるようにするため
   }
 
   if (readTaxonomy_().categories.length === 0) {
@@ -66,8 +67,8 @@ function runAnnotation() {
     return;
   }
 
-  var titles = listTitles_(work);
-  if (titles.length === 0) {
+  var chapters = listAnnotateChapters_(work);
+  if (chapters.length === 0) {
     ui.alert(work + ' のコマがありません。先に「コマ検出を実行」してください');
     return;
   }
@@ -75,31 +76,36 @@ function runAnnotation() {
   var response = ui.prompt(
     'AIで物語構造を分析（' + work + '）',
     '対象の話（タイトル）を入力してください。\n\n取込済み:\n・' +
-    titles.join('\n・'),
+    chapters.map(function (chapter) { return chapter.label; }).join('\n・'),
     ui.ButtonSet.OK_CANCEL
   );
   if (response.getSelectedButton() !== ui.Button.OK) return;
 
-  var title = response.getResponseText().trim();
-  var target = titles.filter(function (t) { return t === title; })[0];
+  var label = response.getResponseText().trim();
+  var target = chapters.filter(function (chapter) { return chapter.label === label; })[0];
   if (!target) {
-    ui.alert('その話が見つかりません: ' + title);
+    ui.alert('その話が見つかりません: ' + label);
     return;
   }
 
-  var fileId = annotateFileIdFor_(work);
+  var fileId = annotateFileIdFor_(work, target.volume);
   if (!fileId) {
     ui.alert(
       'PDF のファイル ID が未設定です',
-      'コマ検出を実行すると自動で記録されます。先に検出を実行するか、' +
-      'Script Properties の PDF_FILE_ID を設定してください。',
+      (target.volume ? '「' + target.volume + '」の PDF が記録されていません。' : '') +
+      'メニュー「コマ検出を実行」で、その巻の PDF を同じ巻数で指定し直すと' +
+      '記録されます（取り込み済みのコマと注釈は残ります）。',
       ui.ButtonSet.OK
     );
     return;
   }
 
+  if (!confirmAnnotateOverExisting_(ui, target)) return;
+
+  clearAnnotateProgress();
   saveAnnotateProgress_({
-    title: target,
+    title: target.title,
+    volume: target.volume,
     work: work,
     fileId: fileId,
     pageIndex: 0,
@@ -114,22 +120,55 @@ function runAnnotation() {
 }
 
 /**
- * その作品で最後に検出に使った PDF のファイル ID を返す。
+ * シーン番号か値が既に入っている話なら、最初から分析してよいか確かめる。
  *
- * 作品ごとに PDF が違うため、検出時に記録したものから引く。
- * 記録が無ければ従来の単一キー（PDF_FILE_ID）に落とす。
+ * 分析はシーン番号を付け直すが、値は空欄にしか書かない。前と区切りが
+ * 変わると、古い値と新しい番号が食い違ったまま残る。
+ *
+ * @param {GoogleAppsScript.Base.Ui} ui 画面
+ * @param {{label: string, filled: number}} chapter 対象の話
+ * @return {boolean} 始めてよければ true
+ * @private
+ */
+function confirmAnnotateOverExisting_(ui, chapter) {
+  if (chapter.filled === 0) return true;
+  var answer = ui.alert(
+    'この話には既に入力があります',
+    '「' + chapter.label + '」の ' + chapter.filled + ' コマに、シーン番号か値が' +
+    '入っています。\n\n' +
+    '・シーン番号は、最初から付け直します（ビューワーで付けた区切りも変わります）\n' +
+    '・主語・カテゴリ・あらすじなどは、空欄にだけ書きます。区切りが変わると、' +
+    '残っている値と新しいシーン番号が食い違うことがあります\n\n' +
+    '途中で止まった分析は、続きから再開してください。全部やり直すときは、' +
+    '先に消してよい値の列を空にしてください。\n\nこのまま始めますか？',
+    ui.ButtonSet.OK_CANCEL
+  );
+  return answer === ui.Button.OK;
+}
+
+/**
+ * その巻の検出に使った PDF のファイル ID を返す。
+ *
+ * 巻ごとに PDF が違うため、検出時に記録したものから引く。別の巻の記録
+ * しか無いときは空文字を返す（違う PDF を送ると、別のページの絵を見て
+ * 分析してしまう）。作品の記録が1つも無い古いデータだけは、従来の
+ * 単一キー（PDF_FILE_ID）に落とす。
  *
  * @param {string} work 作品名
+ * @param {string} volume 巻数。空（巻の列を足す前のデータ）なら最初の記録
  * @return {string} ファイル ID。分からなければ空文字
  * @private
  */
-function annotateFileIdFor_(work) {
+function annotateFileIdFor_(work, volume) {
   var files = readVolumeFiles_();
+  var exact = files[volumeFileKey_(work, volume)];
+  if (exact) return exact;
+
   var prefix = String(work || '') + '\u0000';
   var keys = Object.keys(files).filter(function (key) {
     return key.indexOf(prefix) === 0;
   });
-  if (keys.length > 0) return files[keys[0]];
+  if (keys.length > 0) return volume ? '' : files[keys[0]];
   return PropertiesService.getScriptProperties().getProperty('PDF_FILE_ID') || '';
 }
 
@@ -153,7 +192,7 @@ function processAnnotationBatch_() {
   var taxonomy = readTaxonomy_();
   var emotions = readEmotions_();
   var characters = readCharacters_(progress.work);
-  var pages = listPagesForTitle_(progress.title, progress.work);
+  var pages = listPagesForTitle_(progress.title, progress.work, progress.volume);
   // 作品ごとのモデル（works の「モデル」列）。空なら API の既定（用途 vision）
   var registered = findWork_(progress.work);
   var model = registered ? registered.model : '';
@@ -193,6 +232,7 @@ function processAnnotationBatch_() {
         })
       });
 
+      if (!isSameRun(getAnnotateProgress(), progress)) return;
       writeAnnotations(result.panels, progress.work);
       // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
       recordAiOutput_(progress.work, 'panels', progress.startedAt, result.model, result.panels);
@@ -210,6 +250,8 @@ function processAnnotationBatch_() {
       saveAnnotateProgress_(progress);
       showProgressToast_(spreadsheet, annotateProgressMessage_(progress), 'AI分析 実行中');
     } catch (error) {
+      // 中止・選び直しのあとに失敗を記録すると、進捗が復活してしまう
+      if (!isSameRun(getAnnotateProgress(), progress)) return;
       progress.failureCount = (progress.failureCount || 0) + 1;
       progress.lastError = error.message;
       saveAnnotateProgress_(progress);
@@ -246,7 +288,7 @@ function processAnnotationBatch_() {
 function finishAnnotation_(progress) {
   clearAnnotateProgress();
   removeAnnotateTriggers_();
-  renumberScenes();
+  renumberScenes(progress.work);
   var summary = progress.title + ' のアノテーション完了（' +
     progress.sceneCount + 'シーン）' + elapsedLabel_(progress.startedAt);
   SpreadsheetApp.getActiveSpreadsheet().toast(
@@ -352,16 +394,26 @@ function writeAnnotations(rows, work) {
 }
 
 /**
- * メニュー「シーン番号を振り直す」。話ごとに1から採番し直す。
+ * シーン番号を、巻と話ごとに1から採番し直す。
+ *
+ * @param {string} work 作品名
+ * @param {Array<string>=} previousTitles 話の題を付け替えた直後なら、付け替える前の
+ *     題（行順）。別の話から移ったシーンを、同じ番号のシーンと混ぜないために使う
  */
-function renumberScenes() {
-  var sheet = panelsSheetFor_(null);
+function renumberScenes(work, previousTitles) {
+  var sheet = panelsSheetFor_(work);
   if (!sheet || sheet.getLastRow() < 2) return;
 
   var lastRow = sheet.getLastRow();
   var data = sheet.getRange(2, 1, lastRow - 1, PANELS_COLUMN_COUNT).getValues();
-  var numbers = renumberScenesPerChapter(data.map(function (row) {
-    return { title: row[PANELS_COL.TITLE - 1], scene: row[PANELS_COL.SCENE - 1] };
+  var numbers = renumberScenesPerChapter(data.map(function (row, index) {
+    return {
+      volume: row[PANELS_COL.VOLUME - 1],
+      title: row[PANELS_COL.TITLE - 1],
+      previousTitle: previousTitles ? previousTitles[index] : undefined,
+      scene: row[PANELS_COL.SCENE - 1],
+      deleted: row[PANELS_COL.DELETED - 1] === true
+    };
   }));
   data.forEach(function (row, index) {
     row[PANELS_COL.SCENE - 1] = numbers[index];
@@ -370,38 +422,68 @@ function renumberScenes() {
   clearViewerCache();
 }
 
+// AI 分析が書く列。1つでも入っていれば、分析済みか人が入力した行とみなす
+var ANNOTATED_FIELDS = [
+  'SCENE', 'SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS',
+  'SCENE_CHARS', 'PANEL_CHARS', 'SCENE_EMOTION', 'PANEL_EMOTION'
+];
+
 /**
- * panels シートに取り込まれている話（タイトル）の一覧を返す。
- * @return {string[]} タイトルの一覧（重複なし・出現順）
+ * 取り込まれている話を、巻と題の組で返す。
+ *
+ * 選ぶときの名前（label）は題だけにし、同じ題が複数の巻にあるときだけ
+ * 「2巻 第1話」のように巻を付けて見分ける。
+ *
+ * @param {string} work 作品名
+ * @return {Array<{volume: string, title: string, label: string, filled: number}>}
+ *     話の一覧（出現順）。filled はシーン番号か値が入っているコマの数
  * @private
  */
-function listTitles_(work) {
+function listAnnotateChapters_(work) {
   var sheet = existingWorkSheet_('panels', work);
   if (!sheet || sheet.getLastRow() < 2) return [];
 
   var values = sheet
     .getRange(2, 1, sheet.getLastRow() - 1, PANELS_COLUMN_COUNT)
     .getValues();
-  var seen = {};
-  var titles = [];
+  var byKey = {};
+  var volumeCount = {};
+  var chapters = [];
   values.forEach(function (row) {
     if (!sameWork(row[PANELS_COL.WORK - 1], work)) return;
     var title = String(row[PANELS_COL.TITLE - 1] || '');
-    if (title !== '' && !seen[title]) {
-      seen[title] = true;
-      titles.push(title);
+    if (title === '') return;
+    var volume = String(row[PANELS_COL.VOLUME - 1] || '');
+    var key = volume + '\u0000' + title;
+    if (!byKey[key]) {
+      byKey[key] = { volume: volume, title: title, label: title, filled: 0 };
+      volumeCount[title] = (volumeCount[title] || 0) + 1;
+      chapters.push(byKey[key]);
+    }
+    if (row[PANELS_COL.DELETED - 1] === true) return;
+    var filled = ANNOTATED_FIELDS.some(function (field) {
+      return String(row[PANELS_COL[field] - 1] || '') !== '';
+    });
+    if (filled) byKey[key].filled += 1;
+  });
+
+  chapters.forEach(function (chapter) {
+    if (volumeCount[chapter.title] > 1) {
+      chapter.label = (chapter.volume || '(巻なし)') + ' ' + chapter.title;
     }
   });
-  return titles;
+  return chapters;
 }
 
 /**
  * 指定した話のページとコマを、ページ順・読み順で返す。
  * @param {string} title 対象の話
+ * @param {string} work 作品名
+ * @param {string=} volume 巻数。省略時（巻を記録する前に始めた進捗）は絞らない
  * @return {Array<{page: number, volume: string, panels: Array}>} ページ一覧
  * @private
  */
-function listPagesForTitle_(title, work) {
+function listPagesForTitle_(title, work, volume) {
   var sheet = existingWorkSheet_('panels', work);
   var lastRow = sheet.getLastRow();
   var data = sheet.getRange(2, 1, lastRow - 1, PANELS_COLUMN_COUNT).getValues();
@@ -410,6 +492,8 @@ function listPagesForTitle_(title, work) {
   data.forEach(function (row) {
     if (String(row[PANELS_COL.TITLE - 1]) !== title) return;
     if (!sameWork(row[PANELS_COL.WORK - 1], work)) return;
+    if (volume !== undefined &&
+        String(row[PANELS_COL.VOLUME - 1] || '') !== volume) return;
     if (row[PANELS_COL.DELETED - 1] === true) return;
 
     var bbox = parseBbox(row[PANELS_COL.BBOX_FINAL - 1]) ||
@@ -418,7 +502,7 @@ function listPagesForTitle_(title, work) {
 
     var page = Number(row[PANELS_COL.PAGE - 1]);
     if (!byPage[page]) {
-      byPage[page] = { page: page, volume: row[PANELS_COL.VOLUME - 1], panels: [] };
+      byPage[page] = { page: page, volume: String(row[PANELS_COL.VOLUME - 1] || ''), panels: [] };
     }
     byPage[page].panels.push({
       panelId: String(row[PANELS_COL.PANEL_ID - 1]),
@@ -576,7 +660,7 @@ function appendCharacters_(known, incoming, work) {
  */
 function annotateProgressMessage_(progress) {
   return '[AI分析] ' + (progress.work ? progress.work + ' ' : '') +
-    progress.title + ' / ' +
+    (progress.volume ? progress.volume + ' ' : '') + progress.title + ' / ' +
     progress.pageIndex + 'ページ処理済み / ' + progress.sceneCount + 'シーン / ' +
     (progress.characterCount || 0) + '人  ' +
     elapsedLabel_(progress.startedAt) +

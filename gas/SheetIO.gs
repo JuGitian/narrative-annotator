@@ -268,7 +268,8 @@ function importedPagesInVolume_(panelsSheet, work, volume) {
     .getRange(2, 1, lastRow - 1, PANELS_COLUMN_COUNT)
     .getValues();
   values.forEach(function (row) {
-    if (row[PANELS_COL.VOLUME - 1] === volume &&
+    // 巻数「1」はシートが数値にして返すので、文字にそろえて比べる
+    if (String(row[PANELS_COL.VOLUME - 1]) === String(volume) &&
         sameWork(row[PANELS_COL.WORK - 1], work)) {
       imported[Number(row[PANELS_COL.PAGE - 1])] = true;
     }
@@ -295,7 +296,8 @@ function maxKomaInVolume_(panelsSheet, work, volume) {
     .getValues();
   var max = 0;
   values.forEach(function (row) {
-    if (row[PANELS_COL.VOLUME - 1] === volume &&
+    // 巻数「1」はシートが数値にして返すので、文字にそろえて比べる
+    if (String(row[PANELS_COL.VOLUME - 1]) === String(volume) &&
         sameWork(row[PANELS_COL.WORK - 1], work)) {
       max = Math.max(max, Number(row[PANELS_COL.KOMA - 1]) || 0);
     }
@@ -741,6 +743,7 @@ function saveEdits(work, volume, page, edits) {
 
   var appendRows = plan.appends.map(function (append) {
     var row = new Array(PANELS_COLUMN_COUNT).fill('');
+    row[PANELS_COL.WORK - 1] = resolveWork_(work);
     row[PANELS_COL.VOLUME - 1] = volume;
     row[PANELS_COL.TITLE - 1] = title;
     row[PANELS_COL.PAGE - 1] = page;

@@ -74,6 +74,11 @@ function surveyTidy_() {
     panelsSheet, PANELS_COLUMN_COUNT, function (row) {
       return pageKey(row[PANELS_COL.WORK - 1], row[PANELS_COL.VOLUME - 1],
         row[PANELS_COL.PAGE - 1]);
+    }, function (row) {
+      // 人が描き足したコマ（bbox_ai が空）はシートの末尾に付くので、
+      // 離れて現れても二重取込ではない
+      return String(row[PANELS_COL.PANEL_ID - 1] || '') !== '' &&
+        String(row[PANELS_COL.BBOX_AI - 1] || '') === '';
     });
   var duplicatePages = findDuplicateRows_(
     pagesSheet, PAGES_COLUMN_COUNT, function (row) {
@@ -144,12 +149,14 @@ function readPanelRows_(sheet) {
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return [];
 
+  // 作品の列が空の行も、作品ごとのシートにある以上はその作品のコマ
+  var activeWork = getActiveWork();
   return sheet.getRange(2, 1, lastRow - 1, PANELS_COLUMN_COUNT).getValues()
     .map(function (row) {
       return {
         values: row,
         panelId: String(row[PANELS_COL.PANEL_ID - 1] || ''),
-        work: String(row[PANELS_COL.WORK - 1] || ''),
+        work: String(row[PANELS_COL.WORK - 1] || '') || activeWork,
         volume: String(row[PANELS_COL.VOLUME - 1] || ''),
         page: Number(row[PANELS_COL.PAGE - 1]) || 0,
         koma: Number(row[PANELS_COL.KOMA - 1]) || 0,

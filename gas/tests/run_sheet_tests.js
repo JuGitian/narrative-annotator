@@ -31,7 +31,7 @@ const GS_FILES = [
   'Structure.gs', 'StructureLogic.gs', 'Works.gs', 'SheetIO.gs',
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
-  'GoldSheetLogic.gs', 'GoldSheet.gs', 'Batch.gs', 'Distribute.gs',
+  'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
   'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'AiLogLogic.gs', 'AiLog.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'NovelViewer.gs',
@@ -108,6 +108,7 @@ function makeSheet(name, width, rows) {
         }
       };
     },
+    clear() { rows.length = 0; },
     setFrozenRows() {}, setFrozenColumns() {}, hideColumns() {},
     insertRowsAfter() {}, insertColumnsAfter() {},
     getConditionalFormatRules: () => [], setConditionalFormatRules() {},
@@ -2384,6 +2385,401 @@ test('小説のビューワー: 開いた後に作業中の作品が変わって
   assert.throws(() => vm.runInContext("saveNovelViewerChanges('別の作品', [])", context), /作品/);
 });
 
+
+// ---- 漫画を1冊入れる通し（取り込み → 分析 → ビューワー → 取り込み直し） ----
+
+const WALK = '試し漫画';
+const PDF_1 = 'FILE_ONE_1234567';
+const PDF_2 = 'FILE_TWO_1234567';
+
+/**
+ * 偽の API・トリガーで、漫画の取り込みから分析までを通せる環境を作る。
+ *
+ * PDF は 9 ページ（1 = 表紙、2〜5 = 第1話、6〜9 = 第2話）、1ページ3コマ。
+ * 分析は 2 コマで1シーンを返す。話の境目・コマ数・応答は walk.* で変えられる。
+ */
+function walkContext() {
+  const context = defaultContext();
+  const run = (code) => vm.runInContext(code, context);
+  const triggers = [];
+  const walk = {
+    calls: [], chapters: { 2: '第1話', 6: '第2話' }, panelsPerPage: 3,
+    sceneSize: 2, tag: 'A', before: null, run, triggers
+  };
+  context.ScriptApp = {
+    getProjectTriggers: () => triggers.slice(),
+    deleteTrigger: (trigger) => { triggers.splice(triggers.indexOf(trigger), 1); },
+    newTrigger: (name) => {
+      const builder = {
+        timeBased: () => builder,
+        after: () => builder,
+        create: () => { triggers.push({ getHandlerFunction: () => name }); }
+      };
+      return builder;
+    }
+  };
+
+  const answers = {
+    '/extract-structure': (body) => ({
+      toc_titles: [],
+      pages: range(body.page_range[0], Math.min(body.page_range[1], 9)).map((page) => ({
+        page, page_type: page === 1 ? '表紙' : '本編',
+        chapter_title: walk.chapters[page] || '', confidence: 0.9
+      }))
+    }),
+    '/detect': (body) => ({
+      model: 'yolo', dataset: 'manga109',
+      pages: range(body.page_range[0], body.page_range[1]).map((page) => ({
+        page, width: 100, height: 100, coverage: 0.8, image_base64: 'x',
+        panels: range(1, walk.panelsPerPage).map((order) => ({
+          conf: 0.9, order, bbox: [0.1, 0.1 * order, 0.3, 0.1]
+        }))
+      }))
+    }),
+    '/page-images': (body) => ({
+      pages: body.pages.map((page) => ({ page, image_base64: 'x' }))
+    }),
+    '/annotate': (body) => {
+      const refs = body.pages.flatMap((page) => page.panels);
+      const count = Math.ceil(refs.length / walk.sceneSize);
+      return {
+        panels: refs.map((ref, index) => {
+          const scene = body.start_scene + Math.floor(index / walk.sceneSize);
+          return {
+            panel_id: ref.panel_id, scene, subject: walk.tag + scene,
+            mid_category: '中', sub_category: '小', summary: walk.tag + scene
+          };
+        }),
+        characters: [], next_scene: body.start_scene + count,
+        context: '', scene_count: count, model: 'm'
+      };
+    }
+  };
+  context.UrlFetchApp = {
+    fetch: (url, options) => {
+      const endpoint = url.replace('http://fake', '');
+      const body = options && options.payload ? JSON.parse(options.payload) : null;
+      walk.calls.push({ endpoint, body });
+      const failed = walk.before ? walk.before(endpoint, body) : null;
+      if (failed) return { getResponseCode: () => 500, getContentText: () => failed };
+      const answer = answers[endpoint] ? answers[endpoint](body) : {};
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify(answer) };
+    }
+  };
+
+  context.__sheets._categories = makeSheet('_categories', 3, [['領域', '中', '小']]);
+  run(`
+    PropertiesService.getScriptProperties().setProperty('API_URL', 'http://fake');
+    PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');
+    savePageImage_ = function (work, volume, page) { return 'img_' + volume + page; };
+    ensureApiCanReadSources = function () {};
+    shareSourcesWithApi = function () {};
+    recordAiOutput_ = function () { return true; };
+    ensureWorkFolders_ = function () { return { sourceFolderId: 's', pagesFolderId: 'p' }; };
+    surveyDuplicateImages_ = function () { return { trashIds: [], files: {} }; };
+    trashImageFiles_ = function () { return 0; };
+    registerWork_('${WALK}', '');
+    resetWorkSuffixCache_();
+    setActiveWork('${WALK}');
+    panelsSheetFor_('${WALK}');`);
+
+  const col = run('PANELS_COL');
+  walk.col = col;
+  walk.sheetRows = () => context.__sheets['panels_' + WALK].rows;
+  walk.rows = (volume, title) => walk.sheetRows().filter((row) =>
+    row[col.PANEL_ID - 1] &&
+    (volume === undefined || String(row[col.VOLUME - 1]) === volume) &&
+    (title === undefined || row[col.TITLE - 1] === title));
+  walk.values = (rows, name) => rows.map((row) => row[col[name] - 1]);
+  walk.drain = () => {
+    for (let n = 0; triggers.length > 0 && n < 30; n++) {
+      run(triggers.shift().getHandlerFunction() + '()');
+    }
+  };
+  walk.detect = (volumes, extra) => {
+    run(`startDetectionFromForm(${JSON.stringify({
+      work: WALK, volumes, scanStructure: true, ...extra
+    })})`);
+    walk.drain();
+  };
+  walk.analyze = (title, alertAnswers) => {
+    context.__alertAnswers.push(...(alertAnswers || []));
+    context.__promptAnswers.push(title);
+    run('runAnnotation()');
+    walk.drain();
+    context.__alertAnswers.length = 0;
+    context.__promptAnswers.length = 0;
+  };
+  walk.sent = () => walk.calls.filter((call) => call.endpoint === '/annotate');
+  // ビューワーの編集モードで、2番目の位置にコマを描き足して保存する
+  walk.draw = (page, panelId) => {
+    const edits = norm(run(`getViewerData('${WALK}', '1巻', ${page})`)).panels
+      .map((panel) => ({ panelId: panel.panelId, bbox: panel.bbox, deleted: false }));
+    edits.splice(1, 0, { panelId, bbox: [0.5, 0.5, 0.3, 0.3], deleted: false });
+    run(`saveEdits('${WALK}', '1巻', ${page}, ${JSON.stringify(edits)})`);
+  };
+  walk.alerts = context.__alerts;
+  return walk;
+}
+
+test('漫画の通し: 取り込みから分析まで進み、シーンと値が入る', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  assert.strictEqual(walk.rows().length, 24);
+
+  walk.analyze('第1話');
+  const rows = walk.rows('1巻', '第1話');
+  assert.deepStrictEqual(walk.values(rows, 'SCENE'), [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+  assert.strictEqual(rows[2][walk.col.SUBJECT - 1], 'A2');
+});
+
+test('取り込み直し: 同じ巻は、コマの数が前と違っても行を足さず、値も変えない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.analyze('第1話');
+  const before = JSON.stringify(walk.rows());
+
+  walk.panelsPerPage = 5;
+  walk.detect('1巻,' + PDF_1);
+  assert.strictEqual(JSON.stringify(walk.rows()), before);
+});
+
+test('取り込み直し: 巻数が「1」でシートが数値に変えても、行が重ならない', () => {
+  const walk = walkContext();
+  walk.detect('1,' + PDF_1);
+  // スプレッドシートは文字の「1」を数値として保存する
+  walk.sheetRows().forEach((row) => { row[walk.col.VOLUME - 1] = 1; });
+  walk.detect('1,' + PDF_1);
+  assert.strictEqual(walk.rows().length, 24);
+});
+
+test('分析: 巻数が数値で入っていても、API には文字で送る', () => {
+  const walk = walkContext();
+  walk.detect('1,' + PDF_1);
+  walk.sheetRows().forEach((row) => { row[walk.col.VOLUME - 1] = 1; });
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent()[0].body.volume, '1');
+  assert.strictEqual(walk.sent()[0].body.drive_file_id, PDF_1);
+});
+
+test('取り込み直し: 同じ PDF を別の巻数で指定したら、取り込む前に止める', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  assert.throws(() => walk.detect('2巻,' + PDF_1), /1巻/);
+  assert.strictEqual(walk.rows().length, 24);
+});
+
+test('取り込み: 1回の指定の中で同じ PDF が2回あれば止める', () => {
+  const walk = walkContext();
+  assert.throws(() => walk.detect('1巻,' + PDF_1 + '\n2巻,' + PDF_1), /同じ PDF/);
+});
+
+test('取り込み直し: 前の巻の行がもう無ければ、同じ PDF を別の巻数で取り込める', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.sheetRows().length = 0;
+  walk.detect('2巻,' + PDF_1);
+  assert.strictEqual(walk.rows('2巻').length, 24);
+});
+
+test('取り込み直し: 話の境目が変わっても、別のシーンが同じ番号に混ざらない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.analyze('第1話');
+  walk.analyze('第2話');
+  walk.chapters = { 2: '第1話', 5: '第2話' };
+  walk.detect('1巻,' + PDF_1);
+
+  // p5 の3コマ（元は第1話）が第2話の先頭に移り、元の第2話の番号はその後ろに続く
+  assert.deepStrictEqual(walk.values(walk.rows('1巻', '第2話'), 'SCENE'),
+    [1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8]);
+});
+
+test('分析: 2巻目の話は、2巻目の PDF を送る', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.chapters = { 2: '第3話' };
+  walk.detect('2巻,' + PDF_2);
+  walk.analyze('第3話');
+  assert.ok(walk.sent().length > 0);
+  walk.sent().forEach((call) => {
+    assert.strictEqual(call.body.drive_file_id, PDF_2);
+    assert.strictEqual(call.body.volume, '2巻');
+  });
+});
+
+test('分析: 同じ題の話が2つの巻にあれば「巻 題」で選び、選んだ巻だけを分析する', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1 + '\n2巻,' + PDF_2);
+
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent().length, 0, '題だけでは決められないので送らない');
+
+  walk.analyze('2巻 第1話');
+  walk.sent().forEach((call) => {
+    assert.strictEqual(call.body.drive_file_id, PDF_2);
+    call.body.pages.forEach((page) => assert.strictEqual(page.panels.length, 3));
+  });
+  assert.deepStrictEqual(walk.values(walk.rows('2巻', '第1話'), 'SCENE'),
+    [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+  assert.ok(walk.values(walk.rows('1巻', '第1話'), 'SCENE').every((scene) => scene === ''));
+});
+
+test('分析: その巻の PDF の記録が無ければ、別の巻の PDF を送らずに止める', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.rows('1巻', '第2話').forEach((row) => { row[walk.col.VOLUME - 1] = '2巻'; });
+  walk.analyze('第2話');
+  assert.strictEqual(walk.sent().length, 0);
+  assert.ok(walk.alerts.some((text) => text.includes('2巻') && text.includes('コマ検出')));
+});
+
+test('分析: 途中で作業対象の作品を変えても、シーン番号は分析した作品で振り直す', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.analyze('第1話');
+  walk.rows('1巻', '第1話').forEach((row) => { row[walk.col.SCENE - 1] += 3; });
+  walk.run(`setActiveWork('${WORK}'); finishAnnotation_({ work: '${WALK}', title: '第1話' })`);
+  assert.strictEqual(walk.rows()[0][walk.col.SCENE - 1], 1);
+});
+
+test('分析のやり直し: 削除したコマの古い番号で、シーンの順番が崩れない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.analyze('第1話');
+  const first = walk.rows()[0];
+  first[walk.col.DELETED - 1] = true;
+  first[walk.col.SCENE - 1] = 5;
+  walk.analyze('第1話', ['OK']);
+  assert.deepStrictEqual(walk.values(walk.rows('1巻', '第1話').slice(1), 'SCENE'),
+    [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6]);
+});
+
+/** 第1話だけの巻で、2回目の API から失敗し続けて中断した状態を作る。 */
+function abortedWalk() {
+  const walk = walkContext();
+  walk.chapters = { 1: '第1話' };
+  walk.detect('1巻,' + PDF_1);
+  let count = 0;
+  walk.before = (endpoint) => (endpoint === '/annotate' && ++count > 1 ? 'だめ' : null);
+  walk.analyze('第1話');
+  walk.before = null;
+  walk.calls.length = 0;
+  return walk;
+}
+
+test('分析の選び直し: 値が入っている話は、案内して確かめるまで始めない', () => {
+  const walk = abortedWalk();
+  const before = JSON.stringify(walk.rows());
+  walk.analyze('第1話', ['NO', 'CANCEL']);
+
+  assert.strictEqual(walk.sent().length, 0);
+  assert.strictEqual(JSON.stringify(walk.rows()), before);
+  assert.ok(walk.alerts.slice(-1)[0].includes('12'), '値の入っているコマの数を示す');
+  // やめたときは、前の続きから再開できる
+  assert.strictEqual(walk.run('getAnnotateProgress()').pageIndex, 4);
+});
+
+test('分析の選び直し: 確かめて進めれば最初から分析し、人の値は残り、行は増えない', () => {
+  const walk = abortedWalk();
+  walk.rows()[0][walk.col.SUBJECT - 1] = '人の主語';
+  walk.analyze('第1話', ['NO', 'OK']);
+
+  assert.strictEqual(walk.sent()[0].body.start_scene, 1);
+  assert.strictEqual(walk.rows()[0][walk.col.SUBJECT - 1], '人の主語');
+  assert.strictEqual(walk.rows().length, 27);
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+});
+
+test('分析: ビューワーでシーンだけ付けた話も、番号が付け直されることを先に案内する', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.rows()[0][walk.col.SCENE - 1] = 7;
+  walk.analyze('第1話', ['CANCEL']);
+  assert.strictEqual(walk.sent().length, 0);
+  assert.strictEqual(walk.rows()[0][walk.col.SCENE - 1], 7);
+  assert.ok(walk.alerts.slice(-1)[0].includes('シーン番号'));
+});
+
+test('分析: まだ何も入っていない話は、案内を出さずに始める', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const count = walk.alerts.length;
+  walk.analyze('第1話');
+  assert.strictEqual(walk.alerts.length, count);
+  assert.ok(walk.sent().length > 0);
+});
+
+test('中止: AI 分析の応答を待つ間に中止したら、書き込まず、続きも予約しない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.before = (endpoint) => {
+    if (endpoint === '/annotate') walk.run('clearAnnotateProgress()');
+  };
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent().length, 1);
+  assert.ok(walk.values(walk.rows(), 'SUBJECT').every((value) => value === ''));
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+});
+
+test('中止: AI 分析の応答が失敗でも、中止した進捗を復活させない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.before = (endpoint) => {
+    if (endpoint !== '/annotate') return null;
+    walk.run('clearAnnotateProgress()');
+    return 'だめ';
+  };
+  walk.analyze('第1話');
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+  assert.strictEqual(walk.triggers.length, 0);
+});
+
+['/extract-structure', '/detect'].forEach((target) => {
+  ['', 'だめ'].forEach((failure) => {
+    test('中止: コマ検出（' + target + '）の応答を待つ間に中止したら進まない' +
+      (failure ? '（応答が失敗）' : ''), () => {
+      const walk = walkContext();
+      walk.before = (endpoint) => {
+        if (endpoint !== target) return null;
+        walk.run('clearDetectProgress()');
+        return failure || null;
+      };
+      walk.detect('1巻,' + PDF_1);
+      assert.strictEqual(walk.calls.filter((call) => call.endpoint === target).length, 1);
+      assert.strictEqual(walk.rows().length, 0);
+      assert.strictEqual(walk.run('getDetectProgress()'), null);
+      assert.strictEqual(walk.triggers.length, 0);
+    });
+  });
+});
+
+test('描き足したコマ: 作品の列が埋まり、「データを整える」で消えずに読む順へ入る', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.draw(3, 'p003-zzzz');
+  const drawn = () => walk.rows().find((row) => row[walk.col.PANEL_ID - 1] === 'p003-zzzz');
+  assert.strictEqual(drawn()[walk.col.WORK - 1], WALK);
+
+  // 2回続けて整えても、挟まれた前後のコマを二重取込と取り違えない
+  walk.run('tidyData()');
+  walk.run('tidyData()');
+  assert.strictEqual(walk.rows().length, 25);
+  assert.strictEqual(walk.rows().indexOf(drawn()), 4);
+  assert.deepStrictEqual(walk.values(walk.rows(), 'KOMA'), range(1, 25));
+});
+
+test('描き足したコマ: 作品の列が空の古い行も、整えると同じ作品の読む順に入る', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.draw(3, 'p003-zzzz');
+  walk.rows().forEach((row) => {
+    if (row[walk.col.PANEL_ID - 1] === 'p003-zzzz') row[walk.col.WORK - 1] = '';
+  });
+  walk.run('tidyData()');
+  assert.strictEqual(walk.rows()[4][walk.col.PANEL_ID - 1], 'p003-zzzz');
+  assert.deepStrictEqual(walk.values(walk.rows(), 'KOMA'), range(1, 25));
+});
 
 let failed = 0;
 for (const { name, fn } of tests) {

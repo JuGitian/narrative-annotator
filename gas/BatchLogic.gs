@@ -134,3 +134,41 @@ function advanceToNextVolume(progress) {
   progress.lastError = '';
   return true;
 }
+
+/**
+ * 手元の進捗が、いま保存されている実行と同じものか判定する。
+ *
+ * API の応答を待つ間に、利用者が中止したり選び直したりすることがある。
+ * そのまま書き込むと、中止した処理が進捗を保存し直して復活する。
+ * 開始時刻を実行の目印にし、違っていれば何も書かずに終える。
+ *
+ * @param {?{startedAt: number}} saved 保存されている進捗（中止済みなら null）
+ * @param {{startedAt: number}} progress 手元の進捗
+ * @return {boolean} 続けてよければ true
+ */
+function isSameRun(saved, progress) {
+  return Boolean(saved) && saved.startedAt === progress.startedAt;
+}
+
+/**
+ * 同じ PDF が別の巻として取り込まれようとしていないかを調べる。
+ *
+ * 取り込み済みのページは巻数で見分けるため、巻数だけを変えると同じページが
+ * もう一度入り、行が重なる。
+ *
+ * @param {Array<{fileId: string, volume: string}>} queue これから取り込む指定
+ * @param {Array<{fileId: string, volume: string}>} imported 取り込み済みの巻
+ * @return {?{volume: string, other: string}} 見つかった組。無ければ null
+ */
+function findSamePdfInOtherVolume(queue, imported) {
+  for (var i = 0; i < queue.length; i++) {
+    var known = imported.concat(queue.slice(0, i));
+    for (var j = 0; j < known.length; j++) {
+      if (known[j].fileId === queue[i].fileId &&
+          String(known[j].volume) !== String(queue[i].volume)) {
+        return { volume: queue[i].volume, other: known[j].volume };
+      }
+    }
+  }
+  return null;
+}

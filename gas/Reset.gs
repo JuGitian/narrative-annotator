@@ -210,19 +210,28 @@ function revertManualBboxes() {
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet 対象シート
  * @param {number} width 読み取る列数
  * @param {function(Array):string} keyOf 行からキーを作る関数
+ * @param {function(Array):boolean=} isExempt 判定から外す行（重複とも、まとまりの
+ *     切れ目ともみなさない）
  * @return {number[]} 重複行の行番号（1始まり・昇順）
  * @private
  */
-function findDuplicateRows_(sheet, width, keyOf) {
+function findDuplicateRows_(sheet, width, keyOf, isExempt) {
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return [];
 
   var data = sheet.getRange(2, 1, lastRow - 1, width).getValues();
+  var targets = [];
+  data.forEach(function (row, index) {
+    if (isExempt && isExempt(row)) return;
+    targets.push({ key: keyOf(row), rowNumber: index + 2 });
+  });
   // 空行はキーを作らず、重複判定から外す
-  var keys = data.map(function (row) { return keyOf(row); });
-  return duplicateIndices(keys)
-    .filter(function (index) { return String(keys[index]).replace(/\u0000/g, '') !== ''; })
-    .map(function (index) { return index + 2; });
+  return duplicateIndices(targets.map(function (target) { return target.key; }))
+    .map(function (index) { return targets[index]; })
+    .filter(function (target) {
+      return String(target.key).replace(/\u0000/g, '') !== '';
+    })
+    .map(function (target) { return target.rowNumber; });
 }
 
 /**

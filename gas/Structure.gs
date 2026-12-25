@@ -242,6 +242,8 @@ function applyChapterTitlesToPanels_(chapters, work, volume) {
   var lastRow = sheet.getLastRow();
   var data = sheet.getRange(2, 1, lastRow - 1, PANELS_COLUMN_COUNT).getValues();
 
+  // 話が移ったシーンを見分けるため、付け替える前の題を控えておく
+  var previousTitles = data.map(function (row) { return row[PANELS_COL.TITLE - 1]; });
   var assigned = 0;
   var unassigned = 0;
   data.forEach(function (row) {
@@ -260,7 +262,7 @@ function applyChapterTitlesToPanels_(chapters, work, volume) {
 
   writeColumn_(sheet, data, PANELS_COL.TITLE);
   clearViewerCache();
-  renumberScenes();
+  renumberScenes(work, previousTitles);
   return { assigned: assigned, unassigned: unassigned };
 }
 
