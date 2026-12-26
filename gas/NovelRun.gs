@@ -1,7 +1,8 @@
 /**
- * 小説の取り込み・分析の「実行中」の印と、受け取ったのに書けなかった分析の応答。
+ * 小説の取り込み・分析の「実行中」の印と、受け取ったのに書けなかった分析の応答
+ * （応答の控えは漫画の分析でも使う）。
  *
- * どちらも、有料の API を同じ段落に 2 度呼ばないためのもの。
+ * どちらも、有料の API を同じ段落・ページに 2 度呼ばないためのもの。
  * - 実行中の印: 同じスプレッドシートで 2 つ同時に走らせない。「実行中の処理を中止」もこれで伝える
  * - 応答の控え: 応答を受け取った後にシートへの書き込みが失敗したら、Drive に置き、次の実行で使う
  */
@@ -89,26 +90,28 @@ function isNovelCancelRequested_() {
 /**
  * 書けなかった分析の応答を Drive に置く。置けなくても例外にしない（元の失敗を伝えるため）。
  * @param {string} workName 作品名
- * @param {Object} result /annotate-text の応答
+ * @param {{result: Object}} record result は /annotate-text か /annotate の応答。漫画は、どの実行の
+ *     どこまでの応答かも入れる（annotateRemainingPages_）
  * @private
  */
-function savePendingTextResult_(workName, result) {
+function savePendingResult_(workName, record) {
   try {
     var folder = DriveApp.getFolderById(ensureSourceFolder_(workName));
-    writeNovelJsonFile_(folder, NOVEL_PENDING_NAME, { result: result });
+    writeNovelJsonFile_(folder, NOVEL_PENDING_NAME, record);
   } catch (error) {
     console.warn('分析の応答を控えられませんでした: ' + error.message);
   }
 }
 
-/** 控えてある分析の応答を読む。無ければ null。 @private */
-function readPendingTextResult_(workName) {
+/** 控えてある分析の応答（savePendingResult_ の record）を読む。無ければ null。 @private */
+function readPendingResult_(workName) {
   var files = DriveApp.getFolderById(ensureSourceFolder_(workName)).getFilesByName(NOVEL_PENDING_NAME);
   if (!files.hasNext()) return null;
-  return JSON.parse(files.next().getBlob().getDataAsString()).result || null;
+  var record = JSON.parse(files.next().getBlob().getDataAsString());
+  return record.result ? record : null;
 }
 
 /** 控えを空にする。残すと、分析し直すときに古い応答を使ってしまう。 @private */
-function clearPendingTextResult_(workName) {
+function clearPendingResult_(workName) {
   writeNovelJsonFile_(DriveApp.getFolderById(ensureSourceFolder_(workName)), NOVEL_PENDING_NAME, {});
 }

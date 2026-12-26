@@ -223,6 +223,7 @@ function annotateRemainingPages_(progress, cost) {
 
   warmUpApi_();
 
+  var pendingChecked = false;
   while (Date.now() - startedAt < BATCH_DEADLINE_MS) {
     if (pages.length === 0) {
       cost.ended = true;
@@ -233,6 +234,20 @@ function annotateRemainingPages_(progress, cost) {
     var chunk = pages.slice(0, ANNOTATE_PAGES_PER_CALL);
 
     try {
+      if (!pendingChecked) {
+        // 前の実行で書けなかった応答があれば、API を呼ばずに書く
+        var pending = readPendingAnnotation_(progress);
+        if (!isSameRun(getAnnotateProgress(), progress)) return;
+        if (pending) {
+          characters = storeAnnotateResult_(progress, characters, pending.result);
+          advanceAnnotateProgress_(progress, pending);
+          saveAnnotateProgress_(progress);
+          clearPendingResult_(progress.work);
+          pages = remainingAnnotatePages(pages, progress);
+        }
+        pendingChecked = true;
+        continue;
+      }
       // 記録を読めないときは送らず、ほかの失敗と同じく再試行に回す
       if (!cost.meter) {
         cost.meter = openCostMeter_(
@@ -271,25 +286,19 @@ function annotateRemainingPages_(progress, cost) {
       });
 
       if (!isSameRun(getAnnotateProgress(), progress)) return;
-      // 分析者が _characters の「別名」に書いた呼び名は、本名にそろえてから書く
-      result = canonicalizeAnnotateResult_(result, 'panels', readCharacterAliases_(progress.work));
-      writeAnnotations(result.panels, progress.work);
-      // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
-      recordAiOutput_(progress.work, 'panels', progress.startedAt, result.model, result.panels);
-      // AI が読み取った人物名を名簿に残す。次のチャンクへ渡すことで
-      // 同じ人物の表記が揃い、人手で _characters を埋める必要が無くなる
-      characters = characters.concat(
-        appendCharacters_(characters, result.characters || [], progress.work)
-      );
-      progress.characterCount = characters.length;
+      var received = {
+        result: result, startedAt: progress.startedAt,
+        pageCount: chunk.length, lastPage: chunk[chunk.length - 1].page
+      };
+      try {
+        characters = storeAnnotateResult_(progress, characters, result);
+      } catch (error) {
+        savePendingResult_(progress.work, received);
+        // 再試行は次の実行なので、そこで控えから書く
+        throw error;
+      }
       pages = pages.slice(chunk.length);
-      progress.pageIndex += chunk.length;
-      progress.lastPage = chunk[chunk.length - 1].page;
-      progress.nextScene = result.next_scene;
-      progress.context = result.context;
-      progress.sceneCount += result.scene_count;
-      progress.failureCount = 0;
-      progress.lastError = '';
+      advanceAnnotateProgress_(progress, received);
       // 自動の再開の直後の1回も、実績に合わせて見積もる
       progress.costRatio = cost.meter.ratio();
       saveAnnotateProgress_(progress);
@@ -323,6 +332,63 @@ function annotateRemainingPages_(progress, cost) {
     annotateProgressMessage_(progress) + '\n約1分後に自動で再開します（PC を閉じても進みます）',
     'AI分析 一時停止中'
   );
+}
+
+/**
+ * 分析の応答を、コマのシート・名簿・AI の記録に書く。途中で失敗しても、もう一度呼べば書き終わる。
+ * @param {Object} progress 進捗
+ * @param {string[]} characters 今の名簿
+ * @param {Object} result /annotate の応答
+ * @return {string[]} 読み取った人物を足した名簿
+ * @private
+ */
+function storeAnnotateResult_(progress, characters, result) {
+  // 分析者が _characters の「別名」に書いた呼び名は、本名にそろえてから書く
+  result = canonicalizeAnnotateResult_(result, 'panels', readCharacterAliases_(progress.work));
+  writeAnnotations(result.panels, progress.work);
+  // AI が読み取った人物名を名簿に残す。次のチャンクへ渡すことで
+  // 同じ人物の表記が揃い、人手で _characters を埋める必要が無くなる
+  var known = characters.concat(
+    appendCharacters_(characters, result.characters || [], progress.work)
+  );
+  // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）。
+  // 失敗しても例外にならないので最後に書く（控えから書き直しても、記録が重ならない）
+  recordAiOutput_(progress.work, 'panels', progress.startedAt, result.model, result.panels);
+  progress.characterCount = known.length;
+  return known;
+}
+
+/**
+ * 書き終えた応答の分だけ、進捗を進める。
+ * @param {Object} progress 進捗（書き換える）
+ * @param {{result: Object, pageCount: number, lastPage: number}} received 応答と、送ったページ
+ * @private
+ */
+function advanceAnnotateProgress_(progress, received) {
+  progress.pageIndex += received.pageCount;
+  progress.lastPage = received.lastPage;
+  progress.nextScene = received.result.next_scene;
+  progress.context = received.result.context;
+  progress.sceneCount += received.result.scene_count;
+  progress.failureCount = 0;
+  progress.lastError = '';
+}
+
+/**
+ * 前の実行で書けなかった応答の控えを返す。
+ *
+ * 選び直して始めた別の分析の控えと、もう書き終えた控えは、シーン番号や位置が合わないので
+ * 使わずに消す。
+ * @param {Object} progress 進捗
+ * @return {?Object} 控え（savePendingResult_ の record）。無ければ null
+ * @private
+ */
+function readPendingAnnotation_(progress) {
+  var pending = readPendingResult_(progress.work);
+  if (!pending) return null;
+  if (isSameRun(pending, progress) && !(pending.lastPage <= progress.lastPage)) return pending;
+  clearPendingResult_(progress.work);
+  return null;
 }
 
 /**
@@ -386,7 +452,7 @@ function callAnnotateApi_(payload) {
  * アノテーション結果を panels シートへ書き戻す（1コマ = 1行）。
  *
  * 照合は panel_id で行う（行位置では識別しない。CLAUDE.md）。
- * 人間が既に入力した値は上書きしない。
+ * 人間が既に入力した値は上書きしない。応答を待つ間に消されたコマにも書かない。
  *
  * @param {Array<Object>} rows API が返したコマ単位の結果
  * @param {string} work 作品名
@@ -412,6 +478,7 @@ function writeAnnotations(rows, work) {
     if (entry.scene === null || entry.scene === undefined) return;
 
     var row = data[index];
+    if (row[PANELS_COL.DELETED - 1] === true) return;
     row[PANELS_COL.SCENE - 1] = entry.scene;
     // 人間が入力済みの値は AI で上書きしない
     if (String(row[PANELS_COL.SUBJECT - 1] || '') === '') {

@@ -439,10 +439,10 @@ function annotateNovelText_(work, volumes, taxonomy) {
   var outcome = { status: 'timeout', calls: 0, scenes: 0, restored: 0, unassigned: 0, yen: 0 };
   var meter = openCostMeter_(work, estimateTextChunkYen);
 
-  var pending = readPendingTextResult_(work.name);
+  var pending = readPendingResult_(work.name);
   if (pending) {
-    storeTextResult_(run, pending);
-    clearPendingTextResult_(work.name);
+    storeTextResult_(run, pending.result);
+    clearPendingResult_(work.name);
     outcome.restored = 1;
   }
 
@@ -503,7 +503,7 @@ function annotateNovelChunks_(run, volumes, vocabulary, meter, sent, outcome) {
     try {
       storeTextResult_(run, result);
     } catch (error) {
-      savePendingTextResult_(run.work.name, result);
+      savePendingResult_(run.work.name, { result: result });
       throw error;
     }
     outcome.calls += 1;

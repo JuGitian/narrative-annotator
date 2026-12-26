@@ -4749,6 +4749,8 @@ test('最初の 1 作品（漫画）: 取り込む → 直す → 分析 → 見
   const drain = walk.drain;
   walk.drain = () => { resumes += walk.triggers.length; drain(); };
   walk.analyze('第1話');
+  // 第2話の 2 回目の応答は、受け取った後にシートへ書けない。自動の再開で、控えた応答から書く
+  failOnCall(walk, 'writeAnnotations', 2);
   walk.analyze('第2話');
 
   assert.ok(resumes >= 2, 'どちらの話も時間切れをまたぐ');
@@ -4836,6 +4838,121 @@ test('漫画の分析: 止まっている間に、前のページへコマを描
   walk.drain();
 
   assert.deepStrictEqual(sentPages(walk), range(3, 5), '費用が二重にかからない');
+});
+
+/** 名前の関数を、times 回目の呼び出しだけ失敗させる（times が 0 なら毎回）。restore で元に戻す。 */
+function failOnCall(walk, name, times) {
+  walk.run(`__original = ${name}; __count = 0;
+    ${name} = function () {
+      __count += 1;
+      if (${times} === 0 || __count === ${times}) throw new Error('シートに書けません');
+      return __original.apply(null, arguments);
+    };`);
+  return { restore: () => walk.run(`${name} = __original;`) };
+}
+
+/** 第1話（p2〜p5）を 1 ページずつ・1 回 2 円で送る状態を作る。 */
+function pendingWalk() {
+  const walk = walkContext({ realDrive: true });
+  walk.detect('1巻,' + PDF_1);
+  walk.run('ANNOTATE_PAGES_PER_CALL = 1;');
+  walk.yen = 2;
+  const answer = walk.answers['/annotate'];
+  walk.answers['/annotate'] = (body) =>
+    Object.assign(answer(body), { characters: ['人物' + body.pages[0].page] });
+  return walk;
+}
+
+/** 控えの中身。まだ置いていなければ null。 */
+const pendingFile = (walk) => {
+  const file = Object.values(walk.context.__files).find((f) => f.name === '分析の書き込み待ち.json');
+  return file ? JSON.parse(file.content) : null;
+};
+
+test('漫画の分析: 応答を受け取った後の書き込みに失敗しても、次の実行は控えた応答を書き、同じページを送らない', () => {
+  // コマへの書き込み・名簿への追加のどちらで、どのページで失敗しても同じ
+  ['writeAnnotations', 'appendCharacters_'].forEach((name) => [1, 2, 4].forEach((times) => {
+    const walk = pendingWalk();
+    failOnCall(walk, name, times);
+    walk.analyze('第1話');
+
+    const where = name + ' の ' + times + ' 回目';
+    assert.strictEqual(walk.run('getAnnotateProgress()'), null, where + ': 終わりまで進む');
+    assert.deepStrictEqual(sentPages(walk), range(2, 5), where);
+    assert.strictEqual(costLedger(walk.context).total, 8, where + ': 費用は 1 ページに 1 回分');
+    const rows = walk.rows('1巻', '第1話');
+    assert.deepStrictEqual(walk.values(rows, 'SCENE'), [1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8], where);
+    assert.ok(walk.values(rows, 'SUBJECT').every((value) => value !== ''), where);
+    assert.deepStrictEqual(walk.context.__sheets['_characters_' + WALK].rows.map((row) => row[0]),
+      ['人物2', '人物3', '人物4', '人物5'], where);
+    const ids = aiLogs(walk.context, 'ai_panels_').flatMap((log) => log.records.map((record) => record.id));
+    assert.deepStrictEqual(ids, walk.values(rows, 'PANEL_ID'), where + ': AI の記録は 1 コマに 1 つ');
+    assert.deepStrictEqual(pendingFile(walk), {}, where + ': 使った控えは消す');
+  }));
+});
+
+test('漫画の分析: 書けないまま中断しても送るのは 1 度だけで、「はい」で続ければ控えた応答から書く', () => {
+  const walk = pendingWalk();
+  const failure = failOnCall(walk, 'writeAnnotations', 0);
+  walk.analyze('第1話');
+  assert.deepStrictEqual(sentPages(walk), [2], '再試行で送り直さない');
+  assert.strictEqual(walk.triggers.length, 0, '前提: 連続の失敗で中断している');
+
+  failure.restore();
+  walk.context.__alertAnswers.push('YES');
+  walk.run('runAnnotation()');
+  walk.drain();
+  assert.deepStrictEqual(sentPages(walk), range(2, 5));
+  assert.strictEqual(costLedger(walk.context).total, 8);
+});
+
+test('漫画の分析: 控えは、選び直して始めた別の分析では使わない', () => {
+  const walk = pendingWalk();
+  const failure = failOnCall(walk, 'writeAnnotations', 0);
+  walk.analyze('第1話');
+  assert.ok(pendingFile(walk).result, '前提: 控えがある');
+  failure.restore();
+
+  walk.context.__alertAnswers.length = 0;
+  walk.analyze('第2話', ['NO']);
+
+  assert.deepStrictEqual(sentPages(walk), [2, 6, 7, 8, 9]);
+  assert.ok(walk.values(walk.rows('1巻', '第1話'), 'SUBJECT').every((value) => value === ''), '第1話には書かない');
+  const rows = walk.rows('1巻', '第2話');
+  assertScenesInOrder(walk.values(rows, 'SCENE'), walk.values(rows, 'SYNOPSIS'), '第2話');
+  assert.deepStrictEqual(pendingFile(walk), {}, '使わない控えも消す');
+});
+
+test('漫画の分析: 控えた応答を書く前に人が消したコマには、書かない', () => {
+  const walk = pendingWalk();
+  const failure = failOnCall(walk, 'writeAnnotations', 0);
+  walk.analyze('第1話');
+  failure.restore();
+  walk.edit(2, (edits) => { edits[0].deleted = true; });
+
+  walk.context.__alertAnswers.push('YES');
+  walk.run('runAnnotation()');
+  walk.drain();
+
+  const [removed, ...rest] = walk.rows('1巻', '第1話');
+  assert.deepStrictEqual([removed[walk.col.SCENE - 1], removed[walk.col.SUBJECT - 1]], ['', '']);
+  assert.ok(walk.values(rest, 'SUBJECT').every((value) => value !== ''));
+  assert.deepStrictEqual(sentPages(walk), range(2, 5));
+});
+
+test('漫画の分析: 控えた応答を書いた後、控えを消せなくても、2 度は書かず、続きから進む', () => {
+  const walk = pendingWalk();
+  failOnCall(walk, 'writeAnnotations', 2);
+  walk.run(`__clears = 0; __write = writeNovelJsonFile_;
+    writeNovelJsonFile_ = function (folder, name, doc) {
+      if (name === '分析の書き込み待ち.json' && !doc.result && (__clears += 1) === 1) throw new Error('Drive に書けません');
+      return __write(folder, name, doc);
+    };`);
+  walk.analyze('第1話');
+  assert.deepStrictEqual(sentPages(walk), range(2, 5));
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+  assert.strictEqual(aiLogs(walk.context, 'ai_panels_')[0].records.length, 12);
+  assert.deepStrictEqual(pendingFile(walk), {});
 });
 
 /** 小説の 2 巻。どちらの巻にも同じ文（同じ paragraph_id）の段落がある。1 章に 4 段落。 */
