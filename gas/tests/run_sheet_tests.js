@@ -5401,6 +5401,33 @@ test('手順書の通し: 1〜5 を書いてあるとおりに押すと、小説
 });
 
 
+test('手順書の通し（画像、docs/TRY_ONE_BOOK.md の 3〜5）: 起こす前の見込み → 続けて分析 → 見込み → ビューワーまで進む', () => {
+  const context = novelContext({ files: [1, 2].map((n) => ({ id: 'img-' + n, name: 'p00' + n + '.png', content: '' })) });
+  context.__ingestFor = (payload) => ({
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1, method: 'transcription',
+    usage: { cost_usd: 0.002 },
+    chapters: [{ title: '', paragraphs: [{ paragraph_id: 'w-' + payload.drive_file_id, number: 1,
+      text: payload.filename + 'の本文。', kind: '地の文', rubies: [], break_before: false }] }]
+  });
+  const viewers = [];
+  vm.runInContext('openNovelViewer = function () { __viewers.push(1); };', Object.assign(context, { __viewers: viewers }));
+  // 手順 3 の見込みで「OK」→ 手順 4 の「続けて分析しますか」で「はい」→ 分析の見込みで「OK」→ 手順 5 で「はい」
+  context.__alertAnswers.push('OK', 'YES', 'OK', 'YES');
+
+  vm.runInContext('ingestNovel()', context);
+
+  const screens = context.__alerts;
+  assert.match(screens[0], /残り 2 ページを AI で文字に起こします/);
+  assert.match(screens[0], /費用の見込み 約 1 円（gemini-3\.5-flash-lite/);
+  assert.match(screens[1], /続けて AI で分析しますか/);
+  assert.match(screens[2], /費用の見込み/);
+  assert.ok(context.__calls.some((c) => c.url.endsWith('/annotate-text')), '分析まで進んだ');
+  assert.strictEqual(viewers.length, 1, 'ビューワーが開いた');
+  if (process.env.WALKTHROUGH) {
+    screens.forEach((text, index) => console.log('\n----- 画像の画面 ' + (index + 1) + ' -----\n' + text));
+  }
+});
+
 test('初めて使う人の目で: API の鍵が違うと、取り込みの失敗の文に API_KEY を直すことが出る', () => {
   const context = novelContext();
   context.UrlFetchApp = { fetch: () => ({ getResponseCode: () => 401, getContentText: () => '{"detail":"invalid key"}' }) };
