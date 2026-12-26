@@ -2520,6 +2520,48 @@ test('承認者の確認: 読むだけで、伝播の影響があれば次に押
   assert.ok(html.includes('伝播'), html);
 });
 
+function approverApiContext(code) {
+  const context = defaultContext();
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('API_URL', 'https://api.example/');" +
+    "PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');", context);
+  context.__fetched = [];
+  context.UrlFetchApp = {
+    fetch: (url, params) => {
+      context.__fetched.push({ url, payload: params && params.payload ? JSON.parse(params.payload) : null });
+      return { getResponseCode: () => code, getContentText: () => '{"detail":"x"}' };
+    }
+  };
+  return context;
+}
+
+test('承認者の確認: API の鍵を、AI を呼ばない要求（知らないモデル → 400）で確かめる', () => {
+  const context = approverApiContext(400);
+
+  vm.runInContext('checkForApprover()', context);
+
+  assert.strictEqual(context.__fetched.length, 1);
+  assert.match(context.__fetched[0].url, /^https:\/\/api\.example\/novel\/ingest$/);
+  assert.strictEqual(context.__fetched[0].payload.model, 'no-such-model', 'モデルの確かめで止まり、Drive も AI も呼ばない');
+  assert.ok(!context.__dialogs[0].html.includes('API_KEY'), context.__dialogs[0].html);
+});
+
+test('承認者の確認: API の鍵が違えば（401）、API_KEY を直すことを示す', () => {
+  const context = approverApiContext(401);
+
+  vm.runInContext('checkForApprover()', context);
+
+  assert.ok(context.__dialogs[0].html.includes('API_KEY'), context.__dialogs[0].html);
+});
+
+test('承認者の確認: API が例外で繋がらなくても、確認の画面は出る', () => {
+  const context = approverApiContext(400);
+  context.UrlFetchApp = { fetch: () => { throw new Error('DNS error'); } };
+
+  vm.runInContext('checkForApprover()', context);
+
+  assert.ok(context.__dialogs[0].html.includes('DNS error'), context.__dialogs[0].html);
+});
+
 test('承認者の確認: 移行の前でも止まらず、★ を押すように示す', () => {
   const context = preSplitContext([WORK]);
   const headers = vm.runInContext('PANELS_HEADERS', context);
@@ -5366,6 +5408,10 @@ test('手順書の通し: 1〜5 を書いてあるとおりに押すと、小説
   assert.match(done, /次に押すもの: works シートの .* の行に「著作者名」「出典URL」を書く（手順 2）/);
 
   // 2. 完了の画面の「次に押すもの」をして、承認者の確認で「ここで終わり」を見る
+  // （API の設定は済んでいるものとする。確認は鍵を、AI を呼ばない要求で確かめる）
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('API_URL', 'https://api.example');" +
+    "PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');", context);
+  context.UrlFetchApp = { fetch: () => ({ getResponseCode: () => 400, getContentText: () => '{}' }) };
   const worksCol = vm.runInContext('WORKS_COL', context);
   context.__sheets.works.rows.forEach((row) => {
     row[worksCol.AUTHOR - 1] = '著者';

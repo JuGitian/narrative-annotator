@@ -39,6 +39,14 @@ function approverCheckSteps(facts) {
       ' の行に「著作者名」「出典URL」を書く（手順 2）');
   }
 
+  // API に繋がり、鍵が通るか（AI を使う手順 3〜5 の前に分かるように）。調べていなければ出さない
+  var api = facts.api;
+  if (api) {
+    var apiItem = approverApiItem_(api);
+    items.push({ label: 'API', ok: apiItem.ok, detail: apiItem.detail });
+    if (!apiItem.ok) nexts.push(apiItem.next);
+  }
+
   var manga = works.filter(function (work) { return !isNovelWorkKind_(work.kind); });
   var multi = manga.filter(function (work) { return (work.analyzedLaterVolumes || []).length > 0; });
   manga.forEach(function (work) {
@@ -71,6 +79,28 @@ function approverCheckSteps(facts) {
     return { items: items, next: '確認はここで終わりです（手順 6〜12 は要りません）。次は手順書の 3〜5 です', done: true };
   }
   return { items: items, next: nexts[0], done: false, rest: nexts.slice(1) };
+}
+
+/**
+ * API の確かめの結果を、確認の 1 行と次の手順にする。
+ * @param {{status: string, detail: (string|undefined)}} api ok・unset・badkey・unreachable
+ * @return {{ok: boolean, detail: string, next: string}}
+ * @private
+ */
+function approverApiItem_(api) {
+  var where = '（拡張機能 → Apps Script → プロジェクトの設定 → スクリプト プロパティ）';
+  if (api.status === 'ok') return { ok: true, detail: '繋がり、鍵が通ります', next: '' };
+  if (api.status === 'unset') {
+    return { ok: false, detail: 'API_URL か API_KEY が設定されていません',
+      next: 'スクリプト プロパティに API_URL と API_KEY を書く' + where };
+  }
+  if (api.status === 'badkey') {
+    return { ok: false, detail: '鍵が通りません（401）',
+      next: 'スクリプト プロパティの API_KEY を、Cloud Run の API_KEY と同じ値に直す' + where };
+  }
+  return { ok: false, detail: '繋がりません' + (api.detail ? ': ' + api.detail : ''),
+    next: 'スクリプト プロパティの API_URL が Cloud Run の URL か確かめる' + where +
+      '。合っていれば、しばらく待ってもう一度この確認を押す' };
 }
 
 /** 種別の値が小説か（isNovelWork と同じ判定を、種別の文字列だけで行う）。 @private */

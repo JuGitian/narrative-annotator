@@ -2897,6 +2897,34 @@ test('承認者の確認: 伝播の影響があれば、版のコピーを作る
   assert.ok(result.items.some((item) => !item.ok && item.detail.includes('3')));
 });
 
+test('承認者の確認: API に繋がり鍵が通れば、API の行は ✓ で、次の手順は増えない', () => {
+  const result = context.approverCheckSteps(approverFacts({ api: { status: 'ok' } }));
+  assert.strictEqual(result.done, true);
+  assert.ok(result.items.some((item) => item.ok && item.label === 'API'));
+});
+
+test('承認者の確認: API の鍵が違えば、API_KEY を直すことを示す（AI を使う前に分かる）', () => {
+  const result = context.approverCheckSteps(approverFacts({ api: { status: 'badkey' } }));
+  assert.strictEqual(result.done, false);
+  assert.match(result.next, /API_KEY/);
+  assert.ok(result.items.some((item) => !item.ok && item.label === 'API'));
+});
+
+test('承認者の確認: API の設定が無い・繋がらなければ、それぞれの直し方を示す', () => {
+  assert.match(context.approverCheckSteps(approverFacts({ api: { status: 'unset' } })).next, /API_URL と API_KEY/);
+  const down = context.approverCheckSteps(approverFacts({ api: { status: 'unreachable', detail: '503' } }));
+  assert.match(down.next, /API_URL/);
+  assert.ok(down.items.some((item) => !item.ok && item.detail.includes('503')));
+});
+
+test('承認者の確認: 出典と API の両方が要るなら、手順書の順（出典が先）で示す', () => {
+  const facts = approverFacts({ api: { status: 'badkey' } });
+  facts.works[0].author = '';
+  const result = context.approverCheckSteps(facts);
+  assert.match(result.next, /works/);
+  assert.match(result.rest.join(' '), /API_KEY/);
+});
+
 test('承認者の確認: やることが複数あれば、手順書の順で最初のものを次に示す', () => {
   const facts = approverFacts();
   facts.works[0].author = '';

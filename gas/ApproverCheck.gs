@@ -34,7 +34,7 @@ function checkForApprover() {
  * @private
  */
 function approverFacts_() {
-  var facts = { legacyKinds: legacyKindsRemaining_(), works: [] };
+  var facts = { legacyKinds: legacyKindsRemaining_(), works: [], api: approverApiStatus_() };
   if (facts.legacyKinds.length === 0) {
     facts.works = readWorks().map(function (work) {
       var fact = { name: work.name, kind: work.kind, author: work.author, url: work.sourceUrl,
@@ -60,4 +60,34 @@ function approverFacts_() {
     });
   }
   return facts;
+}
+
+/**
+ * API に繋がり、鍵が通るかを、AI を呼ばない要求で確かめる。
+ *
+ * /novel/ingest に知らないモデルを送る。API はモデルを確かめてから Drive を読むので、
+ * 鍵が通れば 400 で止まり、Drive にも AI にも届かない。その日の呼び出しの上限も数えない。
+ * @return {{status: string, detail: (string|undefined)}} ok・unset・badkey・unreachable
+ * @private
+ */
+function approverApiStatus_() {
+  var props = PropertiesService.getScriptProperties();
+  var url = props.getProperty('API_URL');
+  var key = props.getProperty('API_KEY');
+  if (!url || !key) return { status: 'unset' };
+  try {
+    var response = UrlFetchApp.fetch(url.replace(/\/+$/, '') + '/novel/ingest', {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'X-Api-Key': key },
+      payload: JSON.stringify({ drive_file_id: 'approver-check', filename: 'check.png', model: 'no-such-model' }),
+      muteHttpExceptions: true
+    });
+    var code = response.getResponseCode();
+    if (code === 400) return { status: 'ok' };
+    if (code === 401) return { status: 'badkey' };  // 403 は鍵ではなく Cloud Run の公開設定（README の「公開設定の復旧」）
+    return { status: 'unreachable', detail: 'HTTP ' + code };
+  } catch (error) {
+    return { status: 'unreachable', detail: String(error && error.message || error) };
+  }
 }
