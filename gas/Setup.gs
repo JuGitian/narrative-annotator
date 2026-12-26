@@ -79,6 +79,22 @@ function setupSheets() {
   ensureWorksSheet_();
   resetWorkSuffixCache_();
 
+  // 移行が要るときは、先に控えを作る（承認者が手で「コピーを作成」しなくてよいように）。
+  // 作れなければ移行しない（戻せる形を残せないまま、旧いシートを消さないため）
+  var backup = null;
+  if (legacyKindsRemaining_().length > 0) {
+    try {
+      backup = backupBeforeMigration_(spreadsheet);
+    } catch (error) {
+      SpreadsheetApp.getUi().alert(
+        '移行前の控えを作れませんでした',
+        '移行はしていません。シートは何も変わっていません。\n\n理由: ' + error.message + '\n\n' +
+        'Google ドライブの空きを確かめてから、もう一度「★ 最初にこれを押す」を選んでください。',
+        SpreadsheetApp.getUi().ButtonSet.OK);
+      return;
+    }
+  }
+
   // 1枚にまとめていた panels / pages / chapters / _characters を
   // 作品ごとへ振り分ける。既に分かれていれば何も起きない
   var migration = migrateToPerWorkSheets_();
@@ -114,6 +130,8 @@ function setupSheets() {
     '共通のシートは works / _categories / _category_notes / _emotions / _meta です。\n' +
     (report ? '\n■ 移行\n' + report + '\n' : '') +
     '\n■ 確認\n' + describeMigrationCheck_() + '\n' +
+    (backup ? '\n■ 移行前の控え\n「' + backup.name + '」を作りました（同じフォルダ）。\n' + backup.url + '\n' : '') +
+    '\n■ ' + approverNextStepText_() + '\n' +
     '\n次の手順で進めます。\n' +
     '1. 「_categories」に物語構造カテゴリを貼り付ける\n' +
     '   （A列=領域 / B列=中カテゴリ / C列以降=小カテゴリ）\n' +
@@ -337,4 +355,27 @@ function setupCategoriesSheets_(spreadsheet) {
     emotions.setFrozenRows(1);
   }
 
+}
+
+/**
+ * 移行の前に、スプレッドシートの控えを同じフォルダに作る。
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} spreadsheet 移行するスプレッドシート
+ * @return {{name: string, url: string}} 作った控え
+ * @private
+ */
+function backupBeforeMigration_(spreadsheet) {
+  var name = spreadsheet.getName() + '（移行前の控え ' +
+    Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm') + '）';
+  var copy = DriveApp.getFileById(spreadsheet.getId()).makeCopy(name);
+  return { name: name, url: copy.getUrl() };
+}
+
+/**
+ * 「承認者の確認」の次に押すものを 1 行にする（セットアップの完了の画面に出す）。
+ * @return {string} 「次に押すもの: …」か「ここで終わり…」
+ * @private
+ */
+function approverNextStepText_() {
+  var result = approverCheckSteps(approverFacts_());
+  return result.done ? result.next : '次に押すもの: ' + result.next;
 }

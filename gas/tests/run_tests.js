@@ -3002,6 +3002,28 @@ test('漫画の費用: ページは送る順に、端数も落とさず分ける
   assert.deepStrictEqual(norm(context.annotatePageChunks([], 4)), []);
 });
 
+
+test('承認者の確認: 案内する手順の番号が手順書にあり、その手順に同じメニューの名前が書いてある', () => {
+  const doc = fs.readFileSync(path.join(__dirname, '..', '..', 'docs', 'APPROVER_TODO.md'), 'utf8');
+  const steps = {};
+  doc.split('\n').forEach((line) => {
+    const match = /^(\d+)\. (.*)$/.exec(line);
+    if (match) steps[match[1]] = match[2];
+  });
+  const logic = fs.readFileSync(path.join(__dirname, '..', 'ApproverCheckLogic.gs'), 'utf8');
+  const refs = [...logic.matchAll(/'([^']*)（手順 (\d+)）/g)];
+  assert.ok(refs.length >= 4, '手順の番号を読み取れている');
+  refs.forEach(([, text, number]) => {
+    assert.ok(steps[number], '手順 ' + number + ' が手順書にある');
+    // 案内の文に「」で書いたメニュー・シートの名前が、手順書のその手順にもある
+    const names = [...text.matchAll(/「([^」]+)」/g)].map((m) => m[1]);
+    names.forEach((name) => assert.ok(steps[number].includes(name),
+      '手順 ' + number + ' に「' + name + '」がある（' + steps[number] + '）'));
+  });
+  const range = /手順 (\d+)〜(\d+) は要りません/.exec(logic);
+  assert.ok(range && steps[range[1]] && steps[range[2]], '「要りません」の範囲が手順書にある');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

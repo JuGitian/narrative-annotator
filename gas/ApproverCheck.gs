@@ -7,6 +7,33 @@
 
 /** 読むだけの確認をまとめて行い、結果を画面に出す。 */
 function checkForApprover() {
+  var result = approverCheckSteps(approverFacts_());
+  var html =
+    '<div style="font-family: sans-serif; font-size: 13px">' +
+    '<p>シートの値は変えていません。</p>' +
+    '<p style="font-size: 14px"><b>' + (result.done ? '' : '次に押すもの: ') + escapeHtml_(result.next) + '</b></p>' +
+    ((result.rest || []).length > 0
+      ? '<p>そのあと: <br>' + result.rest.map(escapeHtml_).join('<br>') + '</p>' : '') +
+    '<table style="border-collapse: collapse">' +
+    result.items.map(function (item) {
+      return '<tr><td style="padding: 2px 8px">' + (item.ok ? '✓' : '✗') + '</td>' +
+        '<td style="padding: 2px 8px">' + escapeHtml_(item.label) + '</td>' +
+        '<td style="padding: 2px 8px">' + escapeHtml_(item.detail) + '</td></tr>';
+    }).join('') +
+    '</table>' +
+    '<p>手順は docs/APPROVER_TODO.md にあります。</p></div>';
+  SpreadsheetApp.getUi().showModalDialog(
+    HtmlService.createHtmlOutput(html).setWidth(720).setHeight(480),
+    '承認者の確認（読むだけ）'
+  );
+}
+
+/**
+ * 「承認者の確認」で調べる事実（移行の有無・出典・複数巻・伝播の影響）を集める。シートの値は変えない。
+ * @return {Object} approverCheckSteps に渡す事実
+ * @private
+ */
+function approverFacts_() {
   var facts = { legacyKinds: legacyKindsRemaining_(), works: [] };
   if (facts.legacyKinds.length === 0) {
     facts.works = readWorks().map(function (work) {
@@ -32,24 +59,5 @@ function checkForApprover() {
       return fact;
     });
   }
-
-  var result = approverCheckSteps(facts);
-  var html =
-    '<div style="font-family: sans-serif; font-size: 13px">' +
-    '<p>シートの値は変えていません。</p>' +
-    '<p style="font-size: 14px"><b>' + (result.done ? '' : '次に押すもの: ') + escapeHtml_(result.next) + '</b></p>' +
-    ((result.rest || []).length > 0
-      ? '<p>そのあと: <br>' + result.rest.map(escapeHtml_).join('<br>') + '</p>' : '') +
-    '<table style="border-collapse: collapse">' +
-    result.items.map(function (item) {
-      return '<tr><td style="padding: 2px 8px">' + (item.ok ? '✓' : '✗') + '</td>' +
-        '<td style="padding: 2px 8px">' + escapeHtml_(item.label) + '</td>' +
-        '<td style="padding: 2px 8px">' + escapeHtml_(item.detail) + '</td></tr>';
-    }).join('') +
-    '</table>' +
-    '<p>手順は docs/APPROVER_TODO.md にあります。</p></div>';
-  SpreadsheetApp.getUi().showModalDialog(
-    HtmlService.createHtmlOutput(html).setWidth(720).setHeight(480),
-    '承認者の確認（読むだけ）'
-  );
+  return facts;
 }

@@ -18,7 +18,7 @@ function approverCheckSteps(facts) {
   if ((facts.legacyKinds || []).length > 0) {
     return {
       items: [{ label: '移行', ok: false, detail: '旧い形式のシートが残っています: ' + facts.legacyKinds.join(', ') }],
-      next: 'メニュー「コマ注釈」の一番上の「★ 最初にこれを押す（移行・1回だけ）」（手順 3）。' +
+      next: 'メニュー「コマ注釈」の一番上の「★ 最初にこれを押す（移行・1回だけ）」（手順 1）。' +
         '済んだら、もう一度この確認を押してください',
       done: false
     };
@@ -36,7 +36,7 @@ function approverCheckSteps(facts) {
   });
   if (noCredit.length > 0) {
     nexts.push('works シートの ' + noCredit.map(function (w) { return w.name; }).join('・') +
-      ' の行に「著作者名」「出典URL」を書く（手順 6）');
+      ' の行に「著作者名」「出典URL」を書く（手順 2）');
   }
 
   var manga = works.filter(function (work) { return !isNovelWorkKind_(work.kind); });
@@ -52,7 +52,7 @@ function approverCheckSteps(facts) {
   if (multi.length > 0) {
     nexts.push('「コマ注釈」→「ビューワーを開く」で ' + multi.map(function (w) {
       return w.name + ' の ' + w.analyzedLaterVolumes.join('・');
-    }).join('、') + ' を数ページ開き、画像とあらすじが合うかを見る。合わなければ巻の名前を PMO に知らせる（手順 8）');
+    }).join('、') + ' を数ページ開き、画像とあらすじが合うかを見る。合わなければ巻の名前を PMO に知らせる（手順 6）');
   }
 
   var damaged = manga.filter(function (work) { return work.damage && work.damage.total > 0; });
@@ -63,12 +63,12 @@ function approverCheckSteps(facts) {
         : '怪しいシーン ' + damage.total + '（確度高 ' + damage.sure + '）' });
   });
   if (damaged.length > 0) {
-    nexts.push('「ファイル」→「変更履歴」→「変更履歴を表示」で、最初に伝播を実行する前の版のコピーを作る（手順 9）。' +
+    nexts.push('「ファイル」→「変更履歴」→「変更履歴を表示」で、最初に伝播を実行する前の版のコピーを作る（手順 7）。' +
       '怪しいシーンの一覧は「伝播の影響を調べる（読むだけ）」で出ます');
   }
 
   if (nexts.length === 0) {
-    return { items: items, next: 'ここで終わりです（手順 8〜14 は要りません）', done: true };
+    return { items: items, next: 'ここで終わりです（手順 6〜12 は要りません）', done: true };
   }
   return { items: items, next: nexts[0], done: false, rest: nexts.slice(1) };
 }

@@ -16,6 +16,9 @@ var NOVEL_JSON_SUFFIX = '.paragraphs.json';
 
 // 取り込みを続ける時間。PDF・画像は1回 20 秒前後かかる
 var NOVEL_INGEST_DEADLINE_MS = 4.5 * 60 * 1000;
+// 取り込みがこれより短く終わったときだけ、続けて分析するかを聞く。1 回の実行は 6 分までで、
+// 分析の時間の上限は取り込みを始めた時から数えるので、長い取り込みの後では分析がほとんど進まない
+var NOVEL_CHAIN_MAX_MS = 60 * 1000;
 
 // 取り込みの途中の記録（作品・巻・呼び出しの単位・済んだ数）
 var NOVEL_INGEST_PROGRESS_KEY = 'NOVEL_INGEST_PROGRESS';
@@ -77,6 +80,7 @@ function addNovelWork() {
  */
 function ingestNovel() {
   if (stopIfNotMigrated_()) return;
+  var enteredAt = Date.now();
   var ui = SpreadsheetApp.getUi();
   var work = activeNovelWork_();
   if (!work || stopIfNovelRunning_()) return;
@@ -116,7 +120,15 @@ function ingestNovel() {
   } finally {
     endNovelRun_();
   }
-  ui.alert(message.title, message.body, ui.ButtonSet.OK);
+  if (!message.finished || Date.now() - enteredAt >= NOVEL_CHAIN_MAX_MS) {
+    ui.alert(message.title, message.body + (message.next || ''), ui.ButtonSet.OK);
+    return;
+  }
+  // 承認者・分析者が次のメニューを覚えなくてよいように、続けて分析するかを聞く
+  var answer = ui.alert(message.title,
+    message.body + '\n続けて AI で分析しますか？（始める前に費用の見込みを出します）',
+    ui.ButtonSet.YES_NO);
+  if (answer === ui.Button.YES) annotateNovelFrom_(enteredAt);
 }
 
 /**
@@ -185,8 +197,9 @@ function ingestNovelUnits_(folder, work, progress) {
       // 文字の層のある PDF は、API が AI を使わずに読む（method: 'text_layer'）
       (!(part.method ? part.method === 'transcription' : transcribes) ? '' :
         '\n文字起こしの結果です。ルビの読みは誤りが多いので、分析には本文だけを使います。\n') +
-      (doc.colophon ? '\n底本などの記載:\n' + String(doc.colophon).slice(0, 200) + '\n' : '') +
-      '\n次にメニュー「小説」→「AIで物語構造を分析（小説）」を選んでください。'
+      (doc.colophon ? '\n底本などの記載:\n' + String(doc.colophon).slice(0, 200) + '\n' : ''),
+    next: '\n次にメニュー「小説」→「AIで物語構造を分析（小説）」を選んでください。',
+    finished: true
   };
 }
 
@@ -362,6 +375,16 @@ function clearNovelIngestProgress_() {
  */
 function runTextAnnotation() {
   if (stopIfNotMigrated_()) return;
+  annotateNovelFrom_(Date.now());
+}
+
+/**
+ * 小説の分析の本体。
+ * @param {number} deadlineFrom 時間の上限を数え始める時。取り込みから続けたときは、取り込みを
+ *     始めた時（1 回の実行は 6 分までなので）
+ * @private
+ */
+function annotateNovelFrom_(deadlineFrom) {
   var ui = SpreadsheetApp.getUi();
   var work = activeNovelWork_();
   if (!work || stopIfNovelRunning_()) return;
@@ -391,7 +414,7 @@ function runTextAnnotation() {
   if (!beginNovelRun_('分析')) return;
   var outcome;
   try {
-    outcome = annotateNovelText_(work, volumes, taxonomy);
+    outcome = annotateNovelText_(work, volumes, taxonomy, deadlineFrom);
   } finally {
     endNovelRun_();
   }
@@ -400,7 +423,7 @@ function runTextAnnotation() {
     ui.alert('分析の済んでいない段落はありません。');
     return;
   }
-  ui.alert(
+  var answer = ui.alert(
     {
       finished: '分析しました', cancelled: '中止しました', timeout: '時間切れで一時停止しました',
       limit: '費用の上限に達するので、次の章を送らずに止まりました'
@@ -412,10 +435,11 @@ function runTextAnnotation() {
       ? 'シーンの付かなかった段落 ' + outcome.unassigned + '（もう一度選ぶと、その段落だけを送り直します）\n'
       : '') + '\n' +
     (outcome.status === 'finished'
-      ? 'シーン・カテゴリ・感情・話者を、段落のシートに書きました。'
+      ? 'シーン・カテゴリ・感情・話者を、段落のシートに書きました。\n\n段落のビューワーを開きますか？（結果を読みながら直せます）'
       : '続きは、もう一度「AIで物語構造を分析（小説）」を選ぶと進みます。'),
-    ui.ButtonSet.OK
+    outcome.status === 'finished' ? ui.ButtonSet.YES_NO : ui.ButtonSet.OK
   );
+  if (outcome.status === 'finished' && answer === ui.Button.YES) openNovelViewer();
 }
 
 /**
@@ -423,15 +447,18 @@ function runTextAnnotation() {
  * @param {Object} work works の1件
  * @param {Array<Object>} volumes readNovelVolumes_ の結果
  * @param {Object} taxonomy カテゴリの体系
+ * @param {number=} deadlineFrom 時間の上限を数え始める時。無ければ今
  * @return {{status: string, calls: number, scenes: number, restored: number,
  *     unassigned: number, yen: number}} status は finished / cancelled / timeout / limit。
  *     restored は控えから書いた応答の数、unassigned は AI がシーンを付けなかった段落の数
  * @private
  */
-function annotateNovelText_(work, volumes, taxonomy) {
+function annotateNovelText_(work, volumes, taxonomy, deadlineFrom) {
   var sheet = paragraphsSheetFor_(work.name);
   var run = {
     work: work, sheet: sheet, startedAt: Date.now(),
+    // 時間の上限を数え始める時（取り込みから続けたときは、取り込みを始めた時）
+    deadlineFrom: deadlineFrom || Date.now(),
     // 実行中の印を付けた後に読む（前に読むと、ほかの実行が済ませた章を送り直す）
     rows: readParagraphRows_(sheet), characters: readCharacters_(work.name)
   };
@@ -477,7 +504,7 @@ function annotateNovelChunks_(run, volumes, vocabulary, meter, sent, outcome) {
     if (!chunk) { outcome.status = 'finished'; break; }
     if (isNovelCancelRequested_()) { outcome.status = 'cancelled'; break; }
     if (meter.exceeds(chunk)) { outcome.status = 'limit'; break; }
-    if (Date.now() - run.startedAt >= TEXT_ANNOTATE_DEADLINE_MS) break;
+    if (Date.now() - run.deadlineFrom >= TEXT_ANNOTATE_DEADLINE_MS) break;
 
     var payload = {
       taxonomy: vocabulary.taxonomy,

@@ -236,6 +236,7 @@ function makeContext(shape) {
       getActiveSpreadsheet: () => ({
         getSheetByName: (name) => sheets[name] || null,
         getName: () => 'NarrativeAnnotator',
+        getId: () => 'spreadsheet-1',
         getSheets: () => Object.keys(sheets).map((name) => sheets[name]),
         // 種類ごとに列数が違うので、名前から決める
         insertSheet: (name) => (sheets[name] = makeSheet(name, widthForName(name), [])),
@@ -287,7 +288,7 @@ function makeContext(shape) {
           return builder;
         },
         showModalDialog: (output, title) => { dialogs.push({ title, html: output.getContent() }); },
-        ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL', YES_NO_CANCEL: 'YES_NO_CANCEL' },
+        ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL', YES_NO: 'YES_NO', YES_NO_CANCEL: 'YES_NO_CANCEL' },
         Button: { OK: 'OK', CANCEL: 'CANCEL', YES: 'YES', NO: 'NO' }
       })
     },
@@ -5101,6 +5102,134 @@ test('小説の分析: 章の途中の段落だけを送り直しても、後ろ
   // 同じ番号だと、伝播で別のシーンの値に上書きされる
   vm.runInContext('propagateSceneValues()', context);
   assert.deepStrictEqual([ta, tb, tc, td].map((row) => row[col.SYNOPSIS - 1]), ['前', 'S2のあらすじ', '後', '次の章']);
+});
+
+
+// ---- 承認者の手順を減らす（12/26）----
+
+/** DriveApp.getFileById に makeCopy を足し、作った控えを記録する。 */
+function recordCopies(context) {
+  const copies = [];
+  const original = context.DriveApp.getFileById;
+  context.DriveApp.getFileById = (id) => Object.assign({}, original(id), {
+    makeCopy: (name) => {
+      copies.push({ id, name });
+      return { getUrl: () => 'https://docs.google.com/spreadsheets/d/copy-1/edit' };
+    }
+  });
+  return copies;
+}
+
+test('手順を減らす: 移行が要るときは、移行の前にスプレッドシートの控えを自動で作る', () => {
+  const context = contextWithLegacyPanels();
+  const copies = recordCopies(context);
+
+  vm.runInContext('setupSheets()', context);
+
+  assert.strictEqual(copies.length, 1, '控えを 1 つ作る');
+  assert.strictEqual(copies[0].id, 'spreadsheet-1');
+  assert.match(copies[0].name, /移行前の控え/);
+  const done = context.__alerts[context.__alerts.length - 1];
+  assert.match(done, /移行前の控え/, '完了の画面で控えを作ったことを知らせる');
+});
+
+test('手順を減らす: 移行が要らないときは、控えを作らない', () => {
+  const context = defaultContext();
+  const copies = recordCopies(context);
+
+  vm.runInContext('setupSheets()', context);
+
+  assert.strictEqual(copies.length, 0);
+});
+
+test('手順を減らす: 控えを作れなければ、移行せずに止める', () => {
+  const context = contextWithLegacyPanels();
+  const original = context.DriveApp.getFileById;
+  context.DriveApp.getFileById = (id) => Object.assign({}, original(id), {
+    makeCopy: () => { throw new Error('容量が足りません'); }
+  });
+
+  vm.runInContext('setupSheets()', context);
+
+  assert.ok(context.__sheets.panels, '旧い panels は残る（移行していない）');
+  assert.match(context.__alerts[context.__alerts.length - 1], /控え/);
+});
+
+test('手順を減らす: セットアップの完了の画面に、承認者の確認の「次に押すもの」を出す', () => {
+  const context = contextWithLegacyPanels();
+  recordCopies(context);
+
+  vm.runInContext('setupSheets()', context);
+
+  const done = context.__alerts[context.__alerts.length - 1];
+  assert.match(done, /次に押すもの|ここで終わり/);
+});
+
+test('手順を減らす: 小説を取り込み終えたら、続けて分析するかを聞き、「はい」で分析する', () => {
+  const context = novelContext();
+  // 取り込みの完了（はい）→ 費用の見込み（OK）→ 分析の完了（いいえ）
+  context.__alertAnswers.push('YES', 'OK', 'NO');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(context.__alerts.some((a) => /続けて AI で分析しますか/.test(a)));
+  assert.ok(context.__calls.some((c) => c.url.endsWith('/annotate-text')), '分析を送った');
+  assert.ok(context.__alerts.some((a) => a.includes('分析しました')));
+});
+
+test('手順を減らす: 続けて分析するかに「いいえ」なら、分析しない', () => {
+  const context = novelContext();
+  context.__alertAnswers.push('NO');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(context.__alerts.some((a) => /続けて AI で分析しますか/.test(a)));
+  assert.ok(!context.__calls.some((c) => c.url.endsWith('/annotate-text')));
+});
+
+test('手順を減らす: 取り込みに時間がかかったときは、続けて分析せず、メニューを案内する', () => {
+  const context = novelContext();
+  vm.runInContext('NOVEL_CHAIN_MAX_MS = -1;', context);
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(!context.__alerts.some((a) => /続けて AI で分析しますか/.test(a)));
+  assert.match(context.__alerts[context.__alerts.length - 1], /AIで物語構造を分析（小説）/);
+});
+
+test('手順を減らす: 続けて分析するときの時間の上限は、取り込みを始めた時から数える', () => {
+  const context = novelContext();
+  // 分析の上限を 0 にすると、取り込みから数えても分析から数えても 1 回も送らない。
+  // 取り込みから数えることは、上限を取り込みの時間より短くして確かめる
+  let now = 1000000;
+  vm.runInContext('Date.now = function () { return __now(); };', Object.assign(context, { __now: () => now }));
+  const ingestNow = context.UrlFetchApp.fetch;
+  context.UrlFetchApp.fetch = (url, options) => {
+    // 取り込みの API に 2 分かかったことにする
+    if (String(url).endsWith('/novel/ingest')) now += 2 * 60 * 1000;
+    return ingestNow(url, options);
+  };
+  vm.runInContext('NOVEL_CHAIN_MAX_MS = 10 * 60 * 1000; TEXT_ANNOTATE_DEADLINE_MS = 60 * 1000;', context);
+  context.__alertAnswers.push('YES', 'OK', 'NO');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(!context.__calls.some((c) => c.url.endsWith('/annotate-text')),
+    '取り込みに 2 分かかったので、上限 1 分の分析は 1 回も送らない');
+  assert.ok(context.__alerts.some((a) => a.includes('時間切れで一時停止しました')));
+});
+
+test('手順を減らす: 小説の分析を終えたら、段落のビューワーを開くかを聞き、「はい」で開く', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const viewers = [];
+  vm.runInContext('openNovelViewer = function () { __viewers.push(1); };', Object.assign(context, { __viewers: viewers }));
+  context.__alertAnswers.push('OK', 'YES');
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.ok(context.__alerts.some((a) => /段落のビューワーを開きますか/.test(a)));
+  assert.strictEqual(viewers.length, 1);
 });
 
 let failed = 0;
