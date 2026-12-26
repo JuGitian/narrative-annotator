@@ -392,6 +392,9 @@ API_KEY="$(openssl rand -hex 32)" ./scripts/deploy_cloud_run.sh   # 新規作成
   新しいキーを渡すと GAS の Script Properties のキーと食い違い、全ての呼び出しが 401 になります。
   キーを替えるときだけ指定し、同じ値を GAS の Script Properties にも設定します。新規作成ではキーが必須です
 
+- デプロイの後は `API_URL=... API_KEY=... bash scripts/smoke_prod.sh` で確かめます。
+  動いているか・鍵の違う呼び出しを断るか・正しい鍵が通るか・既定と候補のモデルを選べるかを見ます。
+  AI を呼ぶ前に止まる要求だけを送るので、費用は 0 円で、その日の呼び出しの上限も使いません
 - `PROJECT_ID` が無ければエラーで止まります。環境変数で渡すこともでき、その場合は
   `scripts/.deploy.env` より優先されます
 - 実行すると、宛先（プロジェクト / リージョン / アカウント）を表示して `y/N` を聞きます。
