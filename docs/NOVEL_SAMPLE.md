@@ -79,3 +79,18 @@
   - 1 回ずつの分析なので、実行ごとの揺れの大きさ
   - 長い作品（10 万字以上）での区切りの安定
   - 分析者の「カテゴリの判断の目安」（`_category_notes`）の効き目（第 1 話のやり直しで確かめる予定・承認待ち）
+
+## 承認者向けの読むだけの見本を作り直す（AI を呼ばない）
+
+保存済みの分析結果（`out/` の JSON）と青空文庫の TXT から、本文とシーンの分類を並べた HTML を作る。
+
+```bash
+python -m api.eval.sample_doc --txt data/novel/melos/hashire_merosu.txt \
+  --result out/text-compare/melos/gemini-3.5-flash-lite.json \
+  --model gemini-3.5-flash-lite --analyzed-on 12/25 --out out/lab-sample/melos-sample.html
+```
+
+- 本文の段落と結果の段落が 1 対 1 に揃わないとき（別の版の TXT など）は、作らずに止まる
+- 分類の名前は研究室の定義の語なので、出力は `out/`（git の外）に置き、公開しない。Drive に上げるときは、
+  持ち主だけが見られるままにし、読み取り専用にする
+- 青空文庫の末尾の情報（底本・入力・校正）をそのまま載せ、加工したことを書く（取り扱い規準の希望と期待に沿う）
