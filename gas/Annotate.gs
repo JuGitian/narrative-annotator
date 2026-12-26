@@ -233,6 +233,8 @@ function processAnnotationBatch_() {
       });
 
       if (!isSameRun(getAnnotateProgress(), progress)) return;
+      // 分析者が _characters の「別名」に書いた呼び名は、本名にそろえてから書く
+      result = canonicalizeAnnotateResult_(result, 'panels', readCharacterAliases_(progress.work));
       writeAnnotations(result.panels, progress.work);
       // 分析者が直す前の AI の値を残す（後で AI と人の値を比べるため。AiLog.gs）
       recordAiOutput_(progress.work, 'panels', progress.startedAt, result.model, result.panels);
@@ -616,6 +618,37 @@ function readCharacters_(work) {
   return sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues()
     .map(function (row) { return String(row[0] || '').trim(); })
     .filter(function (name) { return name !== ''; });
+}
+
+/**
+ * _characters シートの「別名」列から、別名 → 名前の表を作る（CharacterLogic.gs）。
+ * @param {string} work 作品名
+ * @return {Object<string, string>} 別名 → 名前。シートが無ければ空
+ * @private
+ */
+function readCharacterAliases_(work) {
+  var sheet = existingWorkSheet_('_characters', work);
+  if (!sheet || sheet.getLastRow() < 2) return {};
+  return characterAliasMap(sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues());
+}
+
+/**
+ * 分析の応答の人物名を、別名の表で本名にそろえる。応答そのものは変えない。
+ * @param {Object} result /annotate・/annotate-text の応答
+ * @param {string} key 結果の一覧の項目（'panels' か 'paragraphs'）
+ * @param {Object<string, string>} aliases 別名 → 名前
+ * @return {Object} そろえた応答
+ * @private
+ */
+function canonicalizeAnnotateResult_(result, key, aliases) {
+  if (!result || Object.keys(aliases).length === 0) return result;
+  var copy = {};
+  Object.keys(result).forEach(function (name) { copy[name] = result[name]; });
+  copy[key] = (result[key] || []).map(function (entry) {
+    return canonicalizeAnnotationEntry(entry, aliases);
+  });
+  copy.characters = canonicalCharacterNames(result.characters || [], aliases);
+  return copy;
 }
 
 /**

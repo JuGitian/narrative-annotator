@@ -534,6 +534,8 @@ function callAnnotateTextApi_(chunk, meter, payload) {
  * @private
  */
 function storeTextResult_(run, result) {
+  // 分析者が _characters の「別名」に書いた呼び名は、本名にそろえてから書く
+  result = canonicalizeAnnotateResult_(result, 'paragraphs', readCharacterAliases_(run.work.name));
   var state = paragraphState_(run.rows);
   var results = (result.paragraphs || []).filter(function (entry) {
     var current = state[entry.paragraph_id];

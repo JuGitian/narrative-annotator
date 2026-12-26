@@ -2829,6 +2829,77 @@ test('承認者の確認: やることが複数あれば、手順書の順で最
   assert.match(result.next, /works/);
 });
 
+// ---- 登場人物の別名（_characters の「別名」列） ----
+
+test('別名: 名前ごとの別名を「、」「,」「/」で分けて、別名 → 名前の表にする', () => {
+  const map = norm(context.characterAliasMap([
+    ['巳之助', 'おじいさん、 巳之助少年'],
+    ['区長', '村長,區長 / 長'],
+    ['ランプ屋', ''],
+    ['', '名前の無い別名']
+  ]));
+  assert.deepStrictEqual(map, {
+    'おじいさん': '巳之助', '巳之助少年': '巳之助',
+    '村長': '区長', '區長': '区長', '長': '区長'
+  });
+});
+
+test('別名: ほかの人の名前と同じ別名・2 人が同じ別名・自分の名前は使わない', () => {
+  const map = norm(context.characterAliasMap([
+    ['巳之助', 'おじいさん、ランプ屋、巳之助'],
+    ['ランプ屋', ''],
+    ['区長', 'おじいさん']
+  ]));
+  assert.deepStrictEqual(map, {});
+});
+
+test('別名: AI の値の人物名を本名にそろえ、同じ人の重なりは 1 つにする', () => {
+  const map = context.characterAliasMap([['巳之助', 'おじいさん、巳之助少年']]);
+  const entry = {
+    paragraph_id: 'p1', scene: 3, summary: 'おじいさんが昔を話す',
+    subject: 'おじいさん', object: '巳之助少年',
+    scene_characters: 'おじいさん,巳之助,東一君', paragraph_characters: '巳之助少年',
+    scene_emotions: 'おじいさん&巳之助:懐かしむ:ランプ,東一君:驚く:おじいさん',
+    paragraph_emotions: '巳之助少年:喜ぶ', speaker: 'おじいさん', viewpoint: '語り手'
+  };
+  const result = norm(context.canonicalizeAnnotationEntry(entry, map));
+  assert.strictEqual(result.subject, '巳之助');
+  assert.strictEqual(result.object, '巳之助');
+  assert.strictEqual(result.scene_characters, '巳之助,東一君');
+  assert.strictEqual(result.paragraph_characters, '巳之助');
+  assert.strictEqual(result.scene_emotions, '巳之助:懐かしむ:ランプ,東一君:驚く:巳之助');
+  assert.strictEqual(result.paragraph_emotions, '巳之助:喜ぶ');
+  assert.strictEqual(result.speaker, '巳之助');
+  assert.strictEqual(result.viewpoint, '語り手');
+  // 人物名でない項目と、元の値は変えない
+  assert.strictEqual(result.summary, 'おじいさんが昔を話す');
+  assert.strictEqual(result.scene, 3);
+  assert.strictEqual(entry.subject, 'おじいさん');
+});
+
+test('別名: 名前の一部だけが別名と同じでも変えない（「おじいさんの孫」は別の人）', () => {
+  const map = context.characterAliasMap([['巳之助', 'おじいさん']]);
+  const result = norm(context.canonicalizeAnnotationEntry({
+    subject: 'おじいさんの孫', scene_characters: 'おじいさんの孫', scene_emotions: 'おじいさんの孫:喜ぶ'
+  }, map));
+  assert.strictEqual(result.subject, 'おじいさんの孫');
+  assert.strictEqual(result.scene_characters, 'おじいさんの孫');
+  assert.strictEqual(result.scene_emotions, 'おじいさんの孫:喜ぶ');
+});
+
+test('別名: 別名が無ければ、AI の値をそのまま返す', () => {
+  const entry = { subject: 'メロス', scene_characters: 'メロス,王' };
+  assert.deepStrictEqual(norm(context.canonicalizeAnnotationEntry(entry, {})), entry);
+});
+
+test('別名: AI が読み取った人物の一覧も本名にそろえる（名簿に別名を足さない）', () => {
+  const map = context.characterAliasMap([['巳之助', 'おじいさん']]);
+  assert.deepStrictEqual(
+    norm(context.canonicalCharacterNames(['おじいさん', '巳之助', '区長', '区長'], map)),
+    ['巳之助', '区長']
+  );
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

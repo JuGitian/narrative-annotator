@@ -2006,6 +2006,61 @@ test('漫画の AI 分析: 作品のモデルを /annotate に送る', () => {
   assert.strictEqual(context.__sent[0].model, 'gemini-3.8-flash');
 });
 
+// 登場人物の別名: 分析者が _characters の「別名」に書いた呼び名を、AI の値では本名にそろえる
+test('登場人物の別名: 小説の分析で、AI が別名で返した人物を本名で段落に書き、名簿に別名を足さない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const charactersName = '_characters_' + NOVEL;
+  context.__sheets[charactersName] = makeSheet(charactersName, 4, [['メロス', '牧人、若者', '', '']]);
+  const original = context.UrlFetchApp.fetch;
+  context.UrlFetchApp.fetch = (url, params) => {
+    const response = original(url, params);
+    if (!url.endsWith('/annotate-text')) return response;
+    const text = response.getContentText().replace(/メロス/g, '牧人');
+    return { getResponseCode: () => 200, getContentText: () => text };
+  };
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const rows = context.__novelSheet().rows;
+  assert.strictEqual(rows[0][col.SUBJECT - 1], 'メロス');
+  assert.strictEqual(rows[0][col.SCENE_CHARS - 1], 'メロス,王');
+  assert.strictEqual(rows[0][col.SCENE_EMOTION - 1], 'メロス:怒り:王');
+  assert.strictEqual(rows[1][col.SPEAKER - 1], 'メロス');
+  const names = context.__sheets[charactersName].rows.map((r) => r[0]);
+  assert.ok(!names.includes('牧人'), '別名を名簿に足さない: ' + names.join(','));
+  assert.ok(names.includes('王'));
+  const sent = context.__calls.filter((c) => c.url.endsWith('/annotate-text'));
+  assert.deepStrictEqual(sent[1].payload.characters, ['メロス', '王']);
+});
+
+test('登場人物の別名: 漫画の分析でも、AI が別名で返した人物を本名で書く', () => {
+  const context = mangaBatchContext('');
+  const charactersName = '_characters_試しの漫画';
+  context.__sheets[charactersName] = makeSheet(charactersName, 4, [['斉藤', '研修医', '', '']]);
+  context.__written = [];
+  vm.runInContext(`
+    writeAnnotations = function (rows) { __written.push(rows); return { updated: rows.length }; };
+    callAnnotateApi_ = function (payload) {
+      __sent.push(payload);
+      return { panels: [{ panel_id: 'x1', scene: 1, subject: '研修医', object: '院長',
+        scene_characters: '研修医,院長', panel_characters: '研修医',
+        scene_emotions: '研修医:驚く:院長', panel_emotions: '' }],
+        characters: ['研修医', '院長'], next_scene: 2, context: '', scene_count: 1, model: 'm' };
+    };`, context);
+
+  vm.runInContext('processAnnotationBatch_()', context);
+
+  const panel = context.__written[0][0];
+  assert.strictEqual(panel.subject, '斉藤');
+  assert.strictEqual(panel.scene_characters, '斉藤,院長');
+  assert.strictEqual(panel.panel_characters, '斉藤');
+  assert.strictEqual(panel.scene_emotions, '斉藤:驚く:院長');
+  const names = context.__sheets[charactersName].rows.map((r) => r[0]);
+  assert.ok(!names.includes('研修医'), '別名を名簿に足さない: ' + names.join(','));
+});
+
 test('漫画の AI 分析: 作品のモデルが空なら空で送る（API の既定を使う）', () => {
   const context = mangaBatchContext('');
   vm.runInContext('processAnnotationBatch_()', context);
