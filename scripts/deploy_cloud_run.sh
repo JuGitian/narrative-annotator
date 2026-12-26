@@ -150,6 +150,25 @@ if [[ -n "$IN_USE" ]]; then
   done
 fi
 
+# 本番の確かめ（scripts/smoke_prod.sh）を、今のサービスの宛先と鍵で流す。
+# AI を呼ぶ前に止まる要求だけなので費用は 0 円。鍵は画面に出さない。SMOKE=0 で省く
+if [[ "${SMOKE:-1}" != "0" ]]; then
+  echo
+  echo "本番の確かめ:"
+  SMOKE_URL="$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
+    --format="value(status.url)" 2>/dev/null)"
+  SMOKE_KEY="$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
+    --format=json 2>/dev/null | python3 -c '
+import json, sys
+env = json.load(sys.stdin)["spec"]["template"]["spec"]["containers"][0].get("env", [])
+print(next((e.get("value", "") for e in env if e.get("name") == "API_KEY"), ""))')"
+  SMOKE_SCRIPT="${SMOKE_SCRIPT:-$(dirname "$0")/smoke_prod.sh}"
+  if ! API_URL="$SMOKE_URL" API_KEY="$SMOKE_KEY" bash "$SMOKE_SCRIPT"; then
+    echo "ERROR: 本番の確かめが通りませんでした。上の NG の行を見てください" >&2
+    exit 1
+  fi
+fi
+
 echo
 echo "デプロイ完了。疎通確認（IAM 認証時）:"
 # shellcheck disable=SC2016  # コピーして使うコマンドの表示なので展開させない

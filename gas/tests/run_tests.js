@@ -654,6 +654,15 @@ test('実行の見分け: 中止済み・選び直し後の進捗は、同じ実
   assert.strictEqual(context.isSameRun(null, { startedAt: 1 }), false);
 });
 
+test('実行の見分け: 同じミリ秒に始めた別の話・巻は、同じ実行とみなさない（速い実行で取り違えた）', () => {
+  const first = { startedAt: 5, work: '作品', volume: '1巻', title: '第1話' };
+  assert.strictEqual(context.isSameRun(first, { startedAt: 5, work: '作品', volume: '1巻', title: '第2話' }), false);
+  assert.strictEqual(context.isSameRun(first, { startedAt: 5, work: '作品', volume: '2巻', title: '第1話' }), false);
+  assert.strictEqual(context.isSameRun(first, Object.assign({}, first)), true);
+  // 古い控えには話・巻が無い。そのときは開始時刻だけで見る
+  assert.strictEqual(context.isSameRun({ startedAt: 5 }, first), true);
+});
+
 test('同じ PDF: 別の巻数なら見つけ、同じ巻数のやり直しは通す', () => {
   const imported = [{ fileId: 'f1', volume: '1巻' }];
   assert.strictEqual(

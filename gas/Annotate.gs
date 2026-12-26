@@ -288,6 +288,7 @@ function annotateRemainingPages_(progress, cost) {
       if (!isSameRun(getAnnotateProgress(), progress)) return;
       var received = {
         result: result, startedAt: progress.startedAt,
+        work: progress.work, volume: progress.volume, title: progress.title,
         pageCount: chunk.length, lastPage: chunk[chunk.length - 1].page
       };
       try {

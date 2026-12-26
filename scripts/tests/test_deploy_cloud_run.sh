@@ -32,6 +32,8 @@ case "$*" in
   "run services describe"*)
     [[ "${STUB_SERVICE_MISSING:-0}" == "1" ]] && exit 1
     case "$*" in
+      *json*) echo '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"VERTEX_PROJECT","value":"p"},{"name":"API_KEY","value":"live-key"}]}]}}}}' ;;
+      *status.url*) echo "https://stub.example" ;;
       *image*) echo "registry/manga-panel-api@sha256:inuse" ;;
       *env*) echo "${STUB_ENV_NAMES-API_KEY;VERTEX_PROJECT}" ;;
       *) echo "manga-panel-api" ;;
@@ -43,12 +45,21 @@ exit 0
 STUB
 chmod +x "${WORK}/bin/gcloud"
 
+# 本番の確かめ（scripts/smoke_prod.sh）の偽物: 渡された宛先と鍵を記録し、STUB_SMOKE_RC で終わる
+cat > "${WORK}/smoke.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "${API_URL} ${API_KEY}" >> "${SMOKE_LOG:?}"
+exit "${STUB_SMOKE_RC:-0}"
+STUB
+chmod +x "${WORK}/smoke.sh"
+
 # 実行補助: 第1引数を標準入力に流し、残りの引数（VAR=値）を環境変数として足して
 # スクリプトを走らせる。終了コードは RC に入る。既定値は後の引数で上書きできる。
 # scripts/.deploy.env が手元にあっても読まないよう、既定では存在しないパスを指す
 run_deploy() {
   local input="$1"; shift
   : > "${WORK}/gcloud.log"
+  : > "${WORK}/smoke.log"
   (
     cd "$WORK" || exit 99
     printf '%s' "$input" | env -u PROJECT_ID \
@@ -56,6 +67,7 @@ run_deploy() {
       GCLOUD_LOG="${WORK}/gcloud.log" \
       DEPLOY_ENV_FILE="${WORK}/no-such.env" \
       API_KEY="dummy-key" \
+      SMOKE_SCRIPT="${WORK}/smoke.sh" SMOKE_LOG="${WORK}/smoke.log" \
       "$@" bash "$SCRIPT"
   ) > "${WORK}/out.log" 2>&1
   RC=$?
@@ -210,6 +222,30 @@ if ! grep -q "dummy-key" "${WORK}/out.log"; then
   pass "API_KEY の値を画面に出さない"
 else
   fail "API_KEY の値を画面に出さない"
+fi
+
+# 反映の後に、本番の確かめを、今のサービスの宛先と鍵で流す（鍵は画面に出さない）
+run_deploy "" CONFIRM=0 PROJECT_ID=p
+if [[ $RC -eq 0 ]] && grep -qx "https://stub.example live-key" "${WORK}/smoke.log" && ! grep -q "live-key" "${WORK}/out.log"; then
+  pass "反映の後に本番の確かめを流す"
+else
+  fail "反映の後に本番の確かめを流す (rc=$RC)"; cat "${WORK}/out.log" "${WORK}/smoke.log" >&2
+fi
+
+# 確かめが通らなければ、デプロイの道具も失敗で終わる
+run_deploy "" CONFIRM=0 PROJECT_ID=p STUB_SMOKE_RC=1
+if [[ $RC -ne 0 ]] && grep -q "本番の確かめ" "${WORK}/out.log"; then
+  pass "本番の確かめが通らなければ失敗で終わる"
+else
+  fail "本番の確かめが通らなければ失敗で終わる (rc=$RC)"; cat "${WORK}/out.log" >&2
+fi
+
+# SMOKE=0 なら流さない
+run_deploy "" CONFIRM=0 PROJECT_ID=p SMOKE=0
+if [[ $RC -eq 0 ]] && [[ ! -s "${WORK}/smoke.log" ]]; then
+  pass "SMOKE=0 なら本番の確かめを流さない"
+else
+  fail "SMOKE=0 なら本番の確かめを流さない (rc=$RC)"
 fi
 
 echo

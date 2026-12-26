@@ -142,12 +142,17 @@ function advanceToNextVolume(progress) {
  * そのまま書き込むと、中止した処理が進捗を保存し直して復活する。
  * 開始時刻を実行の目印にし、違っていれば何も書かずに終える。
  *
- * @param {?{startedAt: number}} saved 保存されている進捗（中止済みなら null）
+ * @param {?{startedAt: number}} saved 保存されている進捗・控え（中止済みなら null）
  * @param {{startedAt: number}} progress 手元の進捗
  * @return {boolean} 続けてよければ true
  */
 function isSameRun(saved, progress) {
-  return Boolean(saved) && saved.startedAt === progress.startedAt;
+  if (!saved || saved.startedAt !== progress.startedAt) return false;
+  // 開始時刻はミリ秒なので、速く動くと別の話・巻を同じミリ秒に始めることがある。
+  // 両方に作品・巻・話があれば、それも合わせる（古い控えには無いので、無ければ見ない）
+  return ['work', 'volume', 'title'].every(function (key) {
+    return saved[key] === undefined || progress[key] === undefined || saved[key] === progress[key];
+  });
 }
 
 /**

@@ -5020,6 +5020,19 @@ test('漫画の分析: 控えは、選び直して始めた別の分析では使
   assert.deepStrictEqual(pendingFile(walk), {}, '使わない控えも消す');
 });
 
+test('漫画の分析: 同じミリ秒に選び直して始めた別の話でも、控えを使わない', () => {
+  const walk = pendingWalk();
+  walk.run('Date.now = function () { return 1767000000000; };');
+  const failure = failOnCall(walk, 'writeAnnotations', 0);
+  walk.analyze('第1話');
+  failure.restore();
+
+  walk.context.__alertAnswers.length = 0;
+  walk.analyze('第2話', ['NO']);
+
+  assert.ok(walk.values(walk.rows('1巻', '第1話'), 'SUBJECT').every((value) => value === ''), '第1話には書かない');
+});
+
 test('漫画の分析: 控えた応答を書く前に人が消したコマには、書かない', () => {
   const walk = pendingWalk();
   const failure = failOnCall(walk, 'writeAnnotations', 0);
