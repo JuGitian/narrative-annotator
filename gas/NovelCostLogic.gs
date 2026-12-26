@@ -150,7 +150,7 @@ function estimateTextTimeText(chars) {
 
 
 // 文字起こし（画像・文字の層の無い PDF）の 1 ページあたりの費用（円）。既定のモデルでの実績
-// （12/25、走れメロスなど。docs/novel-quality-1225.md）。API は文字起こしの使用量を返さないので、見込みで数える
+// （12/25、走れメロスなど。docs/novel-quality-1225.md）。始める前の見込みと、使用量の返らない失敗のときに使う
 var NOVEL_TRANSCRIBE_YEN_PER_PAGE = 0.28;
 
 /**

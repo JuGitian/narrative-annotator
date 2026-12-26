@@ -157,7 +157,7 @@ function ingestNovelUnits_(folder, work, progress) {
   // 前の実行が、本文を保存した後・行を足す前に止まっていれば、その行を足す（API は呼ばない）
   if (doc) appendNovelDocRows_(sheet, work.name, progress.volume, doc);
 
-  // 文字起こしは使用量が返らないので、見込みで費用の記録に足し、上限に達したら次を送らない
+  // 文字起こしの費用を記録に足し（API が返す使用量。無ければ見込み）、上限に達したら次を送らない
   var meter = transcribes ? openTranscriptionMeter_(work) : null;
 
   while (progress.next < progress.units.length) {

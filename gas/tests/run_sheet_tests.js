@@ -2403,6 +2403,21 @@ test('小説の取り込み（画像）: 文字起こしの見込みを費用の
   assert.ok(limited.__alerts.some((a) => a.includes('上限')), limited.__alerts.join('\n---\n'));
 });
 
+test('小説の取り込み（画像）: API が使用量を返せば、見込みではなく実績を費用の記録に足す', () => {
+  const context = novelContext({ files: [1, 2].map((n) => ({ id: 'img-' + n, name: 'p00' + n + '.png', content: '' })) });
+  context.__ingestFor = (payload) => ({
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1, method: 'transcription',
+    usage: { cost_usd: 0.01 },
+    chapters: [{ title: '', paragraphs: [{ paragraph_id: 'u-' + payload.drive_file_id, number: 1, text: payload.filename, kind: '地の文', rubies: [], break_before: false }] }]
+  });
+
+  vm.runInContext('ingestNovel()', context);
+
+  const cost = Object.values(context.__files).find((f) => f.name === '分析の費用.json');
+  // 0.01 ドル × 160 円 × 2 枚 = 3.2 円（見込みなら 0.56 円）
+  assert.ok(Math.abs(JSON.parse(cost.content).total - 3.2) < 1e-6, cost.content);
+});
+
 test('小説の取り込み（PDF）: 時間切れで止まっても、次の実行で続きから進み、行は重ならない', () => {
   const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
   context.__ingestFor = pdfIngest;

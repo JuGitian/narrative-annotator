@@ -141,3 +141,34 @@ class TestModelPerWork:
         assert client.fake.models == []  # type: ignore[attr-defined]
         # 上限（3 回）を使っていない
         assert _ingest(client, "png", "a.png").status_code == 200
+
+
+class UsageShadeTranscriber(ShadeTranscriber):
+    """呼ぶたびに、本物の Vertex と同じく使用量を記録する偽物。"""
+
+    def transcribe_page(self, image, model=None):  # type: ignore[no-untyped-def]
+        from types import SimpleNamespace
+
+        from api.annotator.usage import log_usage
+
+        log_usage("gemini-3.5-flash-lite", "novel_transcribe", SimpleNamespace(usage_metadata=SimpleNamespace(
+            prompt_token_count=1000, candidates_token_count=500,
+            cached_content_token_count=0, thoughts_token_count=0)))
+        return super().transcribe_page(image, model)
+
+
+class TestIngestUsage:
+    """文字起こしの使用量を返す（GAS が費用の記録を、見込みではなく実績にするため）。"""
+
+    def test_transcription_returns_the_usage_of_every_page(self, client: TestClient) -> None:
+        app.dependency_overrides[get_novel_transcriber] = lambda: UsageShadeTranscriber(
+            {200: RIGHT_ANSWER, 60: LEFT_ANSWER})
+
+        usage = _ingest(client, "png", "a.png").json()["usage"]
+
+        # 見開き 1 枚 = 2 ページ。並行に起こしても 2 回分を数える
+        assert usage["input_tokens"] == 2000 and usage["output_tokens"] == 1000
+        assert usage["cost_usd"] > 0
+
+    def test_text_needs_no_ai_and_has_no_usage(self, client: TestClient) -> None:
+        assert _ingest(client, "txt", "a.txt").json().get("usage") is None

@@ -13,6 +13,7 @@ import json
 import re
 import threading
 from collections.abc import Iterator, Sequence
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -513,9 +514,13 @@ def transcribe_document(
         except TranscriptionError as error:
             raise TranscriptionError(f"{number} 枚目のページ: {error}") from error
 
+    # 使用量の記録（collect_usage）は ContextVar なので、ページごとに呼び出し元の文脈を写して渡す。
+    # 写しは 1 つにつき 1 つのスレッドでしか使えないので、ページの数だけ作る
+    contexts = [contextvars.copy_context() for _ in images]
     pool = ThreadPoolExecutor(max_workers=PARALLEL_CALLS)
     try:
-        pages = list(pool.map(work, enumerate(images, start=1)))
+        pages = list(pool.map(lambda pair: pair[0].run(work, pair[1]),
+                              zip(contexts, enumerate(images, start=1))))
     finally:
         # 失敗したら、まだ送っていないページは送らない（費用を増やさない）
         pool.shutdown(cancel_futures=True)

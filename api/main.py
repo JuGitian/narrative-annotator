@@ -825,15 +825,20 @@ def novel_ingest(
             raise HTTPException(status_code=400, detail=str(error)) from None
         for _ in images:
             require_llm_quota(limiter)
+        from api.annotator.usage import collect_usage
+
         try:
-            doc = transcribe_document(images, title, transcriber, request.characters, model=model)
+            with collect_usage() as usage:
+                doc = transcribe_document(images, title, transcriber, request.characters, model=model)
         except TranscriptionError as error:
             raise HTTPException(status_code=502, detail=str(error)) from None
-        # PDF は GAS が page_range で分けて呼ぶので、全ページ数を返す
+        # PDF は GAS が page_range で分けて呼ぶので、全ページ数を返す。
+        # 使用量は、GAS が費用の記録を見込みではなく実績にするために返す
         return {
             **document_to_dict(doc),
             "source_pages": _pdf_page_count(data, request.filename),
             "method": "transcription",
+            "usage": usage.total(),
         }
     try:
         doc = ingest_bytes(data, request.filename)
