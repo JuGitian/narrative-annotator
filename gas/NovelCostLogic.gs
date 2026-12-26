@@ -11,6 +11,7 @@
 // （api/tests/test_novel_cost.py が食い違いを見つける）。JSON の形で書く
 var NOVEL_MODEL_PRICES = {
   "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "changes": []},
+  "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50, "changes": []},
   "gemini-3.8-flash": {"input": 0.75, "output": 3.75,
     "changes": [{"from": "2027-01-01", "input": 1.50, "output": 7.50}]},
   "gemini-3.5-flash": {"input": 1.50, "output": 9.00, "changes": []},

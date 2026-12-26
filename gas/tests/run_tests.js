@@ -3056,6 +3056,15 @@ test('承認者の確認: 確認が済んだら、残りの手順（3〜5）へ�
   assert.match(result.next, /手順書の 3〜5/);
 });
 
+test('比べる候補の gemini-3.1-flash-lite を選べ、単価は 12/26 に確かめた値（入力 0.25・出力 1.50）', () => {
+  const price = context.novelModelPrice('gemini-3.1-flash-lite', '2026-12-31');
+  assert.ok(price, '単価の表に無い');
+  assert.strictEqual(price.input, 0.25);
+  assert.strictEqual(price.output, 1.5);
+  // 出力の量は測っていないので、少なく見込まないよう既定の倍率（考える分を含む）を使う
+  assert.strictEqual(context.novelOutputFactor('gemini-3.1-flash-lite'), context.NOVEL_OUTPUT_FACTOR_DEFAULT);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

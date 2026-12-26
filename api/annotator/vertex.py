@@ -95,12 +95,18 @@ PRICES_CHECKED_ON = "2026-12-24"
 # 外したもの:
 #   gemini-2.5-flash・gemini-2.5-pro … 2026-10-20 に Vertex AI での提供が終わった
 #     （後継は 3.8-flash / 3.5-flash-lite / 3.5-flash）
-#   gemini-3.1-flash-lite … 2027-05-07 に提供が終わる。乗り換え先にしない
 KNOWN_MODELS: dict[str, ModelInfo] = {
     "gemini-3.5-flash-lite": ModelInfo(
         "gemini-3.5-flash-lite", 0.30, 2.50, "最安。今の既定。2027-07-21 以降まで提供",
         cached_input_usd_per_mtok=0.03,
         checked_on=PRICES_CHECKED_ON, source=PRICING_URL,
+    ),
+    # 比べる候補（docs/model-prices-1226.md）。既定より入力 17%・出力 40% 安いが、精度は測っていない。
+    # 提供は 2027-05-07 以降まで（既定より 2 か月半早い）。2026-12-26 に料金ページで確かめた（Global）
+    "gemini-3.1-flash-lite": ModelInfo(
+        "gemini-3.1-flash-lite", 0.25, 1.50, "比べる候補。2027-05-07 以降まで提供。精度は未測定",
+        cached_input_usd_per_mtok=0.025,
+        checked_on="2026-12-26", source=PRICING_URL,
     ),
     "gemini-3.8-flash": ModelInfo(
         "gemini-3.8-flash", 0.75, 3.75, "中位。2027-01-01 から倍額（導入価格の終わり）",

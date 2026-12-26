@@ -54,3 +54,22 @@ class TestEveryEntry:
         """どのモデルもキャッシュ済み入力の単価を確かめた（無ければ割り引かない）。"""
         for model_id, info in KNOWN_MODELS.items():
             assert info.cached_input_usd_per_mtok is not None, model_id
+
+
+class TestCandidateModel:
+    """比べる候補（docs/model-prices-1226.md）。既定にはしない。"""
+
+    def test_31_flash_lite_can_be_chosen_per_work(self) -> None:
+        assert model_for_purpose("text", "gemini-3.1-flash-lite") == "gemini-3.1-flash-lite"
+        assert model_for_purpose("vision", "gemini-3.1-flash-lite") == "gemini-3.1-flash-lite"
+
+    def test_31_flash_lite_prices_checked_on_1226(self) -> None:
+        info = KNOWN_MODELS["gemini-3.1-flash-lite"]
+        assert (info.input_usd_per_mtok, info.output_usd_per_mtok) == (0.25, 1.50)
+        assert info.cached_input_usd_per_mtok == 0.025
+        assert info.checked_on == "2026-12-26"
+
+    def test_the_default_stays_35_flash_lite(self) -> None:
+        from api.annotator.models import FALLBACK_MODEL
+
+        assert FALLBACK_MODEL == "gemini-3.5-flash-lite"
