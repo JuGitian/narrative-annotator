@@ -234,10 +234,18 @@ class TestCategoryGuidance:
 
         assert "1つの段落だけのシーン" in TEXT_SYSTEM_PROMPT
 
-    def test_物語の外枠はプロローグとエピローグを考える(self) -> None:
+    def test_物語の外枠は導入や結末を表す分類を考える(self) -> None:
         from api.annotator.text_llm import TEXT_SYSTEM_PROMPT
 
-        assert "プロローグ" in TEXT_SYSTEM_PROMPT and "エピローグ" in TEXT_SYSTEM_PROMPT
+        assert "物語の外枠" in TEXT_SYSTEM_PROMPT
+        assert "導入や結末を表す分類" in TEXT_SYSTEM_PROMPT
+
+    def test_指示の文に分類の名前を書かない(self) -> None:
+        """分類の名前は送る体系（研究室の定義）から選ばせる。指示に名前を書くと、公開のコードに定義が載る。"""
+        from api.annotator.text_llm import TEXT_SYSTEM_PROMPT
+
+        assert "外的" not in TEXT_SYSTEM_PROMPT
+        assert "「出現」" not in TEXT_SYSTEM_PROMPT
 
 
 class TestBrokenTaxonomy:

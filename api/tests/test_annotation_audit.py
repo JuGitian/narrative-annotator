@@ -20,7 +20,7 @@ TAXONOMY = Taxonomy.from_dict({
     "version": "test-v1",
     "categories": [
         {"domain": "領域甲", "mid": "探査", "subs": ["地形調査", "資料調査", "探査"]},
-        {"domain": "領域乙", "mid": "宣言", "subs": ["決意表明", "目標掲示"]},
+        {"domain": "領域乙", "mid": "宣言", "subs": ["決意表明", "抱負の宣言"]},
         {"domain": "領域丙", "mid": "衝突", "subs": ["口論", "非難"]},
     ],
 })

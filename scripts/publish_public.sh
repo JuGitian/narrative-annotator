@@ -25,6 +25,8 @@
 #                            （既定: scripts/.publish-forbidden。.gitignore 済み。
 #                            プロジェクト ID・URL・スプレッドシート ID などを書く。
 #                            無い・空なら公開せずに止める）
+#   TAXONOMY_FILE            研究室の物語構造カテゴリ定義（既定: data/taxonomy.json。.gitignore 済み）。
+#                            4 字以上の語が中身にあれば止める。無ければ公開せずに止める
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,6 +34,8 @@ PUBLIC_REMOTE="${PUBLIC_REMOTE:-https://github.com/JuGitian/narrative-annotator.
 PUBLIC_AUTHOR_NAME="${PUBLIC_AUTHOR_NAME:-JuGitian}"
 PUBLIC_AUTHOR_EMAIL="${PUBLIC_AUTHOR_EMAIL:-}"
 FORBIDDEN_PATTERNS_FILE="${FORBIDDEN_PATTERNS_FILE:-${SCRIPT_DIR}/.publish-forbidden}"
+# 研究室の物語構造カテゴリ定義（gitignore 済みの data/taxonomy.json）。この語を公開に載せない
+TAXONOMY_FILE="${TAXONOMY_FILE:-${SCRIPT_DIR}/../data/taxonomy.json}"
 
 # 公開しない内部向けのファイル（作業の経緯・手元の環境の話を含む）
 EXCLUDES=(
@@ -95,6 +99,29 @@ if [[ ! -s "$patterns" ]]; then
   echo "  一覧のある場所を FORBIDDEN_PATTERNS_FILE で指定してください" >&2
   exit 1
 fi
+# カテゴリ定義の語のうち、4 字以上か記号（括弧・中点・斜線）を含む物を足す。
+# 2〜3 字の語（「依頼」など）は普通の言葉として使うので、ここでは探さない
+if [[ ! -f "$TAXONOMY_FILE" ]]; then
+  echo "ERROR: カテゴリ定義のファイルがありません（TAXONOMY_FILE=${TAXONOMY_FILE}）。" >&2
+  echo "  定義の語が公開に載らないかを調べられないので、出しません。場所を TAXONOMY_FILE で指定してください" >&2
+  exit 1
+fi
+python3 - "$TAXONOMY_FILE" >> "$patterns" <<'PY'
+import json, re, sys
+words = set()
+def walk(value, key=""):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k not in ("note", "version"):
+                walk(v, k)
+    elif isinstance(value, list):
+        for v in value:
+            walk(v, key)
+    elif isinstance(value, str) and (len(value) >= 4 or re.search(r"[()（）・/]", value)):
+        words.add(value)
+walk(json.load(open(sys.argv[1], encoding="utf-8")))
+print("\n".join(sorted(words)))
+PY
 hits="$(cd "$STAGE" && grep -rlF -f "$patterns" . || true)"
 if [[ -n "$hits" ]]; then
   echo "ERROR: 出してはいけない文字列が次のファイルにあります（値は表示しません）:" >&2

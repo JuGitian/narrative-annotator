@@ -482,6 +482,8 @@ PUBLIC_AUTHOR_EMAIL="$(gh api user -q '"\(.id)+\(.login)@users.noreply.github.co
   1行1つで書いておくと、見つかったときに push せずに止まります（このファイルはコミットしない）
 - この一覧が無い・空のときは、検査できないので公開せずに止まります。一覧を置いていない
   チェックアウト（別の worktree など）から出すときは、`FORBIDDEN_PATTERNS_FILE=<一覧のパス>` で指定します
+- 研究室の物語構造カテゴリ定義（`data/taxonomy.json`。コミットしない）の 4 字以上の語が中身にあっても止まります。
+  定義のファイルが無いときは、調べられないので止まります（別の場所なら `TAXONOMY_FILE=<パス>` で指定）
 - 個人のメールアドレス（noreply・example 以外）が中身にあっても止まります
 
 PDF のラスタライズには AGPL の PyMuPDF ではなく **pypdfium2**（BSD-3-Clause /

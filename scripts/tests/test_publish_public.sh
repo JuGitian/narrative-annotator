@@ -42,6 +42,8 @@ AUTHOR_EMAIL="12345+someone@users.noreply.github.com"
 
 # 禁止の文字列の一覧（中身には現れない語を 1 つだけ）。一覧が無いと公開は止まる（下の 11・12）
 printf '# 説明の行\nnever-appears-in-src\n' > "${WORK}/patterns-ok.txt"
+# カテゴリ定義（研究室の物）の写し。語は架空のもの。中身に現れない語だけにしておく
+printf '{"version":"t","note":"テスト","categories":[{"domain":"領域甲","mid":"架空の中分類","subs":["架空の小分類"]}]}' > "${WORK}/taxonomy-ok.json"
 
 # 実行補助: 残りの引数（VAR=値）を環境変数として足して走らせる。終了コードは RC に入る
 run_publish() {
@@ -51,6 +53,7 @@ run_publish() {
       PUBLIC_AUTHOR_NAME="someone" \
       PUBLIC_AUTHOR_EMAIL="$AUTHOR_EMAIL" \
       FORBIDDEN_PATTERNS_FILE="${WORK}/patterns-ok.txt" \
+      TAXONOMY_FILE="${WORK}/taxonomy-ok.json" \
       "$@" bash "$SCRIPT"
   ) > "${WORK}/out.log" 2>&1
   RC=$?
@@ -196,6 +199,28 @@ if [[ $RC -ne 0 ]] && [[ "$(pub_count)" == "$before" ]] && grep -q "FORBIDDEN_PA
   pass "禁止の文字列の一覧が空なら止める"
 else
   fail "禁止の文字列の一覧が空なら止める (rc=$RC)"; cat "${WORK}/out.log" >&2
+fi
+
+# 13. 研究室のカテゴリ定義の語（4 字以上）が中身にあれば、push せずに止め、語は画面に出さない
+echo "| 1 | 架空の小分類 | ○ |" > "${SRC}/docs/SAMPLE.md"
+git -C "$SRC" add -A && git -C "$SRC" commit -q -m "定義の語を書いてしまった"
+before="$(pub_count)"
+run_publish
+if [[ $RC -ne 0 ]] && [[ "$(pub_count)" == "$before" ]] \
+   && grep -q "docs/SAMPLE.md" "${WORK}/out.log" && ! grep -q "架空の小分類" "${WORK}/out.log"; then
+  pass "カテゴリ定義の語があれば止め、語は画面に出さない"
+else
+  fail "カテゴリ定義の語があれば止め、語は画面に出さない (rc=$RC)"; cat "${WORK}/out.log" >&2
+fi
+git -C "$SRC" rm -q docs/SAMPLE.md && git -C "$SRC" commit -q -m "戻す"
+
+# 14. カテゴリ定義のファイルが無ければ、検査できないので止める
+before="$(pub_count)"
+run_publish TAXONOMY_FILE="${WORK}/no-such-taxonomy.json"
+if [[ $RC -ne 0 ]] && [[ "$(pub_count)" == "$before" ]] && grep -q "TAXONOMY_FILE" "${WORK}/out.log"; then
+  pass "カテゴリ定義のファイルが無ければ止める"
+else
+  fail "カテゴリ定義のファイルが無ければ止める (rc=$RC)"; cat "${WORK}/out.log" >&2
 fi
 
 echo
