@@ -3081,6 +3081,17 @@ test('比べる候補の gemini-3.1-flash-lite を選べ、単価は 12/26 に�
   assert.strictEqual(context.novelOutputFactor('gemini-3.1-flash-lite'), context.NOVEL_OUTPUT_FACTOR_DEFAULT);
 });
 
+test('画像のページの抜け: 名前の番号の飛びを返す（番号の無い名前が混じれば調べない）', () => {
+  const gaps = (names) => JSON.parse(JSON.stringify(context.imagePageGaps(names)));
+  assert.deepStrictEqual(gaps(['p001.png', 'p002.png', 'p003.png']), []);
+  assert.deepStrictEqual(gaps(['p001.png', 'p002.png', 'p004.png', 'p007.jpg']), [3, 5, 6]);
+  assert.deepStrictEqual(gaps(['scan_10.png', 'scan_12.png']), [11]);
+  assert.deepStrictEqual(gaps(['cover.png', 'p002.png']), []);
+  assert.deepStrictEqual(gaps(['p002.png']), []);
+  // 名前の途中の数（巻の番号など）ではなく、最後の数で数える
+  assert.deepStrictEqual(gaps(['v2_p001.png', 'v2_p003.png']), [2]);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

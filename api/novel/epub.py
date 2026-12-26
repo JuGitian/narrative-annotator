@@ -54,6 +54,7 @@ def epub_to_aozora(data: bytes, fallback_title: str = "") -> str:
     except zipfile.BadZipFile:
         raise EpubError("EPUB（zip）として開けません。ファイルが壊れていないか確かめてください") from None
     with archive:
+        _refuse_drm(archive)
         opf_path = _rootfile(archive)
         package = _xml(archive, opf_path)
         title = _metadata(package, "title") or fallback_title
@@ -65,6 +66,33 @@ def epub_to_aozora(data: bytes, fallback_title: str = "") -> str:
     if not any(line.strip() for line in lines):
         raise EpubError("EPUB に本文が見つかりません（spine の文書に段落がありません）")
     return "\n".join([" ".join(title.split()), " ".join(author.split()), "", *lines])
+
+
+# フォントの難読化（DRM ではない。本文は平文のまま）。EPUB の仕様（OCF）と Adobe の方式
+_FONT_OBFUSCATION = {"http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"}
+
+
+def _refuse_drm(archive: zipfile.ZipFile) -> None:
+    """DRM（コピー防止）のある EPUB なら、理由の分かる案内で断る。
+
+    権利の情報（META-INF/rights.xml）があるか、フォントの難読化ではない暗号が
+    META-INF/encryption.xml に書かれていれば DRM とみなす。DRM は外さない（外し方も案内しない）。
+    """
+    names = set(archive.namelist())
+    drm = "META-INF/rights.xml" in names
+    if not drm and "META-INF/encryption.xml" in names:
+        try:
+            root = ElementTree.fromstring(archive.read("META-INF/encryption.xml"))
+        except ElementTree.ParseError:
+            root = None
+        algorithms = [element.get("Algorithm", "") for element in (root.iter() if root is not None else [])
+                      if _local(element.tag) == "EncryptionMethod"]
+        drm = root is None or any(algorithm not in _FONT_OBFUSCATION for algorithm in algorithms)
+    if drm:
+        raise EpubError(
+            "この EPUB は DRM（コピー防止）で保護されているので読めません。"
+            "DRM の無い版（出版社や作者が DRM なしで配っている物、青空文庫など）を使ってください"
+        )
 
 
 def _read(archive: zipfile.ZipFile, path: str) -> bytes:

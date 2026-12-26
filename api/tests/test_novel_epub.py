@@ -189,3 +189,49 @@ class TestBrokenEpub:
             "OEBPS/text/one.xhtml": ONE,
         })
         assert "太郎は" in epub_to_aozora(book)
+
+
+def _encryption(algorithm: str, uri: str) -> str:
+    return (
+        '<?xml version="1.0"?><encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+        'xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData>'
+        f'<enc:EncryptionMethod Algorithm="{algorithm}"/>'
+        f'<enc:CipherData><enc:CipherReference URI="{uri}"/></enc:CipherData>'
+        '</enc:EncryptedData></encryption>'
+    )
+
+
+def _book_with(extra: dict[str, str]) -> bytes:
+    files = {
+        "META-INF/container.xml": CONTAINER,
+        "OEBPS/content.opf": _opf('<itemref idref="c1"/>'),
+        "OEBPS/text/one.xhtml": ONE,
+        "OEBPS/text/two.xhtml": TWO,
+    }
+    files.update(extra)
+    return _epub(files)
+
+
+class TestDrmEpub:
+    """DRM（コピー防止）のある EPUB は読めない。理由の分かる案内で断る（外し方は案内しない）。"""
+
+    def test_本文が暗号化されていれば_DRM_と分かるように断る(self) -> None:
+        data = _book_with({"META-INF/encryption.xml": _encryption(
+            "http://www.w3.org/2001/04/xmlenc#aes128-cbc", "OEBPS/text/one.xhtml")})
+        with pytest.raises(EpubError, match="DRM"):
+            epub_to_aozora(data)
+
+    def test_権利の情報があれば_DRM_と分かるように断る(self) -> None:
+        data = _book_with({"META-INF/rights.xml": "<rights/>"})
+        with pytest.raises(EpubError, match="DRM"):
+            epub_to_aozora(data)
+
+    def test_フォントの難読化だけなら_DRM_ではないので読む(self) -> None:
+        data = _book_with({"META-INF/encryption.xml": _encryption(
+            "http://www.idpf.org/2008/embedding", "OEBPS/fonts/a.otf")})
+        assert epub_to_aozora(data).strip()
+
+    def test_取り込みの画面にも_DRM_の理由が出る(self) -> None:
+        data = _book_with({"META-INF/rights.xml": "<rights/>"})
+        with pytest.raises(UnsupportedNovelFormat, match="DRM"):
+            ingest_bytes(data, "a.epub")

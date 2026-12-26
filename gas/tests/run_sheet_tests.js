@@ -2337,6 +2337,17 @@ test('小説の取り込み（画像）: 文字起こしの前に、ページ数
   assert.strictEqual(context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).length, 0);
 });
 
+test('小説の取り込み（画像）: ページの番号が飛んでいれば、文字に起こす前に知らせる', () => {
+  const context = novelContext({ files: [1, 2, 4].map((n) => ({ id: 'img-' + n, name: 'p00' + n + '.png', content: '' })) });
+  context.__alertAnswers.push('CANCEL');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(context.__alerts[0].includes('番号の抜け'), context.__alerts[0]);
+  assert.ok(context.__alerts[0].includes('3'), context.__alerts[0]);
+  assert.strictEqual(context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).length, 0);
+});
+
 test('小説の取り込み（PDF）: 最初の 8 ページの前と、全ページ数が分かった後の 2 回、費用を確かめる', () => {
   const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
   context.__ingestFor = (payload) => Object.assign(pdfIngest(payload), { method: 'transcription' });

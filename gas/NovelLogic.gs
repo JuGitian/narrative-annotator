@@ -566,3 +566,29 @@ function novelIngestPayload(unit, names, model) {
 function novelNeedsTranscription(kind) {
   return kind === 'pdf' || kind === 'image';
 }
+
+
+/**
+ * 画像の名前の最後の番号から、抜けているページの番号を返す。
+ * 番号の無い名前（表紙など）が混じるときは、並びが分からないので調べない。
+ * @param {Array<string>} names 画像のファイル名
+ * @return {Array<number>} 抜けている番号（小さい順）。無ければ空
+ */
+function imagePageGaps(names) {
+  var numbers = [];
+  for (var i = 0; i < names.length; i++) {
+    var match = String(names[i]).replace(/\.[^.]+$/, '').match(/(\d+)\D*$/);
+    if (!match) return [];
+    numbers.push(Number(match[1]));
+  }
+  if (numbers.length < 2) return [];
+  var present = {};
+  numbers.forEach(function (n) { present[n] = true; });
+  var low = Math.min.apply(null, numbers);
+  var high = Math.max.apply(null, numbers);
+  var gaps = [];
+  for (var n = low + 1; n < high; n++) {
+    if (!present[n]) gaps.push(n);
+  }
+  return gaps;
+}

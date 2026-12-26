@@ -63,12 +63,18 @@ function confirmNovelCost_(ui, work, chunks) {
  */
 function confirmTranscriptionCost_(ui, work, units, pagesUnknown) {
   var pages = units.reduce(function (sum, unit) { return sum + transcriptionUnitPages(unit); }, 0);
+  // 画像のページの抜けは、起こしたあとでは気づきにくいので、始める前に知らせる
+  var gaps = imagePageGaps(units.filter(function (unit) { return !unit.page_range; })
+    .map(function (unit) { return unit.filename; }));
+  var gapNote = gaps.length === 0 ? '' :
+    '\n※ 画像の名前の番号の抜け: ' + gaps.slice(0, 10).join('、') + (gaps.length > 10 ? ' ほか ' + (gaps.length - 10) : '') +
+    '。このまま進めると、そのページは本文に入りません。足すときは「キャンセル」で止め、フォルダに入れてから選び直してください';
   return confirmCost_(ui, work, {
     title: '小説を取り込む（AI で文字に起こす）',
     remaining: pagesUnknown
       ? '最初の ' + pages + ' ページを AI で文字に起こします。全体のページ数は、そのあとで分かるので、もう一度確かめます。\n' +
         '（文字の層があれば、AI を使わずに読むので 0 円です。横書きの PDF に多い）'
-      : '残り ' + pages + ' ページを AI で文字に起こします（1 ページ約 ' + NOVEL_TRANSCRIBE_YEN_PER_PAGE + ' 円が目安）',
+      : '残り ' + pages + ' ページを AI で文字に起こします（1 ページ約 ' + NOVEL_TRANSCRIBE_YEN_PER_PAGE + ' 円が目安）' + gapNote,
     estimate: function (model, day) { return estimateTranscriptionYen(pages, model, day); },
     note: function () { return ''; },
     stopUnit: '次のページ'
