@@ -42,7 +42,9 @@ function runAnnotation() {
     );
     if (resume === ui.Button.CANCEL) return;
     if (resume === ui.Button.YES) {
+      if (!confirmAnnotateCost_(ui, progress, listAnnotateChapters_(progress.work))) return;
       progress.failureCount = 0;
+      progress.lastError = '';
       saveAnnotateProgress_(progress);
       processAnnotationBatch_();
       return;
@@ -101,6 +103,9 @@ function runAnnotation() {
   }
 
   if (!confirmAnnotateOverExisting_(ui, target)) return;
+  if (!confirmAnnotateCost_(ui, {
+    work: work, title: target.title, volume: target.volume, pageIndex: 0
+  }, chapters)) return;
 
   clearAnnotateProgress();
   saveAnnotateProgress_({
@@ -184,10 +189,27 @@ function resumeAnnotation() {
  * @private
  */
 function processAnnotationBatch_() {
-  var startedAt = Date.now();
   var progress = getAnnotateProgress();
   if (!progress) return;
 
+  // meter は、最初に送る前に開く（annotateRemainingPages_）
+  var cost = { meter: null, ended: false };
+  try {
+    annotateRemainingPages_(progress, cost);
+  } finally {
+    // 途中で失敗・中止しても、かかった分は残す
+    if (cost.meter) cost.meter.save(cost.ended);
+  }
+}
+
+/**
+ * 残りのページを、時間と費用の上限の許す範囲で送って書く。
+ * @param {Object} progress 進捗
+ * @param {{meter: ?Object, ended: boolean}} cost 費用を数える入れ物と、終わったか上限で止まったか。書き換える
+ * @private
+ */
+function annotateRemainingPages_(progress, cost) {
+  var startedAt = Date.now();
   var spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
   var taxonomy = readTaxonomy_();
   var emotions = readEmotions_();
@@ -201,6 +223,7 @@ function processAnnotationBatch_() {
 
   while (Date.now() - startedAt < BATCH_DEADLINE_MS) {
     if (progress.pageIndex >= pages.length) {
+      cost.ended = true;
       finishAnnotation_(progress);
       return;
     }
@@ -210,7 +233,19 @@ function processAnnotationBatch_() {
     );
 
     try {
-      var result = callAnnotateApi_({
+      // 記録を読めないときは送らず、ほかの失敗と同じく再試行に回す
+      if (!cost.meter) {
+        cost.meter = openCostMeter_(
+          annotateCostWork_(progress.work), estimateAnnotatePagesYen, progress.costRatio);
+      }
+      if (cost.meter.exceeds(chunk)) {
+        if (!isSameRun(getAnnotateProgress(), progress)) return;
+        cost.ended = true;
+        stopAnnotationAtCostLimit_(progress, cost.meter.limit);
+        return;
+      }
+
+      var payload = {
         drive_file_id: progress.fileId,
         volume: chunk[0].volume,
         title: progress.title,
@@ -230,6 +265,9 @@ function processAnnotationBatch_() {
             })
           };
         })
+      };
+      var result = callWithCostMeter_(cost.meter, chunk, function () {
+        return callAnnotateApi_(payload);
       });
 
       if (!isSameRun(getAnnotateProgress(), progress)) return;
@@ -249,6 +287,9 @@ function processAnnotationBatch_() {
       progress.context = result.context;
       progress.sceneCount += result.scene_count;
       progress.failureCount = 0;
+      progress.lastError = '';
+      // 自動の再開の直後の1回も、実績に合わせて見積もる
+      progress.costRatio = cost.meter.ratio();
       saveAnnotateProgress_(progress);
       showProgressToast_(spreadsheet, annotateProgressMessage_(progress), 'AI分析 実行中');
     } catch (error) {
@@ -280,6 +321,21 @@ function processAnnotationBatch_() {
     annotateProgressMessage_(progress) + '\n約1分後に自動で再開します（PC を閉じても進みます）',
     'AI分析 一時停止中'
   );
+}
+
+/**
+ * 費用の上限で止める。進捗は残し、自動では再開しない（人が見込みを確かめ直してから続ける）。
+ * @param {Object} progress 進捗
+ * @param {number} limit 上限（円）
+ * @private
+ */
+function stopAnnotationAtCostLimit_(progress, limit) {
+  progress.lastError = '費用の上限（' + limit + ' 円）に達するので、続きを送らずに止まりました。\n' +
+    'メニュー「AIで物語構造を分析」で、残りの見込みを確かめてから続けられます';
+  saveAnnotateProgress_(progress);
+  removeAnnotateTriggers_();
+  SpreadsheetApp.getActiveSpreadsheet().toast(progress.lastError, 'AI分析（費用の上限）', 60);
+  writeProcessStatus_('AI分析 費用の上限で停止 … ' + progress.title);
 }
 
 /**
@@ -439,8 +495,8 @@ var ANNOTATED_FIELDS = [
  * 「2巻 第1話」のように巻を付けて見分ける。
  *
  * @param {string} work 作品名
- * @return {Array<{volume: string, title: string, label: string, filled: number}>}
- *     話の一覧（出現順）。filled はシーン番号か値が入っているコマの数
+ * @return {Array<{volume: string, title: string, label: string, filled: number, pageCount: number}>}
+ *     話の一覧（出現順）。filled はシーン番号か値が入っているコマの数、pageCount はコマのあるページの数
  * @private
  */
 function listAnnotateChapters_(work) {
@@ -452,6 +508,7 @@ function listAnnotateChapters_(work) {
     .getValues();
   var byKey = {};
   var volumeCount = {};
+  var seenPages = {};
   var chapters = [];
   values.forEach(function (row) {
     if (!sameWork(row[PANELS_COL.WORK - 1], work)) return;
@@ -460,11 +517,16 @@ function listAnnotateChapters_(work) {
     var volume = String(row[PANELS_COL.VOLUME - 1] || '');
     var key = volume + '\u0000' + title;
     if (!byKey[key]) {
-      byKey[key] = { volume: volume, title: title, label: title, filled: 0 };
+      byKey[key] = { volume: volume, title: title, label: title, filled: 0, pageCount: 0 };
       volumeCount[title] = (volumeCount[title] || 0) + 1;
       chapters.push(byKey[key]);
     }
     if (row[PANELS_COL.DELETED - 1] === true) return;
+    var pageKey = key + '\u0000' + row[PANELS_COL.PAGE - 1];
+    if (!seenPages[pageKey]) {
+      seenPages[pageKey] = true;
+      byKey[key].pageCount += 1;
+    }
     var filled = ANNOTATED_FIELDS.some(function (field) {
       return String(row[PANELS_COL[field] - 1] || '') !== '';
     });
@@ -700,7 +762,8 @@ function annotateProgressMessage_(progress) {
     (progress.characterCount || 0) + '人  ' +
     elapsedLabel_(progress.startedAt) +
     (progress.failureCount > 0
-      ? '\n（連続失敗 ' + progress.failureCount + '回）' : '');
+      ? '\n（連続失敗 ' + progress.failureCount + '回）' : '') +
+    (progress.lastError ? '\n' + progress.lastError : '');
 }
 
 /** 保存された進捗を返す。 */

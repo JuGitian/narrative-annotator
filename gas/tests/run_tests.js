@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -2921,6 +2921,41 @@ test('別名: AI が読み取った人物の一覧も本名にそろえる（名
     norm(context.canonicalCharacterNames(['おじいさん', '巳之助', '区長', '区長'], map)),
     ['巳之助', '区長']
   );
+});
+
+/** 漫画の count ページ分。見込みはページの数だけで決まる。 */
+const mangaPages = (count) => Array.from({ length: count }, (_, i) => ({ page: i + 1, panels: [] }));
+
+/** 実際に送るのと同じ分け方（4 ページずつ）で足した、漫画の費用の見込み（円）。 */
+const mangaYen = (count, model, day) => context.annotatePageChunks(mangaPages(count), 4).reduce(
+  (sum, chunk) => sum + context.estimateAnnotatePagesYen(chunk, model, day || '2026-12-26'), 0);
+
+test('漫画の費用: 見込みは、第1話（58 ページ・入力 95,437・出力 8,471 トークン）の実績を下回らず、3 割増しまで', () => {
+  const actual = (95437 * 0.30 + 8471 * 2.50) / 1e6 * 160;
+  const yen = mangaYen(58, 'gemini-3.5-flash-lite');
+  assert.ok(yen >= actual && yen <= actual * 1.3, '見込み ' + yen + ' / 実績 ' + actual);
+});
+
+test('漫画の費用: 入力・出力のどちらも、単独で第1話の実績を下回らない（単価の比が違うモデルでも少なく見ない）', () => {
+  const tokens = context.annotatePagesTokens;
+  const total = context.annotatePageChunks(mangaPages(58), 4).map((chunk) => tokens(chunk.length))
+    .reduce((sum, t) => ({ input: sum.input + t.input, output: sum.output + t.output }));
+  assert.ok(total.input >= 95437 && total.input <= 95437 * 1.3, '入力 ' + total.input);
+  assert.ok(total.output >= 8471 && total.output <= 8471 * 1.3, '出力 ' + total.output);
+});
+
+test('漫画の費用: flash-lite 以外は出力に倍率を掛け、単価は日付で変わる', () => {
+  const t = context.annotatePagesTokens(4);
+  const expected = (t.input * 0.75 + t.output * 2.1 * 3.75) / 1e6 * 160;
+  assert.ok(Math.abs(mangaYen(4, 'gemini-3.8-flash') - expected) < 1e-9);
+  assert.ok(Math.abs(mangaYen(4, 'gemini-3.8-flash', '2027-01-01') - expected * 2) < 1e-9);
+  assert.strictEqual(mangaYen(4, ''), mangaYen(4, 'gemini-3.5-flash-lite'), '空は既定のモデル');
+});
+
+test('漫画の費用: ページは送る順に、端数も落とさず分ける', () => {
+  const chunks = norm(context.annotatePageChunks(mangaPages(9), 4));
+  assert.deepStrictEqual(chunks.map((c) => c.map((p) => p.page)), [[1, 2, 3, 4], [5, 6, 7, 8], [9]]);
+  assert.deepStrictEqual(norm(context.annotatePageChunks([], 4)), []);
 });
 
 let failed = 0;

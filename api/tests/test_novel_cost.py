@@ -1,18 +1,21 @@
-"""小説の分析の費用（応答に載せる使用量と、GAS の単価の表）のテスト。モデルは呼ばない。"""
+"""小説・漫画の分析の費用（応答に載せる使用量と、GAS の単価の表）のテスト。モデルは呼ばない。"""
 
+import io
 import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import pypdfium2 as pdfium
 import pytest
 from fastapi.testclient import TestClient
 
 from api.annotator.text_llm import TextSceneAnnotator
 from api.annotator.usage import collect_usage, log_usage
 from api.annotator.vertex import KNOWN_MODELS
-from api.main import app, get_text_annotator
+from api.annotator.vlm import VlmSceneAnnotator
+from api.main import app, get_annotator, get_drive_downloader, get_text_annotator
 
 GAS_COST_FILE = Path(__file__).parents[2] / "gas" / "NovelCostLogic.gs"
 
@@ -73,6 +76,46 @@ def test_annotate_text_returns_the_usage_of_the_call(client: TestClient) -> None
 
     assert body["usage"]["input_tokens"] == 5000
     assert body["usage"]["cost_usd"] == pytest.approx(5000 * 0.30 / 1e6 + 1000 * 2.50 / 1e6)
+
+
+def _one_page_pdf(_file_id: str) -> bytes:
+    pdf = pdfium.PdfDocument.new()
+    pdf.new_page(595, 842)
+    buffer = io.BytesIO()
+    pdf.save(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("has_usage", [True, False])
+def test_annotate_returns_the_usage_of_the_call(
+    monkeypatch: pytest.MonkeyPatch, has_usage: bool
+) -> None:
+    """漫画の /annotate も、/annotate-text と同じ形の使用量を返す。取れなければ None。"""
+    monkeypatch.setenv("API_KEY", "k")
+    response = _response(6000, 600, thinking=400, text=json.dumps(SCENES))
+    if not has_usage:
+        response.usage_metadata = None
+    annotator = VlmSceneAnnotator("gemini-3.5-flash-lite")
+    annotator._client = SimpleNamespace(
+        models=SimpleNamespace(generate_content=lambda **_: response)
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_annotator, lambda: annotator)
+    monkeypatch.setitem(app.dependency_overrides, get_drive_downloader, lambda: _one_page_pdf)
+
+    body = TestClient(app).post("/annotate", headers={"X-Api-Key": "k"}, json={
+        "drive_file_id": "dummy",
+        "taxonomy": {"version": "t", "categories": [{"domain": "甲", "mid": "到来", "subs": ["初出"]}]},
+        "pages": [{"page": 1, "panels": [{"panel_id": "a", "koma": 1, "bbox": [0, 0, 1, 1]}]}],
+    }).json()
+
+    assert body["panels"][0]["subject"] == "太郎"
+    if not has_usage:
+        assert body["usage"] is None
+        return
+    assert body["usage"] == {
+        "input_tokens": 6000, "cached_tokens": 0, "output_tokens": 600, "thinking_tokens": 400,
+        "cost_usd": pytest.approx((6000 * 0.30 + 1000 * 2.50) / 1e6),
+    }
 
 
 def test_gas_prices_match_the_api_prices() -> None:

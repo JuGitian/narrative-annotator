@@ -535,6 +535,16 @@ class AnnotatedPanelOut(BaseModel):
     panel_emotions: str = ""
 
 
+class LlmUsageOut(BaseModel):
+    """1回の依頼で使ったトークン数と概算の費用。"""
+
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    thinking_tokens: int
+    cost_usd: float
+
+
 class AnnotateResponse(BaseModel):
     """POST /annotate のレスポンス。"""
 
@@ -547,6 +557,8 @@ class AnnotateResponse(BaseModel):
     # 用意しなくても分析できるようにするため）
     characters: list[str]
     panels: list[AnnotatedPanelOut]
+    # GAS が費用の上限で止まるために使う。使用量が取れなければ None
+    usage: LlmUsageOut | None = None
 
 
 @app.post(
@@ -564,6 +576,8 @@ def annotate(
     複製して返す。どのシーンにも割り当たらなかったコマも空の行として返し、
     シートの行と1対1を保つ。
     """
+    from api.annotator.usage import collect_usage
+
     model = _vision_model_or_400(request.model)
     taxonomy = _taxonomy_or_400(request.taxonomy)
     emotions = EmotionTaxonomy.from_dict(request.emotions)
@@ -592,15 +606,16 @@ def annotate(
         if rendered.get(page.page) is not None
     ]
 
-    scenes = annotator.annotate_pages(
-        pages_for_model,
-        taxonomy,
-        request.characters,
-        request.context,
-        request.start_scene,
-        emotions,
-        model=model,
-    )
+    with collect_usage() as usage:
+        scenes = annotator.annotate_pages(
+            pages_for_model,
+            taxonomy,
+            request.characters,
+            request.context,
+            request.start_scene,
+            emotions,
+            model=model,
+        )
 
     panel_refs = [
         PanelRef(panel_id=panel.panel_id, koma=panel.koma, page=page.page)
@@ -635,6 +650,7 @@ def annotate(
         context=context,
         characters=new_characters,
         panels=[AnnotatedPanelOut(**row) for row in rows],
+        usage=usage.total(),
     )
 
 
@@ -911,16 +927,6 @@ class AnnotatedParagraphOut(BaseModel):
     viewpoint: str = ""
     flashback: bool = False
     speaker: str = ""
-
-
-class LlmUsageOut(BaseModel):
-    """1回の依頼で使ったトークン数と概算の費用。"""
-
-    input_tokens: int
-    cached_tokens: int
-    output_tokens: int
-    thinking_tokens: int
-    cost_usd: float
 
 
 class AnnotateTextResponse(BaseModel):

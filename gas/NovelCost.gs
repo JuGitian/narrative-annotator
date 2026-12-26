@@ -1,8 +1,9 @@
 /**
- * 小説の分析の費用: 始める前の確認と、実績の積み上げ（計算は NovelCostLogic.gs）。
+ * AI 分析の費用: 始める前の確認と、実績の積み上げ。小説と漫画で共用する
+ * （計算は、小説が NovelCostLogic.gs、漫画が AnnotateCostLogic.gs）。
  */
 
-// 上限（円）を決めるスクリプト プロパティ
+// 上限（円）を決めるスクリプト プロパティ。名前は小説向けだが、漫画の分析にも使う
 var NOVEL_COST_LIMIT_KEY = 'NOVEL_COST_LIMIT_YEN';
 
 // 作品の元データフォルダに置く、実績の記録。
@@ -21,7 +22,7 @@ function novelCostDay_() {
 }
 
 /**
- * 分析を始める前に、残りの量と費用の見込みを示して確かめる。上限を超えるなら始めない。
+ * 小説の分析を始める前に、残りの量と費用の見込みを示して確かめる。上限を超えるなら始めない。
  * @param {GoogleAppsScript.Base.Ui} ui 画面
  * @param {Object} work works の1件
  * @param {Array<Object>} chunks 残りの送る分（remainingTextChunks の結果。1 つ以上）
@@ -29,6 +30,40 @@ function novelCostDay_() {
  * @private
  */
 function confirmNovelCost_(ui, work, chunks) {
+  var chapters = {};
+  var paragraphs = 0;
+  var chars = 0;
+  chunks.forEach(function (chunk) {
+    chapters[JSON.stringify([chunk.volume, chunk.title])] = true;
+    paragraphs += chunk.paragraphs.length;
+    chars += textChunkChars(chunk);
+  });
+  return confirmCost_(ui, work, {
+    title: 'AIで物語構造を分析（小説）',
+    remaining: '残り ' + Object.keys(chapters).length + ' 章・' + paragraphs + ' 段落・約 ' +
+      withThousands_(chars) + ' 字（API の呼び出し ' + chunks.length + ' 回）',
+    estimate: function (model, day) {
+      return chunks.reduce(function (sum, chunk) {
+        return sum + estimateTextChunkYen(chunk, model, day);
+      }, 0);
+    },
+    note: function () { return ''; },
+    stopUnit: '次の章'
+  });
+}
+
+/**
+ * 残りの量と費用の見込みを示して確かめる（小説・漫画で共通）。
+ * 単価の分からないモデルと、見込みが上限を超えるときは始めない。
+ * @param {GoogleAppsScript.Base.Ui} ui 画面
+ * @param {{name: string, model: string}} work 作品
+ * @param {{title: string, remaining: string, estimate: function(string, string): number,
+ *     note: function(string, string): string, stopUnit: string}} plan 画面の題・残りの量の文・
+ *     見込み（円）・添える文・上限で送らずに止まるもの。関数はモデルと日付を受け取る
+ * @return {boolean} 始めてよければ true
+ * @private
+ */
+function confirmCost_(ui, work, plan) {
   var day = novelCostDay_();
   var model = String(work.model || '').trim();
   if (!novelModelPrice(model, day)) {
@@ -38,22 +73,12 @@ function confirmNovelCost_(ui, work, chunks) {
     return false;
   }
 
-  var chapters = {};
-  var paragraphs = 0;
-  var chars = 0;
-  var yen = 0;
-  chunks.forEach(function (chunk) {
-    chapters[JSON.stringify([chunk.volume, chunk.title])] = true;
-    paragraphs += chunk.paragraphs.length;
-    chars += textChunkChars(chunk);
-    yen += estimateTextChunkYen(chunk, model, day);
-  });
+  var yen = plan.estimate(model, day);
   var limit = readNovelCostLimit_();
   var spent = readNovelCost_(work.name).total;
-  var summary = '残り ' + Object.keys(chapters).length + ' 章・' + paragraphs + ' 段落・約 ' +
-    withThousands_(chars) + ' 字（API の呼び出し ' + chunks.length + ' 回）\n' +
+  var summary = plan.remaining + '\n' +
     '費用の見込み 約 ' + Math.ceil(yen) + ' 円（' + (model || NOVEL_DEFAULT_MODEL + '。既定') +
-    '、1 ドル ' + NOVEL_YEN_PER_USD + ' 円）\n' +
+    '、1 ドル ' + NOVEL_YEN_PER_USD + ' 円）\n' + plan.note(model, day) +
     (spent > 0 ? 'この作品のこれまでの実績 ' + spent.toFixed(1) + ' 円\n' : '');
 
   if (yen > limit) {
@@ -63,8 +88,8 @@ function confirmNovelCost_(ui, work, chunks) {
       ui.ButtonSet.OK);
     return false;
   }
-  return ui.alert('AIで物語構造を分析（小説）',
-    summary + '上限 ' + limit + ' 円（達したら、次の章を送らずに止まります）\n\n始めますか？',
+  return ui.alert(plan.title,
+    summary + '上限 ' + limit + ' 円（達したら、' + plan.stopUnit + 'を送らずに止まります）\n\n始めますか？',
     ui.ButtonSet.OK_CANCEL) === ui.Button.OK;
 }
 
@@ -75,12 +100,14 @@ function withThousands_(value) {
 
 /**
  * 実行中の費用を数える入れ物を作る。
- * @param {Object} work works の1件
- * @return {Object} next（次の 1 回の見込み）・exceeds（次を送ると上限を超えるか）・
+ * @param {{name: string, model: string}} work 作品
+ * @param {function(Object, string, string): number} estimateYen 1 回分・モデル・日付から、見込み（円）を出す関数
+ * @param {number=} startRatio 前の実行から引き継ぐ「実績 ÷ 見込み」の比（ratio の値）。無ければ 1
+ * @return {Object} limit（上限）・ratio（実績 ÷ 見込みの比。1 以上）・exceeds（次を送ると上限を超えるか）・
  *     add（かかった分を足す）・save（Drive に書く）
  * @private
  */
-function openNovelCostMeter_(work) {
+function openCostMeter_(work, estimateYen, startRatio) {
   var limit = readNovelCostLimit_();
   var day = novelCostDay_();
   var saved = readNovelCost_(work.name);
@@ -88,12 +115,16 @@ function openNovelCostMeter_(work) {
   // この実行の実績と見込み。実績のほうが高ければ、その比で次の 1 回を見積もる
   var actual = 0;
   var estimated = 0;
-  var estimate = function (chunk) { return estimateTextChunkYen(chunk, model, day); };
+  var estimate = function (chunk) { return estimateYen(chunk, model, day); };
+  var ratio = function () {
+    return estimated > 0 ? Math.max(1, actual / estimated) : startRatio || 1;
+  };
   return {
+    limit: limit,
+    ratio: ratio,
     exceeds: function (chunk) {
-      var ratio = estimated > 0 ? Math.max(1, actual / estimated) : 1;
       // 1e-6 は、小数の計算の誤差の分
-      return saved.since + estimate(chunk) * ratio > limit + 1e-6;
+      return saved.since + estimate(chunk) * ratio() > limit + 1e-6;
     },
     /** result は応答。応答の無い失敗なら null（API の側では費用がかかったかもしれないので、見込みで足す）。 */
     add: function (chunk, result) {
@@ -111,14 +142,45 @@ function openNovelCostMeter_(work) {
     /** ended は、分析が終わったか上限で止まったとき（次は 0 円から数える）。 */
     save: function (ended) {
       if (actual === 0 && !ended) return;
-      try {
-        writeNovelJsonFile_(DriveApp.getFolderById(ensureSourceFolder_(work.name)), NOVEL_COST_NAME,
-          { total: saved.total, since: ended ? 0 : saved.since });
-      } catch (error) {
-        console.warn('分析の費用を記録できませんでした: ' + error.message);
-      }
+      writeNovelCost_(work.name, { total: saved.total, since: ended ? 0 : saved.since });
     }
   };
+}
+
+/**
+ * AI の API を呼び、かかった費用を足す。
+ * @param {Object} meter openCostMeter_ の結果
+ * @param {Object} chunk 送る 1 回分
+ * @param {function(): Object} call API を呼んで応答を返す関数
+ * @return {Object} 応答
+ * @private
+ */
+function callWithCostMeter_(meter, chunk, call) {
+  var result;
+  try {
+    result = call();
+  } catch (error) {
+    // 4xx（上限・入力の誤り）は AI を呼ぶ前に断られるので、費用はかからない
+    if (!/^API エラー \(4/.test(error.message)) meter.add(chunk, null);
+    throw error;
+  }
+  meter.add(chunk, result);
+  return result;
+}
+
+/** 上限と比べる額を 0 円に戻す（これまでの実績の合計は残す）。 @private */
+function resetCostSince_(workName) {
+  var saved = readNovelCost_(workName);
+  if (saved.since > 0) writeNovelCost_(workName, { total: saved.total, since: 0 });
+}
+
+/** 費用の記録を書く。書けなくても分析は止めない。 @private */
+function writeNovelCost_(workName, record) {
+  try {
+    writeNovelJsonFile_(DriveApp.getFolderById(ensureSourceFolder_(workName)), NOVEL_COST_NAME, record);
+  } catch (error) {
+    console.warn('分析の費用を記録できませんでした: ' + error.message);
+  }
 }
 
 /** その作品の費用の記録を読む。無ければ 0。 @private */

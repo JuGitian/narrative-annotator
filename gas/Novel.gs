@@ -437,7 +437,7 @@ function annotateNovelText_(work, volumes, taxonomy) {
   };
   var emotions = readEmotions_();
   var outcome = { status: 'timeout', calls: 0, scenes: 0, restored: 0, unassigned: 0, yen: 0 };
-  var meter = openNovelCostMeter_(work);
+  var meter = openCostMeter_(work, estimateTextChunkYen);
 
   var pending = readPendingTextResult_(work.name);
   if (pending) {
@@ -479,7 +479,7 @@ function annotateNovelChunks_(run, volumes, vocabulary, meter, sent, outcome) {
     if (meter.exceeds(chunk)) { outcome.status = 'limit'; break; }
     if (Date.now() - run.startedAt >= TEXT_ANNOTATE_DEADLINE_MS) break;
 
-    var result = callAnnotateTextApi_(chunk, meter, {
+    var payload = {
       taxonomy: vocabulary.taxonomy,
       emotions: vocabulary.emotions,
       characters: run.characters,
@@ -495,6 +495,9 @@ function annotateNovelChunks_(run, volumes, vocabulary, meter, sent, outcome) {
           break_before: Boolean(paragraph.break_before)
         };
       })
+    };
+    var result = callWithCostMeter_(meter, chunk, function () {
+      return callNovelApi_('/annotate-text', payload);
     });
     chunk.paragraphs.forEach(function (paragraph) { sent[paragraph.paragraph_id] = true; });
     try {
@@ -509,20 +512,6 @@ function annotateNovelChunks_(run, volumes, vocabulary, meter, sent, outcome) {
       chunk.title + ' を分析しました（' + outcome.calls + ' 回目・' + (result.model || '') + '）',
       'AI分析（小説） 実行中');
   }
-}
-
-/** /annotate-text を呼び、かかった費用を足す。 @private */
-function callAnnotateTextApi_(chunk, meter, payload) {
-  var result;
-  try {
-    result = callNovelApi_('/annotate-text', payload);
-  } catch (error) {
-    // 4xx（上限・入力の誤り）は AI を呼ぶ前に断られるので、費用はかからない
-    if (!/^API エラー \(4/.test(error.message)) meter.add(chunk, null);
-    throw error;
-  }
-  meter.add(chunk, result);
-  return result;
 }
 
 /**

@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
+  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -225,6 +225,8 @@ function makeContext(shape) {
   const alertAnswers = [];
   const prompts = [];
 
+  const driveFiles = {};
+
   // シートの列数は種類ごとに違う。定数を読んだあとで本物に差し替える
   let widthForName = () => 12;
 
@@ -310,7 +312,24 @@ function makeContext(shape) {
       getScriptCache: () => null
     },
     DriveApp: {
-      getFolderById: () => ({ getId: () => 'x' }),
+      // フォルダは1つだけ。名前で引けるファイル（費用の記録）を driveFiles に持つ
+      getFolderById: () => ({
+        getId: () => 'x',
+        getFilesByName: (name) => {
+          let rest = name in driveFiles;
+          return {
+            hasNext: () => rest,
+            next: () => {
+              rest = false;
+              return {
+                getBlob: () => ({ getDataAsString: () => driveFiles[name] }),
+                setContent: (content) => { driveFiles[name] = content; }
+              };
+            }
+          };
+        },
+        createFile: (name, content) => { driveFiles[name] = content; }
+      }),
       getFileById: () => ({
         getBlob: () => ({ getContentType: () => 'image/jpeg', getBytes: () => [] })
       }),
@@ -379,6 +398,7 @@ function makeContext(shape) {
   context.__allMenus = allMenus;
   context.__promptAnswers = promptAnswers;
   context.__alertAnswers = alertAnswers;
+  context.__driveFiles = driveFiles;
   context.__prompts = prompts;
   context.__sheet = (kind) => sheets[named(kind)];
   context.__makeSheet = makeSheet;
@@ -3251,7 +3271,8 @@ function walkContext() {
           };
         }),
         characters: [], next_scene: body.start_scene + count,
-        context: '', scene_count: count, model: 'm'
+        context: '', scene_count: count, model: 'm',
+        ...(walk.yen === undefined ? {} : { usage: { cost_usd: walk.yen / 160 } })
       };
     }
   };
@@ -3561,12 +3582,13 @@ test('分析: ビューワーでシーンだけ付けた話も、番号が付け
   assert.ok(walk.alerts.slice(-1)[0].includes('シーン番号'));
 });
 
-test('分析: まだ何も入っていない話は、案内を出さずに始める', () => {
+test('分析: まだ何も入っていない話は、費用の確認だけで始める', () => {
   const walk = walkContext();
   walk.detect('1巻,' + PDF_1);
   const count = walk.alerts.length;
   walk.analyze('第1話');
-  assert.strictEqual(walk.alerts.length, count);
+  assert.strictEqual(walk.alerts.length, count + 1);
+  assert.match(walk.alerts[count], /費用の見込み/);
   assert.ok(walk.sent().length > 0);
 });
 
@@ -4428,6 +4450,168 @@ test('小説の費用: 単価の分からないモデルなら、API を呼ば�
   vm.runInContext('runTextAnnotation()', context);
   assert.strictEqual(context.__calls.length, 0);
   assert.match(lastAlert(context), /単価/);
+});
+
+// ---- 漫画: 分析の費用の見込みと上限（AnnotateCost.gs） ----
+
+/** 1 話 9 ページの巻を取り込み、1 ページずつ送る（9 回の呼び出し）状態を作る。1 回 yen 円かかる。 */
+function mangaCostWalk(limit, yen) {
+  const walk = walkContext();
+  walk.chapters = { 1: '第1話' };
+  walk.detect('1巻,' + PDF_1);
+  walk.run('ANNOTATE_PAGES_PER_CALL = 1;');
+  if (limit !== null) {
+    walk.run(`PropertiesService.getScriptProperties().setProperty('${COST_LIMIT_KEY}', '${limit}')`);
+  }
+  walk.yen = yen;
+  walk.alerts.length = 0;
+  return walk;
+}
+
+const mangaLedger = (walk) => JSON.parse(walk.context.__driveFiles['分析の費用.json']);
+
+/** works の「モデル」列を書き換える。 */
+function setWalkModel(walk, model) {
+  const col = walk.run('WORKS_COL');
+  walk.context.__sheets.works.rows.find((row) => row[col.NAME - 1] === WALK)[col.MODEL - 1] = model;
+}
+
+test('漫画の費用: 始める前に、残りのページ・話・見込み・上限を示し、キャンセルなら API を呼ばず進捗も作らない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.alerts.length = 0;
+  walk.analyze('第1話', ['CANCEL']);
+
+  assert.strictEqual(walk.sent().length, 0);
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+  assert.strictEqual(walk.alerts.length, 1);
+  assert.match(walk.alerts[0], /残り 1 話・4 ページ（API の呼び出し 1 回）/);
+  assert.match(walk.alerts[0], /費用の見込み 約 \d+ 円（gemini-3\.5-flash-lite/);
+  assert.match(walk.alerts[0], /ほかに、まだ何も入っていない話が 1 話・4 ページ（約 \d+ 円）/);
+  assert.match(walk.alerts[0], /上限 100 円/);
+});
+
+test('漫画の費用: 見込みが上限を超えるなら始めず、上げ方を案内する', () => {
+  const walk = mangaCostWalk('1', 1);
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent().length, 0);
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+  assert.match(lastAlert(walk.context), /上限（1 円）を超える/);
+  assert.match(lastAlert(walk.context), /NOVEL_COST_LIMIT_YEN/);
+});
+
+test('漫画の費用: 単価の分からないモデルなら、始めない', () => {
+  const walk = mangaCostWalk(null, 1);
+  setWalkModel(walk, 'some-unknown-model');
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent().length, 0);
+  assert.match(lastAlert(walk.context), /単価/);
+});
+
+test('漫画の費用: 終わりまで進めば、実績が小説と同じファイルに残り、次の話の確認に出る', () => {
+  const walk = mangaCostWalk(null, 2);
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent().length, 9);
+  assert.deepStrictEqual(mangaLedger(walk), { total: 18, since: 0 });
+  walk.analyze('第1話', ['OK', 'CANCEL']);
+  assert.match(lastAlert(walk.context), /これまでの実績 18\.0 円/);
+});
+
+test('漫画の費用: 実績が上限に達しそうなら次を送らずに止まり、自動で再開しない。続きは確かめ直して進む', () => {
+  const walk = mangaCostWalk('100', 30);
+  walk.analyze('第1話');
+
+  // 30 円 × 3 回 = 90 円。次も 30 円なら 100 円を超える
+  assert.strictEqual(walk.sent().length, 3);
+  assert.strictEqual(walk.triggers.length, 0);
+  assert.strictEqual(walk.run('getAnnotateProgress()').pageIndex, 3);
+  assert.match(walk.run('getAnnotateProgress()').lastError, /費用の上限（100 円）/);
+  assert.ok(walk.context.__toasts.some((t) => /費用の上限/.test(t)));
+
+  walk.alerts.length = 0;
+  walk.context.__alertAnswers.push('YES');
+  walk.run('runAnnotation()');
+  walk.drain();
+  assert.match(walk.alerts[1], /残り 1 話・6 ページ（API の呼び出し 6 回）/);
+  assert.strictEqual(walk.sent().length, 6, '確かめ直すと、上限はまた 0 円から数える');
+  assert.strictEqual(mangaLedger(walk).total, 180);
+});
+
+test('漫画の費用: 続きの確認でキャンセルなら、送らずに進捗を残す', () => {
+  const walk = mangaCostWalk('100', 30);
+  walk.analyze('第1話');
+  walk.context.__alertAnswers.push('YES', 'CANCEL');
+  walk.run('runAnnotation()');
+  assert.strictEqual(walk.sent().length, 3);
+  assert.strictEqual(walk.run('getAnnotateProgress()').pageIndex, 3);
+});
+
+test('漫画の費用: 時間切れの自動の再開をまたいで足し、合わせて上限で止まる', () => {
+  // 1 回 100 秒なので、1 実行（4.5 分）で 3 回まで。15 円 × 3 回では上限に届かない
+  const walk = mangaCostWalk('100', 15);
+  useFakeClock(walk.context, 100);
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent().length, 6, '15 円 × 6 回 = 90 円');
+  assert.strictEqual(walk.triggers.length, 0);
+});
+
+test('漫画の費用: エラーで中断した後に確かめ直して再開したら、上限は 0 円から数える', () => {
+  const walk = mangaCostWalk('100', 15);
+  let count = 0;
+  walk.before = (endpoint) => (endpoint === '/annotate' && ++count > 4 ? 'だめ' : null);
+  walk.analyze('第1話');
+  assert.ok(mangaLedger(walk).since >= 60);
+  walk.before = null;
+  walk.context.__alertAnswers.push('YES');
+  walk.run('runAnnotation()');
+  walk.drain();
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null, '残り 5 ページ（75 円）は終わりまで進む');
+});
+
+test('漫画の費用: 使用量を返さない前の版の API では、見込みで数える', () => {
+  const walk = mangaCostWalk(null, undefined);
+  walk.analyze('第1話');
+  const expected = 9 * walk.run("estimateAnnotatePagesYen([{}], '', '2026-12-26')");
+  assert.ok(Math.abs(mangaLedger(walk).total - expected) < 1e-6);
+});
+
+test('漫画の費用: AI を呼ぶ前に断られた分（429）は数えず、応答の無い失敗（500）は見込みで数える', () => {
+  [[429, false], [500, true]].forEach(([code, counted]) => {
+    const walk = mangaCostWalk(null, 5);
+    walk.context.UrlFetchApp.fetch = () => ({ getResponseCode: () => code, getContentText: () => 'だめ' });
+    walk.analyze('第1話');
+    const saved = walk.context.__driveFiles['分析の費用.json'];
+    assert.strictEqual(Boolean(saved && JSON.parse(saved).total > 0), counted, String(code));
+  });
+});
+
+test('漫画の費用: 応答を待つ間に中止しても、かかった分は残る', () => {
+  const walk = mangaCostWalk(null, 5);
+  walk.before = (endpoint) => { if (endpoint === '/annotate') walk.run('clearAnnotateProgress()'); };
+  walk.analyze('第1話');
+  assert.strictEqual(mangaLedger(walk).total, 5);
+});
+
+test('漫画の費用: 分析の途中で費用の記録を読めなければ、送らずに再試行へ回す', () => {
+  const walk = mangaCostWalk(null, 5);
+  walk.run('__read = readNovelCost_; __reads = 0;' +
+    "readNovelCost_ = function (name) { __reads += 1; if (__reads === 3) throw new Error('Drive が読めません'); return __read(name); };");
+  useFakeClock(walk.context, 100);
+  walk.analyze('第1話');
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null, '再試行で終わりまで進む');
+  assert.strictEqual(walk.sent().length, 9);
+  assert.ok(walk.context.__toasts.some((t) => /Drive が読めません/.test(t)));
+});
+
+test('漫画の費用: 最初に送る前に中止され、上限にも達していたら、中止した進捗を復活させない', () => {
+  const walk = mangaCostWalk('100', 5);
+  walk.run(`warmUpApi_ = function () {
+    clearAnnotateProgress();
+    PropertiesService.getScriptProperties().setProperty('${COST_LIMIT_KEY}', '0');
+  };`);
+  walk.analyze('第1話');
+  assert.strictEqual(walk.sent().length, 0);
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
 });
 
 let failed = 0;
