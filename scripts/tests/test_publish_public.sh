@@ -40,6 +40,9 @@ git init -q --bare "$PUB"
 
 AUTHOR_EMAIL="12345+someone@users.noreply.github.com"
 
+# 禁止の文字列の一覧（中身には現れない語を 1 つだけ）。一覧が無いと公開は止まる（下の 11・12）
+printf '# 説明の行\nnever-appears-in-src\n' > "${WORK}/patterns-ok.txt"
+
 # 実行補助: 残りの引数（VAR=値）を環境変数として足して走らせる。終了コードは RC に入る
 run_publish() {
   (
@@ -47,7 +50,7 @@ run_publish() {
     env PUBLIC_REMOTE="$PUB" \
       PUBLIC_AUTHOR_NAME="someone" \
       PUBLIC_AUTHOR_EMAIL="$AUTHOR_EMAIL" \
-      FORBIDDEN_PATTERNS_FILE="${WORK}/no-such-file" \
+      FORBIDDEN_PATTERNS_FILE="${WORK}/patterns-ok.txt" \
       "$@" bash "$SCRIPT"
   ) > "${WORK}/out.log" 2>&1
   RC=$?
@@ -172,6 +175,27 @@ if [[ $RC -eq 0 ]] && grep -qx '    runs-on: ubuntu-latest' <<<"$pub_ci" \
   pass "公開側の CI の runs-on を ubuntu-latest にする（開発用は変えない）"
 else
   fail "公開側の CI の runs-on を ubuntu-latest にする (rc=$RC)"; echo "$pub_ci" >&2; cat "${WORK}/out.log" >&2
+fi
+
+# 11. 禁止の文字列の一覧が無ければ、検査を飛ばして出さずに止める
+#     （12/26、一覧の無いメインのチェックアウトから公開し、検査が黙って飛ばされた）
+echo "追記 2" >> "${SRC}/README.md"
+git -C "$SRC" commit -q -am "追記 2"
+before="$(pub_count)"
+run_publish FORBIDDEN_PATTERNS_FILE="${WORK}/no-such-file"
+if [[ $RC -ne 0 ]] && [[ "$(pub_count)" == "$before" ]] && grep -q "FORBIDDEN_PATTERNS_FILE" "${WORK}/out.log"; then
+  pass "禁止の文字列の一覧が無ければ止める"
+else
+  fail "禁止の文字列の一覧が無ければ止める (rc=$RC)"; cat "${WORK}/out.log" >&2
+fi
+
+# 12. 一覧に、空行とコメント以外の行が無いときも止める
+printf '# 説明だけ\n\n' > "${WORK}/patterns-empty.txt"
+run_publish FORBIDDEN_PATTERNS_FILE="${WORK}/patterns-empty.txt"
+if [[ $RC -ne 0 ]] && [[ "$(pub_count)" == "$before" ]] && grep -q "FORBIDDEN_PATTERNS_FILE" "${WORK}/out.log"; then
+  pass "禁止の文字列の一覧が空なら止める"
+else
+  fail "禁止の文字列の一覧が空なら止める (rc=$RC)"; cat "${WORK}/out.log" >&2
 fi
 
 echo

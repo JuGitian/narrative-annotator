@@ -480,6 +480,8 @@ PUBLIC_AUTHOR_EMAIL="$(gh api user -q '"\(.id)+\(.login)@users.noreply.github.co
 - 内部向けの文書（`docs/CATCHUP.md`）は出しません
 - 出してはいけない文字列（プロジェクト ID・URL など）を `scripts/.publish-forbidden` に
   1行1つで書いておくと、見つかったときに push せずに止まります（このファイルはコミットしない）
+- この一覧が無い・空のときは、検査できないので公開せずに止まります。一覧を置いていない
+  チェックアウト（別の worktree など）から出すときは、`FORBIDDEN_PATTERNS_FILE=<一覧のパス>` で指定します
 - 個人のメールアドレス（noreply・example 以外）が中身にあっても止まります
 
 PDF のラスタライズには AGPL の PyMuPDF ではなく **pypdfium2**（BSD-3-Clause /

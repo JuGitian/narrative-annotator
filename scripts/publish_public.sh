@@ -23,7 +23,8 @@
 #   PUBLIC_SOURCE_REF        出す元のコミット（既定: origin/main。無ければ HEAD）
 #   FORBIDDEN_PATTERNS_FILE  出してはいけない文字列（1行1つ。固定文字列）の一覧
 #                            （既定: scripts/.publish-forbidden。.gitignore 済み。
-#                            プロジェクト ID・URL・スプレッドシート ID などを書く）
+#                            プロジェクト ID・URL・スプレッドシート ID などを書く。
+#                            無い・空なら公開せずに止める）
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,18 +84,22 @@ done
 
 # ---- 出してはいけないものを調べる ----
 problems=0
-if [[ -s "$FORBIDDEN_PATTERNS_FILE" ]]; then
-  # 空行とコメント行を除いた固定文字列で探す
-  patterns="${WORK}/patterns"
+# 空行とコメント行を除いた固定文字列で探す。一覧が無い・空なら、検査できないので出さない
+# （worktree ごとに置く .gitignore 済みのファイルなので、置いていない所から走らせることがある）
+patterns="${WORK}/patterns"
+if [[ -f "$FORBIDDEN_PATTERNS_FILE" ]]; then
   grep -v -e '^[[:space:]]*$' -e '^#' "$FORBIDDEN_PATTERNS_FILE" > "$patterns" || true
-  if [[ -s "$patterns" ]]; then
-    hits="$(cd "$STAGE" && grep -rlF -f "$patterns" . || true)"
-    if [[ -n "$hits" ]]; then
-      echo "ERROR: 出してはいけない文字列が次のファイルにあります（値は表示しません）:" >&2
-      while IFS= read -r f; do echo "  ${f#./}" >&2; done <<< "$hits"
-      problems=1
-    fi
-  fi
+fi
+if [[ ! -s "$patterns" ]]; then
+  echo "ERROR: 出してはいけない文字列の一覧が無いか空です（FORBIDDEN_PATTERNS_FILE=${FORBIDDEN_PATTERNS_FILE}）。" >&2
+  echo "  一覧のある場所を FORBIDDEN_PATTERNS_FILE で指定してください" >&2
+  exit 1
+fi
+hits="$(cd "$STAGE" && grep -rlF -f "$patterns" . || true)"
+if [[ -n "$hits" ]]; then
+  echo "ERROR: 出してはいけない文字列が次のファイルにあります（値は表示しません）:" >&2
+  while IFS= read -r f; do echo "  ${f#./}" >&2; done <<< "$hits"
+  problems=1
 fi
 
 email_hits="$(cd "$STAGE" && grep -rnoE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' . \
