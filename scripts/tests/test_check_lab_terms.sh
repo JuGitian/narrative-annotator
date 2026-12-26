@@ -82,6 +82,13 @@ else
   fail "公開の道具と同じ語の取り出し方を使う"
 fi
 
+# 7. フック（リンク）から直接呼べるよう、実行の権限が付いている（git は権限の無いフックを黙って飛ばす）
+if [[ "$(git -C "$ROOT" ls-files -s scripts/check_lab_terms.sh | cut -d' ' -f1)" == "100755" ]]; then
+  pass "実行の権限が付いている"
+else
+  fail "実行の権限が付いている"
+fi
+
 echo
 echo "${PASSED} passed, ${FAILED} failed"
 [[ $FAILED -eq 0 ]]
