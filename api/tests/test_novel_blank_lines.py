@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from api.novel.blank_lines import boundary_after, find_blank_lines, read_lines
 from api.novel.transcribe import BREAK, Block, PageText, insert_blank_lines, transcribe_document
@@ -86,6 +86,49 @@ class TestReadLines:
     def test_挿絵のあるページは読まない(self) -> None:
         page = _page(FULL)
         ImageDraw.Draw(page).rectangle((60, 60, 200, 300), fill=0)
+
+        assert read_lines(page) is None
+
+
+def _darken_left(page: Image.Image, darkest: int) -> Image.Image:
+    """左へ行くほど紙が暗くなる（スキャンの濃さのむら・のどの影）。"""
+    width = page.width
+    shade = Image.new("L", page.size)
+    shade.putdata([
+        round(255 - (255 - darkest) * (1 - x / width)) for _ in range(page.height) for x in range(width)
+    ])
+    return ImageChops.darker(page, shade)
+
+
+class TestDegradedScans:
+    """かすれ・傾き・濃さのむらのある画像。迷うページは読まない（誤って区切るより、落とす方が直しやすい）。"""
+
+    def test_傾いて行がつながりかけたページは読まない(self) -> None:
+        page = _page([20, 20, 8, 20, 20, 20, 2, 20]).rotate(2, fillcolor=255)
+
+        assert read_lines(page) is None
+        assert find_blank_lines([page]) == [()]
+
+    def test_少しの傾きなら読む(self) -> None:
+        page = _page([20, 20, 0, 20, 20, 20, 20, 20]).rotate(0.5, fillcolor=255)
+
+        assert find_blank_lines([page]) == [(2,)]
+
+    def test_紙が暗い所のあるページは読まない(self) -> None:
+        page = _darken_left(_page(FULL), 120)
+
+        assert read_lines(page) is None
+        assert find_blank_lines([page]) == [()]
+
+    def test_紙が少し黄ばんでいるだけなら読む(self) -> None:
+        page = _darken_left(_page([20, 20, 0, 20, 20, 20, 20, 20]), 215)
+
+        assert find_blank_lines([page]) == [(2,)]
+
+    def test_行の間隔が普段の整数倍からずれた列があるページは読まない(self) -> None:
+        page = _page(FULL)
+        left = page.width - MARGIN - EM + round(PITCH * 0.6)
+        ImageDraw.Draw(page).rectangle((left, MARGIN, left + 12, MARGIN + 300), fill=0)
 
         assert read_lines(page) is None
 

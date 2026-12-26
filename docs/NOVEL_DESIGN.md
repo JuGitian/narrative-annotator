@@ -42,7 +42,7 @@
 - **用途ごとにモデルを選ぶ**: `vision`（漫画の分析・小説の文字起こし）と `text`（小説の分析）。既定は環境変数（`ANNOTATOR_VISION_MODEL`・`ANNOTATOR_TEXT_MODEL`。未設定なら今の `ANNOTATOR_MODEL`）。作品ごとに `works` の「モデル」列で上書きできる。どのモデルで付けたかは、今までどおり `_meta` に残す。
 - 文字起こしの誤りは、青空文庫の本文を縦書きの画像に組んで読ませ、文字誤り率（CER）で測る。フォントはライセンスの明らかなもの（OFL など）を実行時に使い、リポジトリには入れない。
 - 単価の表（`api/annotator/vertex.py`）は、採用の前に公式の料金ページで確かめ直す。2.5 系は Vertex での扱いを確かめて、使えないものは外す。3.8-flash の 2027-01-01 からの倍額も反映する。
-- **小説の分析の費用の見込みと上限**（`gas/NovelCostLogic.gs`・`gas/NovelCost.gs`）: 入力 = 1 回 6,500 + 1 字 1 トークン、出力 = 約 1,000 字ごとに 400 + 1 段落 38 + 会話・心の声 1 段落 25 トークン。GAS の単価の表は `vertex.py` と同じにする（`api/tests/test_novel_cost.py` が確かめる）。実績は `/annotate-text` の応答の `usage` を使い、無ければ見込みで数える。
+- **小説の分析の費用の見込みと上限**（`gas/NovelCostLogic.gs`・`gas/NovelCost.gs`）: 入力 = 1 回 6,500 + 1 字 1 トークン、出力 = 約 1,000 字ごとに 400 + 1 段落 38 + 会話・心の声 1 段落 25 トークン（flash-lite 以外は、考える分の出力があるので 2.1 倍。測っていないモデルも同じ。照合は docs/novel-quality-1225.md「費用の見込みの照合」）。GAS の単価の表は `vertex.py` と同じにする（`api/tests/test_novel_cost.py` が確かめる）。実績は `/annotate-text` の応答の `usage` を使い、無ければ見込みで数える。
 
 ## 5. モデルの置き換えの決め方（結果を見る前に決めておく基準）
 

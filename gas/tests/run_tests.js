@@ -1743,6 +1743,29 @@ test('小説の費用: 見込みは、実績（12/25 のゴーシュ 6.80 円・
   assert.ok(lamp >= 4.87 && lamp <= 4.87 * 1.3, 'ランプ ' + lamp);
 });
 
+test('小説の費用: 別の作品（走れメロス）の実績も、flash-lite と 3.8-flash の両方で下回らず 3 割増しまで', () => {
+  // 12/25 0:42 のモデル比較。Google 側の記録をモデルごとに分けた実績（flash-lite 4.09 円・3.8-flash 11.92 円）。
+  // 3.8-flash は考える分の出力があり、同じ本文で出力が flash-lite の 2.0 倍だった
+  const chunks = [46, 29].map((count) => ({
+    paragraphs: Array.from({ length: count }, (_, i) => ({
+      text: 'あ'.repeat(Math.round(9814 / 75)), kind: i < Math.round(48 * count / 75) ? '会話' : '地の文'
+    }))
+  }));
+  const yen = (model) => chunks.reduce(
+    (sum, chunk) => sum + context.estimateTextChunkYen(chunk, model, '2026-12-25'), 0);
+  const lite = yen('gemini-3.5-flash-lite');
+  const flash = yen('gemini-3.8-flash');
+  assert.ok(lite >= 4.09 && lite <= 4.09 * 1.3, 'flash-lite ' + lite);
+  assert.ok(flash >= 11.92 && flash <= 11.92 * 1.3, '3.8-flash ' + flash);
+});
+
+test('小説の費用: 出力の倍率は flash-lite だけ 1。測っていないモデルは多めに見て 3.8-flash と同じ', () => {
+  assert.strictEqual(context.novelOutputFactor('gemini-3.5-flash-lite'), 1);
+  assert.strictEqual(context.novelOutputFactor(''), 1, '空は既定のモデル');
+  assert.strictEqual(context.novelOutputFactor('gemini-3.8-flash'), 2.1);
+  assert.strictEqual(context.novelOutputFactor('gemini-3.1-pro-preview'), 2.1);
+});
+
 test('小説の費用: 単価は日付で変わり（3.8-flash は 2027-01-01 から倍）、知らないモデルは null', () => {
   assert.strictEqual(context.novelModelPrice('gemini-3.8-flash', '2026-12-31').output, 3.75);
   assert.strictEqual(context.novelModelPrice('gemini-3.8-flash', '2027-01-01').output, 7.5);

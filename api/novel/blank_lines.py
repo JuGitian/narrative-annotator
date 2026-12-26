@@ -23,6 +23,16 @@ _NARROW = 0.6
 _RUBY_REACH = 1.6
 # 行の幅のこの倍を超えるまとまりは、挿絵か、傾きでつながった行。そのページは扱わない
 _TOO_WIDE = 1.9
+# 行の幅が行の間隔のこの割合を超えたら、傾きで隣の行とつながりかけている。そのページは扱わない
+# （きれいな組版は 0.5 前後。傾き 1° のスキャンでは行がつながり、1 を超えた）
+_MAX_WIDTH_TO_PITCH = 0.8
+# 行の間隔が、普段の間隔の整数倍からこの割合よりずれたら、汚れ・影・読み違いの列がある。そのページは扱わない
+_GAP_TOLERANCE = 0.15
+# 紙の明るさ（縦と横の帯ごとの、明るい方から 5% の画素の値）がこれより暗い所があれば、
+# 影やむらを字と見分けられない。そのページは扱わない
+_MIN_PAPER = 192
+_PAPER_STRIPS = 16
+_PAPER_QUANTILE = 0.95
 # 行の間隔が普段のこの倍を超えたら空行
 _BLANK_GAP = 1.6
 # 余白を比べるときの、許すずれ（行の間隔に対する割合）。行が足りないことは行数で確かめてあり、
@@ -84,7 +94,10 @@ def read_lines(image: Image.Image) -> PageLines | None:
     Returns:
         行の並び。横書き・挿絵・行の少ないページなど、はっきり読めなければ None。
     """
-    ink = image.convert("L").point([255] * _INK + [0] * (256 - _INK))
+    gray = image.convert("L")
+    if not _paper_is_even(gray):
+        return None
+    ink = gray.point([255] * _INK + [0] * (256 - _INK))
     body = _without_folio(ink)
     box = body.getbbox()
     if box is None:
@@ -112,6 +125,8 @@ def read_lines(image: Image.Image) -> PageLines | None:
         return None
 
     pitch = median(b[0] - a[0] for a, b in zip(starts, starts[1:]))
+    if width > pitch * _MAX_WIDTH_TO_PITCH or not _gaps_are_regular(starts, pitch):
+        return None
     lines = []
     for start, end in reversed(starts):
         top, bottom = _vertical_range(body, start, end)
@@ -120,6 +135,38 @@ def read_lines(image: Image.Image) -> PageLines | None:
         tuple(lines), pitch, width,
         right_margin=image.width - lines[0].left - width, left_margin=lines[-1].left,
     )
+
+
+def _paper_is_even(gray: Image.Image) -> bool:
+    """紙がどこも明るいか。縦と横の帯ごとに、明るい方から 5% の画素の値を紙の明るさとみなす。"""
+    for vertical in (True, False):
+        length = gray.width if vertical else gray.height
+        step = max(1, length // _PAPER_STRIPS)
+        for start in range(0, length - step + 1, step):
+            box = (start, 0, start + step, gray.height) if vertical else (0, start, gray.width, start + step)
+            if _quantile(gray.crop(box).histogram(), _PAPER_QUANTILE) < _MIN_PAPER:
+                return False
+    return True
+
+
+def _quantile(histogram: Sequence[int], ratio: float) -> int:
+    """明るさの度数から、暗い方から ratio の割合の所の値。"""
+    limit = sum(histogram) * ratio
+    count = 0
+    for value, number in enumerate(histogram):
+        count += number
+        if count >= limit:
+            return value
+    return len(histogram) - 1
+
+
+def _gaps_are_regular(starts: Sequence[tuple[int, int]], pitch: float) -> bool:
+    """どの行の間隔も、普段の間隔のほぼ整数倍（空行の分）か。"""
+    for a, b in zip(starts, starts[1:]):
+        ratio = (b[0] - a[0]) / pitch
+        if round(ratio) < 1 or abs(ratio - round(ratio)) > _GAP_TOLERANCE:
+            return False
+    return True
 
 
 def _runs(projection: Sequence[int]) -> list[tuple[int, int]]:

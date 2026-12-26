@@ -35,6 +35,23 @@ var NOVEL_OUTPUT_TOKENS_PER_SCENE = 400;
 var NOVEL_OUTPUT_TOKENS_PER_PARAGRAPH = 38;
 var NOVEL_OUTPUT_TOKENS_PER_SPEECH = 25;
 
+// 出力の倍率。flash-lite 以外は考える分の出力があり、走れメロスの実績で 3.8-flash の出力は
+// flash-lite の 2.0 倍だった（docs/NOVEL_DESIGN.md §4）。測っていないモデルは、少なく見込んで
+// 上限を超えるよりは早めに止まる方がよいので、3.8-flash と同じ 2.1 倍にする
+var NOVEL_OUTPUT_FACTORS = { 'gemini-3.5-flash-lite': 1 };
+var NOVEL_OUTPUT_FACTOR_DEFAULT = 2.1;
+
+/**
+ * モデルの出力のトークン数の倍率（flash-lite を 1 とする）。
+ * @param {string} model モデル。空なら既定のモデル
+ * @return {number} 倍率
+ */
+function novelOutputFactor(model) {
+  var name = String(model || '').trim() || NOVEL_DEFAULT_MODEL;
+  return Object.prototype.hasOwnProperty.call(NOVEL_OUTPUT_FACTORS, name)
+    ? NOVEL_OUTPUT_FACTORS[name] : NOVEL_OUTPUT_FACTOR_DEFAULT;
+}
+
 /**
  * その日のモデルの単価を返す。
  * @param {string} model モデル。空なら既定のモデル
@@ -71,9 +88,9 @@ function estimateTextChunkYen(chunk, model, day) {
     return paragraph.kind && paragraph.kind !== '地の文';
   }).length;
   var input = NOVEL_INPUT_TOKENS_PER_CALL + chars * NOVEL_INPUT_TOKENS_PER_CHAR;
-  var output = Math.ceil(chars / NOVEL_CHARS_PER_SCENE) * NOVEL_OUTPUT_TOKENS_PER_SCENE +
+  var output = (Math.ceil(chars / NOVEL_CHARS_PER_SCENE) * NOVEL_OUTPUT_TOKENS_PER_SCENE +
     chunk.paragraphs.length * NOVEL_OUTPUT_TOKENS_PER_PARAGRAPH +
-    speeches * NOVEL_OUTPUT_TOKENS_PER_SPEECH;
+    speeches * NOVEL_OUTPUT_TOKENS_PER_SPEECH) * novelOutputFactor(model);
   return (input * price.input + output * price.output) / 1e6 * NOVEL_YEN_PER_USD;
 }
 
