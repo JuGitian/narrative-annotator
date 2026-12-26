@@ -151,6 +151,23 @@ function isSameRun(saved, progress) {
 }
 
 /**
+ * 漫画の AI 分析で、まだ送っていないページを返す。
+ *
+ * 止まっている間に、済んだページのコマを全部消したり、前のページにコマを描き足したり
+ * すると、ページの数が変わる。何ページ済んだか（pageIndex）で続きを決めると、次の
+ * ページが漏れるか、済んだページを送り直すので、最後に送ったページの番号で決める。
+ *
+ * @param {Array<{page: number}>} pages 話のページ（ページ順）
+ * @param {{lastPage: (number|undefined), pageIndex: number}} progress 進捗。lastPage の
+ *     無い進捗（前の版で始めたもの）は、済んだページ数で決める
+ * @return {Array<{page: number}>} 残りのページ
+ */
+function remainingAnnotatePages(pages, progress) {
+  if (progress.lastPage === undefined) return pages.slice(progress.pageIndex);
+  return pages.filter(function (page) { return page.page > progress.lastPage; });
+}
+
+/**
  * 同じ PDF が別の巻として取り込まれようとしていないかを調べる。
  *
  * 取り込み済みのページは巻数で見分けるため、巻数だけを変えると同じページが

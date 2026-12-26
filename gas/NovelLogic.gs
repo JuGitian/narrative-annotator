@@ -232,6 +232,50 @@ function applyTextResults(rows, results) {
   return { rows: rows, updated: updated };
 }
 
+/**
+ * 今回の結果のシーン番号が、同じ章の前からあるシーンと重なったら、章の番号を読む順に振り直す。
+ *
+ * 章の途中の段落だけを送り直すと、番号は手前のシーンの続きから付くので、後ろのシーンと
+ * 同じ番号になる。混ざったままだと「シーン値を伝播」で、別のシーンの値に上書きされる。
+ * 重ならなければ、番号は変えない（人が直した番号を動かさない）。
+ *
+ * @param {Array<Array>} rows applyTextResults で書いた後の行（書き換える）
+ * @param {Array<{paragraph_id: string, scene: ?number}>} results 今回書いた結果
+ */
+function separateTextScenes(rows, results) {
+  var added = {};
+  results.forEach(function (entry) {
+    if (entry.scene !== null && entry.scene !== undefined) added[entry.paragraph_id] = true;
+  });
+  var isAdded = function (row) { return Boolean(added[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])]); };
+
+  var chapters = {};
+  rows.forEach(function (row) {
+    if (String(row[PARAGRAPHS_COL.SCENE - 1]) === '') return;
+    if (String(row[PARAGRAPHS_COL.DELETED - 1]).toUpperCase() === 'TRUE') return;
+    var key = JSON.stringify([row[PARAGRAPHS_COL.VOLUME - 1], row[PARAGRAPHS_COL.TITLE - 1]]);
+    (chapters[key] = chapters[key] || []).push(row);
+  });
+
+  Object.keys(chapters).forEach(function (key) {
+    var list = chapters[key];
+    var addedScenes = {};
+    list.filter(isAdded).forEach(function (row) { addedScenes[row[PARAGRAPHS_COL.SCENE - 1]] = true; });
+    var overlaps = list.some(function (row) {
+      return !isAdded(row) && addedScenes[row[PARAGRAPHS_COL.SCENE - 1]];
+    });
+    if (!overlaps) return;
+    renumberScenesPerChapter(list.map(function (row) {
+      return {
+        scene: row[PARAGRAPHS_COL.SCENE - 1],
+        order: row[PARAGRAPHS_COL.PARAGRAPH - 1],
+        // 番号が同じでも、今回のシーンと前からあるシーンを別に数える
+        previousTitle: isAdded(row) ? '今回' : '前から'
+      };
+    })).forEach(function (number, index) { list[index][PARAGRAPHS_COL.SCENE - 1] = number; });
+  });
+}
+
 // ---- 画像・PDF の取り込み ----
 
 // 1回の取り込みで送る PDF のページ数。見開きは分けると 2 ページになり、

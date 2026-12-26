@@ -10,14 +10,16 @@
  * 人が確かめてから次に確かめるまでを、上限の1回分と数える。
  *
  * @param {GoogleAppsScript.Base.Ui} ui 画面
- * @param {{work: string, title: string, volume: string, pageIndex: number}} target 対象の話と、済んだページ数
+ * @param {{work: string, title: string, volume: string, pageIndex: number, lastPage: (number|undefined)}} target
+ *     対象の話と、済んだ所（remainingAnnotatePages）
  * @param {Array<Object>} chapters 作品の話の一覧（listAnnotateChapters_ の結果）
  * @return {boolean} 始めてよければ true
  * @private
  */
 function confirmAnnotateCost_(ui, target, chapters) {
   var work = annotateCostWork_(target.work);
-  var pages = listPagesForTitle_(target.title, target.work, target.volume).slice(target.pageIndex);
+  var pages = remainingAnnotatePages(
+    listPagesForTitle_(target.title, target.work, target.volume), target);
   // 送るページが無ければ費用もかからない（番号の振り直しだけをして終わる）
   if (pages.length === 0) return true;
 

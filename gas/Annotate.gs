@@ -114,6 +114,7 @@ function runAnnotation() {
     work: work,
     fileId: fileId,
     pageIndex: 0,
+    lastPage: 0,
     nextScene: 1,
     context: '',
     sceneCount: 0,
@@ -214,7 +215,8 @@ function annotateRemainingPages_(progress, cost) {
   var taxonomy = readTaxonomy_();
   var emotions = readEmotions_();
   var characters = readCharacters_(progress.work);
-  var pages = listPagesForTitle_(progress.title, progress.work, progress.volume);
+  var pages = remainingAnnotatePages(
+    listPagesForTitle_(progress.title, progress.work, progress.volume), progress);
   // 作品ごとのモデル（works の「モデル」列）。空なら API の既定（用途 vision）
   var registered = findWork_(progress.work);
   var model = registered ? registered.model : '';
@@ -222,15 +224,13 @@ function annotateRemainingPages_(progress, cost) {
   warmUpApi_();
 
   while (Date.now() - startedAt < BATCH_DEADLINE_MS) {
-    if (progress.pageIndex >= pages.length) {
+    if (pages.length === 0) {
       cost.ended = true;
       finishAnnotation_(progress);
       return;
     }
 
-    var chunk = pages.slice(
-      progress.pageIndex, progress.pageIndex + ANNOTATE_PAGES_PER_CALL
-    );
+    var chunk = pages.slice(0, ANNOTATE_PAGES_PER_CALL);
 
     try {
       // 記録を読めないときは送らず、ほかの失敗と同じく再試行に回す
@@ -282,7 +282,9 @@ function annotateRemainingPages_(progress, cost) {
         appendCharacters_(characters, result.characters || [], progress.work)
       );
       progress.characterCount = characters.length;
+      pages = pages.slice(chunk.length);
       progress.pageIndex += chunk.length;
+      progress.lastPage = chunk[chunk.length - 1].page;
       progress.nextScene = result.next_scene;
       progress.context = result.context;
       progress.sceneCount += result.scene_count;
@@ -472,6 +474,8 @@ function renumberScenes(work, previousTitles) {
       title: row[PANELS_COL.TITLE - 1],
       previousTitle: previousTitles ? previousTitles[index] : undefined,
       scene: row[PANELS_COL.SCENE - 1],
+      page: row[PANELS_COL.PAGE - 1],
+      order: row[PANELS_COL.ORDER - 1],
       deleted: row[PANELS_COL.DELETED - 1] === true
     };
   }));

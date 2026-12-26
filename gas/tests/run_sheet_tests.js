@@ -335,7 +335,10 @@ function makeContext(shape) {
       }),
       createFolder: () => ({ getId: () => 'root' })
     },
-    Utilities: { base64Encode: () => '', base64Decode: () => [], formatDate: () => '' },
+    Utilities: {
+      base64Encode: () => '', base64Decode: () => [], formatDate: () => '',
+      newBlob: (bytes, type, name) => ({ name, type, content: '' })
+    },
     LockService: { getDocumentLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
     Session: { getScriptTimeZone: () => 'Asia/Tokyo' },
     MimeType: { PDF: 'application/pdf' },
@@ -1593,35 +1596,18 @@ function fakeAnnotateText(payload) {
 }
 
 /**
- * 小説の作品を登録した状態を作る。Drive の元データフォルダに TXT が1つある。
+ * 偽の Drive を入れる。フォルダは1つ（元データと画像を兼ねる）で、サブフォルダは名前ごとに持つ。
+ * ファイルは context.__files、サブフォルダの中身は context.__subfolders で見られる。
  */
-function novelContext(options) {
-  const opts = options || {};
-  const context = defaultContext();
-  // 分析は _categories が空だと始める前に止まるので、体系を用意しておく
-  context.__sheets._categories = makeSheetWithHeaders('_categories',
-    ['領域', '中カテゴリ', '小カテゴリ', ''], [['甲', '衝突', '口論', '']]);
-  const worksCol = vm.runInContext('WORKS_COL', context);
-  const worksCount = vm.runInContext('WORKS_HEADERS.length', context);
-  const row = new Array(worksCount).fill('');
-  row[worksCol.NAME - 1] = NOVEL;
-  row[worksCol.SUFFIX - 1] = NOVEL;
-  row[worksCol.SOURCE_FOLDER - 1] = 'novel-src';
-  row[worksCol.KIND - 1] = '小説';
-  row[worksCol.MODEL - 1] = opts.model || '';
-  context.__sheets.works.rows.push(row);
-  vm.runInContext('resetWorkSuffixCache_()', context);
-  vm.runInContext('setActiveWork(' + JSON.stringify(NOVEL) + ')', context);
-
-  // Drive: 元データフォルダのファイルと、保存した JSON
-  const files = opts.files
-    ? Object.fromEntries(opts.files.map((f) => [f.id, f]))
-    : { 'txt-1': { id: 'txt-1', name: 'hashire_merosu.txt', content: '本文' } };
-  (opts.extraFiles || []).forEach((f) => { files[f.id] = f; });
+function installFakeDrive(context, files) {
+  let created = 0;
   const fileObject = (f) => ({
     getId: () => f.id, getName: () => f.name,
-    getBlob: () => ({ getDataAsString: () => f.content }),
-    setContent: (content) => { f.content = content; }
+    getBlob: () => ({
+      getDataAsString: () => f.content, getContentType: () => f.type || '', getBytes: () => []
+    }),
+    setContent: (content) => { f.content = content; },
+    setTrashed: () => { delete files[f.id]; }
   });
   const iterator = (list) => {
     let i = 0;
@@ -1657,14 +1643,47 @@ function novelContext(options) {
       },
       getFiles: () => iterator(Object.values(files)),
       getFilesByName: (name) => iterator(Object.values(files).filter((f) => f.name === name)),
-      createFile: (name, content) => {
-        const f = { id: 'json-' + Object.keys(files).length, name, content };
+      // 本物と同じく、名前と中身でも、Blob（ページ画像）でも作れる
+      createFile: (nameOrBlob, content) => {
+        const blob = typeof nameOrBlob === 'object' ? nameOrBlob : { name: nameOrBlob, content };
+        const f = { id: 'json-' + (created += 1), ...blob };
         files[f.id] = f;
         return fileObject(f);
       }
     }),
     getFileById: (id) => fileObject(files[id])
   };
+  context.__files = files;
+  context.__subfolders = subfolders;
+}
+
+/**
+ * 小説の作品を登録した状態を作る。Drive の元データフォルダに TXT が1つある。
+ */
+function novelContext(options) {
+  const opts = options || {};
+  const context = defaultContext();
+  // 分析は _categories が空だと始める前に止まるので、体系を用意しておく
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ', ''], [['甲', '衝突', '口論', '']]);
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  const worksCount = vm.runInContext('WORKS_HEADERS.length', context);
+  const row = new Array(worksCount).fill('');
+  row[worksCol.NAME - 1] = NOVEL;
+  row[worksCol.SUFFIX - 1] = NOVEL;
+  row[worksCol.SOURCE_FOLDER - 1] = 'novel-src';
+  row[worksCol.KIND - 1] = '小説';
+  row[worksCol.MODEL - 1] = opts.model || '';
+  context.__sheets.works.rows.push(row);
+  vm.runInContext('resetWorkSuffixCache_()', context);
+  vm.runInContext('setActiveWork(' + JSON.stringify(NOVEL) + ')', context);
+
+  // Drive: 元データフォルダのファイルと、保存した JSON
+  const files = opts.files
+    ? Object.fromEntries(opts.files.map((f) => [f.id, f]))
+    : { 'txt-1': { id: 'txt-1', name: 'hashire_merosu.txt', content: '本文' } };
+  (opts.extraFiles || []).forEach((f) => { files[f.id] = f; });
+  installFakeDrive(context, files);
 
   // API: 送ったものを記録し、偽の応答を返す
   const calls = [];
@@ -1681,8 +1700,6 @@ function novelContext(options) {
   };
   vm.runInContext("PropertiesService.getScriptProperties().setProperty('API_URL', 'https://api.example');" +
     "PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');", context);
-  context.__files = files;
-  context.__subfolders = subfolders;
   context.__calls = calls;
   context.__novelSheet = () => context.__sheets['paragraphs_' + NOVEL];
   return context;
@@ -3217,8 +3234,12 @@ const PDF_2 = 'FILE_TWO_1234567';
  *
  * PDF は 9 ページ（1 = 表紙、2〜5 = 第1話、6〜9 = 第2話）、1ページ3コマ。
  * 分析は 2 コマで1シーンを返す。話の境目・コマ数・応答は walk.* で変えられる。
+ *
+ * @param {{realDrive: boolean}=} options realDrive なら、ページ画像と AI の記録の保存を
+ *     空の関数に差し替えず、偽の Drive に書かせる
  */
-function walkContext() {
+function walkContext(options) {
+  const realDrive = Boolean(options && options.realDrive);
   const context = defaultContext();
   const run = (code) => vm.runInContext(code, context);
   const triggers = [];
@@ -3276,10 +3297,11 @@ function walkContext() {
       };
     }
   };
+  walk.answers = answers;
   context.UrlFetchApp = {
-    fetch: (url, options) => {
+    fetch: (url, params) => {
       const endpoint = url.replace('http://fake', '');
-      const body = options && options.payload ? JSON.parse(options.payload) : null;
+      const body = params && params.payload ? JSON.parse(params.payload) : null;
       walk.calls.push({ endpoint, body });
       const failed = walk.before ? walk.before(endpoint, body) : null;
       if (failed) return { getResponseCode: () => 500, getContentText: () => failed };
@@ -3292,10 +3314,8 @@ function walkContext() {
   run(`
     PropertiesService.getScriptProperties().setProperty('API_URL', 'http://fake');
     PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');
-    savePageImage_ = function (work, volume, page) { return 'img_' + volume + page; };
     ensureApiCanReadSources = function () {};
     shareSourcesWithApi = function () {};
-    recordAiOutput_ = function () { return true; };
     ensureWorkFolders_ = function () { return { sourceFolderId: 's', pagesFolderId: 'p' }; };
     surveyDuplicateImages_ = function () { return { trashIds: [], files: {} }; };
     trashImageFiles_ = function () { return 0; };
@@ -3303,6 +3323,12 @@ function walkContext() {
     resetWorkSuffixCache_();
     setActiveWork('${WALK}');
     panelsSheetFor_('${WALK}');`);
+  if (realDrive) {
+    installFakeDrive(context, {});
+  } else {
+    run(`savePageImage_ = function (work, volume, page) { return 'img_' + volume + page; };
+      recordAiOutput_ = function () { return true; };`);
+  }
 
   const col = run('PANELS_COL');
   walk.col = col;
@@ -3332,13 +3358,17 @@ function walkContext() {
     context.__promptAnswers.length = 0;
   };
   walk.sent = () => walk.calls.filter((call) => call.endpoint === '/annotate');
-  // ビューワーの編集モードで、2番目の位置にコマを描き足して保存する
-  walk.draw = (page, panelId) => {
+  // ビューワーの編集モードで、1ページのコマを change で書き換えて保存する
+  walk.edit = (page, change) => {
     const edits = norm(run(`getViewerData('${WALK}', '1巻', ${page})`)).panels
       .map((panel) => ({ panelId: panel.panelId, bbox: panel.bbox, deleted: false }));
-    edits.splice(1, 0, { panelId, bbox: [0.5, 0.5, 0.3, 0.3], deleted: false });
+    change(edits);
     run(`saveEdits('${WALK}', '1巻', ${page}, ${JSON.stringify(edits)})`);
   };
+  // 2番目の位置にコマを描き足して保存する
+  walk.draw = (page, panelId) => walk.edit(page, (edits) => {
+    edits.splice(1, 0, { panelId, bbox: [0.5, 0.5, 0.3, 0.3], deleted: false });
+  });
   walk.alerts = context.__alerts;
   walk.context = context;
   return walk;
@@ -4612,6 +4642,348 @@ test('漫画の費用: 最初に送る前に中止され、上限にも達して
   walk.analyze('第1話');
   assert.strictEqual(walk.sent().length, 0);
   assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+});
+
+// ---- 最初の 1 作品の通し（取り込む → 直す → 分析 → 一覧で見る → 書き出す） ----
+//
+// 段ごとの試験では、前の段が書いた値を次の段が読む所を確かめられない。1 作品を
+// メニューの順に最後まで流し、段のあとごとに、行・ID・シーン番号・費用・作品の列を確かめる。
+// 「一覧で見る」はビューワー・「データの状況を確認」・「AI と人の値を比べる」、「書き出す」は
+// シートの「ファイル → ダウンロード → .csv」（専用のメニューは無い。README.md §5）。
+
+/** 開いているシートを CSV でダウンロードしたときの中身を、見出し → 表示の文字 の行で返す。 */
+function downloadedRows(sheet) {
+  const text = (value) => (value === undefined || value === null ? ''
+    : typeof value === 'boolean' ? String(value).toUpperCase() : String(value));
+  return sheet.rows.filter((row) => row.some((value) => text(value) !== ''))
+    .map((row) => Object.fromEntries(Array.from(sheet.rows[-1]).map((header, i) => [header, text(row[i])])));
+}
+
+/** 作品の費用の記録。 */
+const costLedger = (context) =>
+  JSON.parse(Object.values(context.__files).find((f) => f.name === '分析の費用.json').content);
+
+/** 重なりが無いことを確かめる。 */
+function assertUnique(values, what) {
+  assert.deepStrictEqual(values.filter((value, i) => values.indexOf(value) !== i), [], what + 'が重なっている');
+}
+
+/**
+ * 読む順に並べたシーン番号が、1 から始まり、抜けも戻りも無いことを確かめる。
+ * synopses は同じ並びのあらすじ（シーンごとに違う）。別のシーンが同じ番号に混ざれば分かる。
+ */
+function assertScenesInOrder(scenes, synopses, what) {
+  scenes.forEach((scene, i) => assert.strictEqual(synopses[i], synopses[scenes.indexOf(scene)],
+    what + 'で、別のシーンが同じ番号になっている: ' + scenes.join(',')));
+  scenes.map(Number).forEach((scene, i) => {
+    const previous = i === 0 ? 0 : Number(scenes[i - 1]);
+    assert.ok(scene === previous + 1 || (i > 0 && scene === previous),
+      what + 'のシーン番号が読む順になっていない: ' + scenes.join(','));
+  });
+}
+
+/** 漫画の生きているコマを、ビューワーと同じ読む順で返す。 */
+function livePanels(walk, title) {
+  const col = walk.col;
+  return walk.rows('1巻', title).filter((row) => row[col.DELETED - 1] !== true)
+    .sort((a, b) => a[col.PAGE - 1] - b[col.PAGE - 1] || a[col.ORDER - 1] - b[col.ORDER - 1]);
+}
+
+/** /annotate に送ったページの番号（送った順）。 */
+const sentPages = (walk) => walk.sent().flatMap((call) => call.body.pages.map((page) => page.page));
+
+test('最初の 1 作品（漫画）: 取り込む → 直す → 分析 → 見る → 書き出す が、時間切れと失敗をまたいで通る', () => {
+  const walk = walkContext({ realDrive: true });
+  const { context, col, run } = walk;
+  // 1 回の呼び出しに 100 秒かかり、数回ごとに時間切れになって自動で再開する
+  useFakeClock(context, 100);
+  run('DETECT_PAGES_PER_CALL = 2; ANNOTATE_PAGES_PER_CALL = 1;');
+
+  // --- 取り込む。検出は 1 度失敗し、間をあけて自動で送り直す
+  let detects = 0;
+  walk.before = (endpoint) => (endpoint === '/detect' && (detects += 1) === 2 ? '時間切れ' : null);
+  walk.detect('1巻,' + PDF_1);
+  walk.before = null;
+
+  assert.strictEqual(run('getDetectProgress()'), null, '取り込みが終わりまで進む');
+  assert.strictEqual(walk.rows().length, 24, '8 ページ × 3 コマ');
+  assertUnique(walk.values(walk.rows(), 'PANEL_ID'), 'panel_id ');
+  assert.deepStrictEqual(walk.values(walk.rows(), 'KOMA'), range(1, 24));
+  assert.ok(walk.values(walk.rows(), 'WORK').every((work) => work === WALK));
+  const pcol = run('PAGES_COL');
+  const pageSheet = context.__sheets['pages_' + WALK];
+  const pages = pageSheet.rows.filter((row) => row[pcol.PAGE - 1]);
+  assert.deepStrictEqual(pages.map((row) => row[pcol.PAGE - 1]), range(1, 9), 'ページの行は 1 ページに 1 つ');
+  assert.ok(pages.slice(1).every((row) => row[pcol.IMAGE_FILE_ID - 1] && row[pcol.WORK - 1] === WALK));
+
+  // --- 人が直す: p2 の 1 コマを消して 1 コマの枠を動かし、p3 の頭に漏れていた 2 コマを描き足す
+  const [removed, moved] = walk.values(walk.rows().slice(0, 2), 'PANEL_ID');
+  const detected = Object.fromEntries(walk.rows().map((row) => [row[col.PANEL_ID - 1], row[col.BBOX_AI - 1]]));
+  walk.edit(2, (edits) => { edits[0].deleted = true; edits[1].bbox = [0.2, 0.2, 0.5, 0.5]; });
+  walk.edit(3, (edits) => edits.unshift(
+    { panelId: 'p003-new1', bbox: [0.5, 0.05, 0.2, 0.1], deleted: false },
+    { panelId: 'p003-new2', bbox: [0.1, 0.05, 0.2, 0.1], deleted: false }));
+  run(`charactersSheetFor_('${WALK}')`);
+  const roster = context.__sheets['_characters_' + WALK];
+  roster.rows.splice(0, roster.rows.length, ['斉藤', '研修医', '', '']);
+
+  assert.strictEqual(walk.rows().length, 26, '消したコマの行も残る');
+  assert.strictEqual(livePanels(walk).length, 25);
+  assertUnique(walk.values(walk.rows(), 'PANEL_ID'), 'panel_id ');
+  assert.deepStrictEqual(walk.values(livePanels(walk), 'KOMA'), range(1, 25), '読む順の通し番号');
+  walk.rows().forEach((row) => assert.strictEqual(row[col.BBOX_AI - 1], detected[row[col.PANEL_ID - 1]] || ''));
+
+  // --- AI 分析（1 回 2 円）。応答は、人が別名に書いた「研修医」で返す
+  walk.yen = 2;
+  const answer = walk.answers['/annotate'];
+  walk.answers['/annotate'] = (body) => {
+    const result = answer(body);
+    result.characters = ['研修医', '院長'];
+    result.panels.forEach((panel) => Object.assign(panel, {
+      subject: '研修医', object: '院長', scene_characters: '研修医,院長', panel_characters: '研修医',
+      scene_emotions: '研修医:驚く:院長', panel_emotions: '', confidence: 0.8
+    }));
+    return result;
+  };
+  let resumes = 0;
+  const drain = walk.drain;
+  walk.drain = () => { resumes += walk.triggers.length; drain(); };
+  walk.analyze('第1話');
+  walk.analyze('第2話');
+
+  assert.ok(resumes >= 2, 'どちらの話も時間切れをまたぐ');
+  assert.strictEqual(run('getAnnotateProgress()'), null);
+  assert.deepStrictEqual(sentPages(walk), range(2, 9), 'どのページも 1 度だけ送る');
+  const sentPanels = walk.sent().flatMap((call) => call.body.pages.flatMap((page) => page.panels));
+  assert.deepStrictEqual(sentPanels.map((panel) => panel.panel_id), walk.values(livePanels(walk), 'PANEL_ID'),
+    '消したコマは送らず、描き足したコマも読む順に送る');
+  assert.deepStrictEqual(sentPanels[0], { panel_id: moved, koma: 1, bbox: [0.2, 0.2, 0.5, 0.5] }, '直した枠を送る');
+
+  assert.strictEqual(walk.rows().length, 26, '分析で行は増えない');
+  assert.ok(livePanels(walk).every((row) => row[col.SUBJECT - 1] === '斉藤' && row[col.SCENE - 1] !== ''), '漏れるコマが無い');
+  assert.ok(walk.rows().filter((row) => row[col.PANEL_ID - 1] === removed).every((row) => row[col.SCENE - 1] === ''));
+  ['第1話', '第2話'].forEach((title) => assertScenesInOrder(
+    walk.values(livePanels(walk, title), 'SCENE'), walk.values(livePanels(walk, title), 'SYNOPSIS'), title));
+  // 上限と比べる額（since）は、次に始めるときの確認で 0 円に戻るので、ここでは見ない
+  assert.strictEqual(costLedger(context).total, 16, '2 円 × 8 回。再開で二重に数えない');
+  assert.deepStrictEqual(roster.rows.map((row) => row[0]), ['斉藤', '院長'], '別名を名簿に足さない');
+  const logs = aiLogs(context, 'ai_panels_');
+  assert.strictEqual(logs.length, 2, '話ごとに 1 ファイル（再開しても分かれない）');
+  assert.strictEqual(logs.reduce((sum, log) => sum + log.records.length, 0), 25);
+
+  // --- 一覧で見る: 人が 1 シーンの主語を直してそろえ、ビューワー・状況・比較で見る
+  const second = livePanels(walk, '第1話').filter((row) => row[col.SCENE - 1] === 2);
+  walk.rows().find((row) => second.includes(row))[col.SUBJECT - 1] = '院長';
+  run('propagateSceneValues()');
+  assert.ok(second.every((row) => row[col.SUBJECT - 1] === '院長'));
+  assert.strictEqual(walk.values(walk.rows(), 'SUBJECT').filter((name) => name === '院長').length, second.length,
+    'ほかの話の同じ番号のシーンは変えない');
+
+  const bootstrap = norm(run('getViewerBootstrap(null)'));
+  assert.deepStrictEqual(bootstrap.pages, range(2, 9).map((page) => ({ work: WALK, volume: '1巻', page })));
+  const seen = bootstrap.pages.map((page) => norm(run(`getViewerData('${WALK}', '1巻', ${page.page})`)));
+  assert.deepStrictEqual(seen.flatMap((data) => data.panels.map((panel) => panel.panelId)),
+    walk.values(livePanels(walk), 'PANEL_ID'), 'ビューワーに、消したコマのほかが読む順に出る');
+  assert.deepStrictEqual(seen[0].panels[0].bbox, [0.2, 0.2, 0.5, 0.5]);
+  assert.match(run(`getPageImage('${WALK}', '1巻', 2)`), /^data:image\/jpeg/);
+
+  run('showDataDiagnosis(); showDetectionStatus(); compareAiWithSheet();');
+  const [diagnosis, status] = context.__alerts.slice(-2);
+  assert.ok(diagnosis.includes(WALK + ' / 1巻: 26行 / 8ページ（p.2〜p.9） / 論理削除 1行 / 枠あり 26行'), diagnosis);
+  assert.match(status, /自動再開の予約はありません/);
+  const html = lastOf(context.__dialogs).html;
+  assert.match(html, /突き合わせたコマ: 25（AI の記録だけにある 0・シートだけにある 0）/);
+  assert.match(html, new RegExp('直された所: ' + second.length + ' 件'));
+
+  // --- 書き出す
+  const csv = downloadedRows(context.__sheets['panels_' + WALK]);
+  assert.strictEqual(csv.length, 26);
+  assertUnique(csv.map((row) => row.panel_id), 'panel_id ');
+  assert.ok(csv.every((row) => row['作品'] === WALK && row['巻数'] === '1巻' && /^第[12]話$/.test(row['タイトル'])));
+  assert.deepStrictEqual(csv.filter((row) => row.deleted === 'TRUE').map((row) => row.panel_id), [removed]);
+  assert.ok(csv.filter((row) => row.deleted === 'FALSE').every((row) => row['シーン'] && row['主語'] && row['あらすじ']));
+  assert.strictEqual(downloadedRows(context.__sheets['_ai_compare_' + WALK]).length, second.length);
+});
+
+test('漫画の分析: 止まっている間に、済んだページのコマを全部消しても、残りのページを飛ばさない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  useFakeClock(walk.context, 100);
+  walk.run('ANNOTATE_PAGES_PER_CALL = 1;');
+  walk.context.__promptAnswers.push('第1話');
+  walk.run('runAnnotation()');
+  const done = sentPages(walk);
+  assert.ok(done.length > 0 && done.length < 4, '前提: 途中で止まる');
+
+  walk.edit(2, (edits) => edits.forEach((edit) => { edit.deleted = true; }));
+  walk.drain();
+
+  assert.deepStrictEqual(sentPages(walk), range(2, 5));
+  assert.ok(walk.values(livePanels(walk, '第1話'), 'SCENE').every((scene) => scene !== ''));
+});
+
+test('漫画の分析: 止まっている間に、前のページへコマを描き足しても、済んだページを送り直さない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.edit(2, (edits) => edits.forEach((edit) => { edit.deleted = true; }));
+  useFakeClock(walk.context, 100);
+  walk.run('ANNOTATE_PAGES_PER_CALL = 1;');
+  walk.context.__promptAnswers.push('第1話');
+  walk.run('runAnnotation()');
+
+  walk.rows().find((row) => row[walk.col.PAGE - 1] === 2)[walk.col.DELETED - 1] = false;
+  walk.run('clearViewerCache()');
+  walk.drain();
+
+  assert.deepStrictEqual(sentPages(walk), range(3, 5), '費用が二重にかからない');
+});
+
+/** 小説の 2 巻。どちらの巻にも同じ文（同じ paragraph_id）の段落がある。1 章に 4 段落。 */
+function twoVolumeIngest(payload) {
+  const volume = payload.filename.replace(/\.\w+$/, '');
+  const chapters = ['一', '二'].map((title) => ({
+    title,
+    paragraphs: [1, 2, 3, 4].map((number) => {
+      const same = title === '一' && number === 2;
+      return {
+        paragraph_id: same ? 'same' : [volume, title, number].join('-'), number,
+        text: same ? '「はい」' : volume + 'の' + title + 'の段落' + number + '。後ろの文。',
+        kind: same ? '会話' : '地の文', rubies: [], break_before: false
+      };
+    })
+  }));
+  return { title: volume, author: '作者', colophon: '', paragraph_count: 8, chapters };
+}
+
+/** 小説の生きている段落の行を、シートの順で返す。 */
+function liveParagraphs(context) {
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  return context.__novelSheet().rows
+    .filter((row) => row[col.PARAGRAPH_ID - 1] && row[col.DELETED - 1] !== true);
+}
+
+/** 巻と章ごとに、シーン番号が読む順かを確かめる。 */
+function assertNovelScenes(context) {
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const chapters = {};
+  liveParagraphs(context).forEach((row) => {
+    const key = row[col.VOLUME - 1] + ' ' + row[col.TITLE - 1];
+    (chapters[key] = chapters[key] || []).push(row);
+  });
+  Object.entries(chapters).forEach(([key, rows]) => assertScenesInOrder(
+    rows.map((row) => row[col.SCENE - 1]), rows.map((row) => row[col.SYNOPSIS - 1]), key));
+}
+
+test('最初の 1 作品（小説）: 取り込む → 本文を直す → 分析 → 見る → 書き出す が、時間切れをまたいで通る', () => {
+  const context = novelContext({ files: [
+    { id: 'txt-1', name: '上.txt', content: '' }, { id: 'epub-1', name: '下.epub', content: '' }
+  ] });
+  context.__ingestFor = twoVolumeIngest;
+  const run = (code) => vm.runInContext(code, context);
+  const col = run('PARAGRAPHS_COL');
+  const ids = () => liveParagraphs(context).map((row) => row[col.PARAGRAPH_ID - 1]);
+  const save = (request) => norm(run(`saveNovelEdits(${JSON.stringify(NOVEL)}, ${JSON.stringify(
+    { ops: [], changes: [], ...request })})`));
+
+  // --- 取り込む（2 巻）
+  ['1', '2'].forEach((number) => {
+    context.__promptAnswers.push(number);
+    run('ingestNovel()');
+    assert.match(lastAlert(context), /^取り込みました/);
+  });
+  assert.strictEqual(ids().length, 16);
+  assertUnique(ids(), 'paragraph_id ');
+  assert.ok(liveParagraphs(context).every((row) => row[col.WORK - 1] === NOVEL));
+
+  // --- 本文を直す: 上巻の一で、書き換え・分ける・つなぐ。その後の取り込み直しで行は増えない
+  const textOf = (id) => norm(run("getNovelViewerData('上', '一')")).rows.find((row) => row.paragraph_id === id).text;
+  save({ volume: '上', title: '一', revision: 0, ops: [
+    { op: 'text', id: '上-一-1', text: '直した本文。' },
+    { op: 'split', id: '上-一-3', at: textOf('上-一-3').indexOf('後ろ'), newId: '上-一-3-s1' },
+    { op: 'merge', id: '上-一-4', into: '上-一-3-s1' }
+  ] });
+  assert.strictEqual(ids().length, 16, '1 つ分けて 1 つつないだ');
+  context.__promptAnswers.push('1');
+  run('ingestNovel()');
+  assert.match(lastAlert(context), /前回と同じです/);
+  assert.strictEqual(ids().length, 16);
+  assertUnique(ids(), 'paragraph_id ');
+
+  // --- AI 分析。1 回 100 秒・3 円。1 回に 2 段落ほどを送り、時間切れで何度か止まる。
+  //     上巻の一の段落 2 は、1 度目はシーンが付かずに返り、後ろの段落より後に送り直される
+  run('TEXT_CHUNK_CHARS = 30;');
+  const skipped = 'same';
+  let answered = false;
+  useFakeClock(context, 100, (url, payload, count) => {
+    if (!url.endsWith('/annotate-text')) return null;
+    const body = Object.assign(fakeAnnotateText(payload), { usage: { cost_usd: 3 / 160 } });
+    body.paragraphs.forEach((p) => {
+      p.summary = count + ' 回目の応答のシーン ' + p.scene;
+      if (p.paragraph_id !== skipped || answered) return;
+      p.scene = null;
+      answered = true;
+    });
+    return body;
+  });
+  const runs = analyzeToEnd(context, 20);
+  assert.ok(runs > 1, '前提: 時間切れをまたぐ');
+  if (sceneOf(context, skipped) === '') run('runTextAnnotation()');
+
+  const sent = sentParagraphs(context);
+  assert.deepStrictEqual(sent.filter((id, i) => sent.indexOf(id) !== i), [skipped], '送り直すのは、シーンの付かなかった段落だけ');
+  assert.deepStrictEqual([...new Set(sent)].sort(), ids().sort(), '漏れる段落が無い');
+  assert.strictEqual(liveParagraphs(context).length, 16);
+  assert.ok(liveParagraphs(context).every((row) => row[col.SCENE - 1] !== '' && row[col.MID_CAT - 1] === '衝突'));
+  assertNovelScenes(context);
+  const calls = context.__calls.filter((call) => call.url.endsWith('/annotate-text'));
+  assert.strictEqual(calls[0].payload.paragraphs[0].text, '直した本文。', '直した本文を送る');
+  assert.deepStrictEqual(costLedger(context), { total: calls.length * 3, since: 0 });
+  const records = aiLogs(context, 'ai_paragraphs_').flatMap((log) => log.records.map((record) => record.id));
+  assert.deepStrictEqual(records.sort(), ids().sort(), 'AI の記録は 1 段落に 1 つ');
+
+  // --- 一覧で見る: 1 段落を直し、ビューワー・状況・比較で見る
+  const chapters = norm(run("getNovelViewerData('', '')")).chapters;
+  assert.deepStrictEqual(chapters.map((c) => c.volume + c.title), ['上一', '上二', '下一', '下二']);
+  save({ volume: '下', title: '二', revision: 0,
+    changes: [{ paragraph_id: '下-二-1', values: { midCat: '人の値' } }] });
+  const seen = chapters.flatMap((c) =>
+    norm(run(`getNovelViewerData(${JSON.stringify(c.volume)}, ${JSON.stringify(c.title)})`)).rows);
+  assert.deepStrictEqual(seen.map((row) => row.paragraph_id), ids(), 'ビューワーに全部の段落が 1 度ずつ出る');
+  assert.strictEqual(seen[0].text, '直した本文。');
+  run('showDataDiagnosis(); compareAiWithSheet();');
+  assert.match(lastAlert(context), /上: 8段落 \/ 分析済み 8 \/ 論理削除 1\n[\s\S]*下: 8段落 \/ 分析済み 8\n/);
+  const html = lastOf(context.__dialogs).html;
+  assert.match(html, /突き合わせた段落: 16（AI の記録だけにある 0・シートだけにある 0）/);
+  assert.match(html, /直された所: 1 件/);
+
+  // --- 書き出す
+  const csv = downloadedRows(context.__novelSheet());
+  assert.strictEqual(csv.length, 17, '生きている 16 段落と、つないだ 1 行');
+  assertUnique(csv.map((row) => row.paragraph_id), 'paragraph_id ');
+  assert.ok(csv.every((row) => row['作品'] === NOVEL && /^[上下]$/.test(row['巻数']) && /^[一二]$/.test(row['タイトル'])));
+  assert.deepStrictEqual(csv.filter((row) => row.deleted === 'TRUE').map((row) => row.paragraph_id), ['上-一-4']);
+  assert.strictEqual(csv.find((row) => row.paragraph_id === '下-二-1')['中カテゴリ'], '人の値');
+  assert.strictEqual(downloadedRows(context.__sheets['_ai_compare_' + NOVEL]).length, 1);
+});
+
+test('小説の分析: 章の途中の段落だけを送り直しても、後ろのシーンと同じ番号にならない', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const [ta, tb, tc, td] = context.__novelSheet().rows;
+  // 前の分析で ta=1・tc=2。tb はシーンが付かずに残っている
+  [[ta, 1, '前'], [tc, 2, '後'], [td, 1, '次の章']].forEach(([row, scene, synopsis]) => {
+    row[col.SCENE - 1] = scene;
+    row[col.SYNOPSIS - 1] = synopsis;
+  });
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.deepStrictEqual(sentParagraphs(context), ['tb']);
+  assert.deepStrictEqual([ta, tb, tc, td].map((row) => row[col.SCENE - 1]), [1, 2, 3, 1]);
+  // 同じ番号だと、伝播で別のシーンの値に上書きされる
+  vm.runInContext('propagateSceneValues()', context);
+  assert.deepStrictEqual([ta, tb, tc, td].map((row) => row[col.SYNOPSIS - 1]), ['前', 'S2のあらすじ', '後', '次の章']);
 });
 
 let failed = 0;

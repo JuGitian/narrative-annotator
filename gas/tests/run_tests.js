@@ -595,6 +595,50 @@ test('シーンの振り直し: 同じ題でも巻が違えば、別々に1か�
   assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), [1, 1, 2]);
 });
 
+test('シーンの振り直し: 末尾の行に描き足したコマのシーンも、読む順（ページ・ページの中の順）で番号が付く', () => {
+  const rows = [
+    { title: 'A', scene: 1, page: 2, order: 1 },
+    { title: 'A', scene: 3, page: 3, order: 2 },
+    { title: 'A', scene: 4, page: 4, order: 1 },
+    { title: 'A', scene: 2, page: 3, order: 1 }
+  ];
+  assert.deepStrictEqual(norm(context.renumberScenesPerChapter(rows)), [1, 3, 4, 2]);
+});
+
+test('漫画の分析の残り: 最後に送ったページより後ろを返す。前の版の進捗は、済んだページ数で決める', () => {
+  const pages = [3, 4, 7].map((page) => ({ page }));
+  const rest = (progress) => norm(context.remainingAnnotatePages(pages, progress)).map((p) => p.page);
+  assert.deepStrictEqual(rest({ pageIndex: 0, lastPage: 0 }), [3, 4, 7]);
+  assert.deepStrictEqual(rest({ pageIndex: 2, lastPage: 3 }), [4, 7]);
+  assert.deepStrictEqual(rest({ pageIndex: 2 }), [7]);
+  assert.deepStrictEqual(rest({ pageIndex: 3, lastPage: 7 }), []);
+});
+
+test('小説のシーン番号: 今回の結果が前からあるシーンと重なる章だけを、読む順に振り直す', () => {
+  const C = context.PARAGRAPHS_COL;
+  const row = (id, title, number, scene, deleted) => {
+    const cells = new Array(context.PARAGRAPHS_HEADERS.length).fill('');
+    Object.assign(cells, {
+      [C.VOLUME - 1]: '1巻', [C.TITLE - 1]: title, [C.PARAGRAPH - 1]: number,
+      [C.SCENE - 1]: scene, [C.PARAGRAPH_ID - 1]: id, [C.DELETED - 1]: Boolean(deleted)
+    });
+    return cells;
+  };
+  const scenesAfter = (rows, ids) => {
+    context.separateTextScenes(rows, ids.map((id) => ({ paragraph_id: id, scene: 2 })));
+    return rows.map((cells) => cells[C.SCENE - 1]);
+  };
+  // 行が読む順に並んでいなくても、段落の番号の順で振る。消した行と、まだシーンの無い行は触らない
+  assert.deepStrictEqual(scenesAfter([
+    row('d', '一', 4, 3), row('a', '一', 1, 1), row('b', '一', 2, 2), row('c', '一', 3, 2),
+    row('x', '一', 5, 2, true), row('e', '一', 6, ''), row('z', '二', 1, 7)
+  ], ['b']), [4, 1, 2, 3, 2, '', 7]);
+  // 重ならなければ、人が付けた飛び番号も変えない
+  assert.deepStrictEqual(scenesAfter([
+    row('a', '一', 1, 1), row('b', '一', 2, 2), row('c', '一', 3, 5)
+  ], ['b']), [1, 2, 5]);
+});
+
 test('シーンの振り直し: 削除だけに残る番号は変えず、生きているシーンの番号を取らない', () => {
   const rows = [
     { title: 'A', scene: 9, deleted: true },

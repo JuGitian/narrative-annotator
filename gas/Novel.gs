@@ -532,6 +532,7 @@ function storeTextResult_(run, result) {
   });
   if (results.length > 0) {
     applyTextResults(run.rows, results);
+    separateTextScenes(run.rows, results);
     writeTextAnnotationColumns_(run.sheet, run.rows);
     clearNovelStaleForIds_(run.sheet, results.map(function (p) { return p.paragraph_id; }));
   }

@@ -133,7 +133,10 @@ function computeKomaNumbers(rows) {
  * 生きているシーンの順番が崩れるため。
  *
  * @param {Array<{title: string, scene: (string|number), volume: (string|undefined),
- *     previousTitle: (string|undefined), deleted: (boolean|undefined)}>} rows 行順の配列
+ *     previousTitle: (string|undefined), deleted: (boolean|undefined),
+ *     page: (number|undefined), order: (number|undefined)}>} rows 行順の配列。
+ *     ビューワーで描き足したコマは行の末尾に入るので、page と order があればその順
+ *     （読む順）で数える。無ければ行の順
  * @return {Array<number|string>} 各行の新しいシーン番号。
  *     シーン未設定の行は空文字のまま。
  */
@@ -151,7 +154,11 @@ function renumberScenesPerChapter(rows) {
   var mapping = {};
   var nextNumber = {};
 
-  rows.forEach(function (row) {
+  var inReadingOrder = rows.slice().sort(function (a, b) {
+    return ((Number(a.page) || 0) - (Number(b.page) || 0)) ||
+      ((Number(a.order) || 0) - (Number(b.order) || 0));
+  });
+  inReadingOrder.forEach(function (row) {
     if (sceneKey_(row.scene) === null || row.deleted === true) return;
 
     var chapter = chapterKey(row);
