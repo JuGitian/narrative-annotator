@@ -127,3 +127,22 @@ function novelCostLimitYen(text) {
   var yen = Number(value);
   return value === '' || !isFinite(yen) || yen < 0 ? NOVEL_COST_LIMIT_DEFAULT_YEN : yen;
 }
+
+// 分析にかかる時間（秒 / 字）。12/25 の実測（1 万字で約 25〜40 秒）の多い方
+var NOVEL_SECONDS_PER_CHAR = 0.004;
+// 1 回の実行で分析を続ける時間（秒）。Novel.gs の TEXT_ANNOTATE_DEADLINE_MS と同じ
+var NOVEL_RUN_SECONDS = 270;
+
+/**
+ * 分析にかかる時間の見込みを、画面に出す文にする。
+ * @param {number} chars 送る字数
+ * @return {string} 「時間の見込み 約 40 秒」など。1 回の実行で終わらなければ、一時停止のことも書く
+ */
+function estimateTextTimeText(chars) {
+  var seconds = Math.max(10, Math.ceil(chars * NOVEL_SECONDS_PER_CHAR / 10) * 10);
+  var text = '時間の見込み ' + (seconds < 60 ? '約 ' + seconds + ' 秒' : '約 ' + Math.ceil(seconds / 60) + ' 分');
+  if (seconds > NOVEL_RUN_SECONDS) {
+    text += '（約 4 分半ごとに一時停止します。そのたびに同じメニューをもう一度選ぶと続きから進みます）';
+  }
+  return text;
+}

@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
+  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -5230,6 +5230,119 @@ test('手順を減らす: 小説の分析を終えたら、段落のビューワ
 
   assert.ok(context.__alerts.some((a) => /段落のビューワーを開きますか/.test(a)));
   assert.strictEqual(viewers.length, 1);
+});
+
+
+// ---- 手順書（docs/APPROVER_TODO.md の 1〜5）のとおりに押す通し（12/26）----
+//
+// 初めて使う人が、手順書と画面の文だけで進められるかを見る。WALKTHROUGH=1 で画面の文をすべて出す。
+
+test('手順書の通し: 1〜5 を書いてあるとおりに押すと、小説の分析の結果をビューワーで見るまで進む', () => {
+  const context = contextWithLegacyPanels();
+  recordCopies(context);
+  const screens = [];
+  let read = 0;
+  const seen = () => {
+    context.__alerts.slice(read).forEach((text) => screens.push(text));
+    read = context.__alerts.length;
+  };
+
+  // 1. ★ 最初にこれを押す
+  const top = topMenuItems(context);
+  assert.match(top[0].label, /★ 最初にこれを押す/);
+  vm.runInContext(top[0].handler + '()', context);
+  seen();
+  const done = screens[screens.length - 1];
+  assert.match(done, /移行前の控え/);
+  assert.match(done, /次に押すもの: works シートの .* の行に「著作者名」「出典URL」を書く（手順 2）/);
+
+  // 2. 完了の画面の「次に押すもの」をして、承認者の確認で「ここで終わり」を見る
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  context.__sheets.works.rows.forEach((row) => {
+    row[worksCol.AUTHOR - 1] = '著者';
+    row[worksCol.SOURCE_URL - 1] = 'https://example.org/source';
+  });
+  vm.runInContext('checkForApprover()', context);
+  const check = context.__dialogs[context.__dialogs.length - 1].html;
+  screens.push(check.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '));
+  assert.match(check, /ここで終わり/);
+
+  // 4. 小説を 1 冊入れる（3 は頒布用での繰り返しなので、ここでは飛ばす）
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ', ''], [['甲', '衝突', '口論', '']]);
+  vm.runInContext("ensureWorkFolders_ = function () { return { sourceFolderId: 'novel-src', pagesFolderId: 'p' }; };" +
+    "shareFolderWithApi_ = function () { return 'api@example'; };", context);
+  context.__promptAnswers.push(NOVEL);
+  vm.runInContext('addNovelWork()', context);
+  seen();
+  assert.match(screens[screens.length - 1], /drive\.google\.com\/drive\/folders\/novel-src/);
+  installFakeDrive(context, { 'txt-1': { id: 'txt-1', name: 'hashire_merosu.txt', content: '本文' } });
+  const calls = [];
+  context.UrlFetchApp = {
+    fetch: (url, params) => {
+      const payload = params && params.payload ? JSON.parse(params.payload) : null;
+      calls.push({ url, payload });
+      const body = url.endsWith('/novel/ingest') ? ingestResponse()
+        : url.endsWith('/annotate-text') ? fakeAnnotateText(payload) : {};
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify(body) };
+    }
+  };
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('API_URL', 'https://api.example');" +
+    "PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');", context);
+
+  // 5. 取り込む →「はい」→ 見込みで「OK」→「はい」
+  const viewers = [];
+  vm.runInContext('openNovelViewer = function () { __viewers.push(1); };', Object.assign(context, { __viewers: viewers }));
+  context.__alertAnswers.push('YES', 'OK', 'YES');
+  vm.runInContext('ingestNovel()', context);
+  seen();
+
+  assert.ok(calls.some((c) => c.url.endsWith('/annotate-text')), '分析まで進んだ');
+  assert.strictEqual(viewers.length, 1, 'ビューワーが開いた');
+  if (process.env.WALKTHROUGH) {
+    screens.forEach((text, index) => console.log('\n----- 画面 ' + (index + 1) + ' -----\n' + text));
+  }
+});
+
+
+test('初めて使う人の目で: API の鍵が違うと、取り込みの失敗の文に API_KEY を直すことが出る', () => {
+  const context = novelContext();
+  context.UrlFetchApp = { fetch: () => ({ getResponseCode: () => 401, getContentText: () => '{"detail":"invalid key"}' }) };
+
+  assert.throws(() => vm.runInContext('ingestNovel()', context), /API_KEY/);
+});
+
+test('初めて使う人の目で: セットアップの完了の画面は、語彙が入っていれば古い 4 つの手順を出さず、最後の行が次に押すもの', () => {
+  const context = contextWithLegacyPanels();
+  recordCopies(context);
+  context.__sheets._categories = makeSheetWithHeaders('_categories',
+    ['領域', '中カテゴリ', '小カテゴリ', ''], [['甲', '衝突', '口論', '']]);
+
+  vm.runInContext('setupSheets()', context);
+
+  const done = context.__alerts[context.__alerts.length - 1];
+  assert.doesNotMatch(done, /コマ検出を実行/);
+  const lines = done.split('\n').filter((line) => line.trim() !== '' && line !== 'OK');
+  assert.match(lines[lines.length - 1], /次に押すもの|ここで終わり/);
+});
+
+test('初めて使う人の目で: 語彙が空なら、セットアップの完了の画面で _categories に貼ることを案内する', () => {
+  const context = contextWithLegacyPanels();
+  recordCopies(context);
+  context.__sheets._categories = makeSheetWithHeaders('_categories', ['領域', '中カテゴリ', '小カテゴリ', ''], []);
+
+  vm.runInContext('setupSheets()', context);
+
+  assert.match(context.__alerts[context.__alerts.length - 1], /_categories/);
+});
+
+test('初めて使う人の目で: 小説の費用の見込みの画面に、かかる時間の見込みも出す', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.ok(context.__alerts.some((a) => /費用の見込み/.test(a) && /時間の見込み 約 \d+ 秒/.test(a)));
 });
 
 let failed = 0;

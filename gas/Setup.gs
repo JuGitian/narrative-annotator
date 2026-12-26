@@ -131,13 +131,13 @@ function setupSheets() {
     (report ? '\n■ 移行\n' + report + '\n' : '') +
     '\n■ 確認\n' + describeMigrationCheck_() + '\n' +
     (backup ? '\n■ 移行前の控え\n「' + backup.name + '」を作りました（同じフォルダ）。\n' + backup.url + '\n' : '') +
-    '\n■ ' + approverNextStepText_() + '\n' +
-    '\n次の手順で進めます。\n' +
-    '1. 「_categories」に物語構造カテゴリを貼り付ける\n' +
-    '   （A列=領域 / B列=中カテゴリ / C列以降=小カテゴリ）\n' +
-    '2. 「_emotions」に感情の代表語彙と類義語彙を貼り付ける\n' +
-    '3. メニュー「コマ検出を実行」\n' +
-    '4. メニュー「AIで物語構造を分析」',
+    // 語彙が空のときだけ、貼り付けを案内する（入っていれば、次に押すものだけを見ればよい）
+    (vocabularyIsEmpty_(spreadsheet)
+      ? '\n■ 語彙\n「_categories」に物語構造カテゴリ（A列=領域 / B列=中カテゴリ / C列以降=小カテゴリ）と、\n' +
+        '「_emotions」に感情の代表語彙と類義語彙を、配布者から受け取って貼り付けてください。\n'
+      : '') +
+    // 最後の行に置く（画面の一番下を見れば、次にすることが分かるように）
+    '\n■ ' + approverNextStepText_(),
     ui.ButtonSet.OK
   );
 }
@@ -378,4 +378,17 @@ function backupBeforeMigration_(spreadsheet) {
 function approverNextStepText_() {
   var result = approverCheckSteps(approverFacts_());
   return result.done ? result.next : '次に押すもの: ' + result.next;
+}
+
+/**
+ * 語彙のシート（_categories・_emotions）のどちらかが空か。
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} spreadsheet スプレッドシート
+ * @return {boolean} 見出しの下に行が無ければ true
+ * @private
+ */
+function vocabularyIsEmpty_(spreadsheet) {
+  return ['_categories', '_emotions'].some(function (name) {
+    var sheet = spreadsheet.getSheetByName(name);
+    return !sheet || sheet.getLastRow() < 2;
+  });
 }

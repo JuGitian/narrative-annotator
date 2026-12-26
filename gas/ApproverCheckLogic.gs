@@ -68,7 +68,7 @@ function approverCheckSteps(facts) {
   }
 
   if (nexts.length === 0) {
-    return { items: items, next: 'ここで終わりです（手順 6〜12 は要りません）', done: true };
+    return { items: items, next: '確認はここで終わりです（手順 6〜12 は要りません）。次は手順書の 3〜5 です', done: true };
   }
   return { items: items, next: nexts[0], done: false, rest: nexts.slice(1) };
 }

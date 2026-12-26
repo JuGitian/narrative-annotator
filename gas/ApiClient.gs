@@ -50,7 +50,7 @@ function callDetectApi_(payload) {
   });
   var code = response.getResponseCode();
   if (code !== 200) {
-    throw new Error('API エラー (' + code + '): ' + response.getContentText());
+    throw new Error(apiErrorText(code, response.getContentText()));
   }
   return JSON.parse(response.getContentText());
 }
@@ -87,8 +87,7 @@ function callPageImagesApi_(payload) {
   });
   var code = response.getResponseCode();
   if (code !== 200) {
-    throw new Error('API エラー (' + code + '): ' +
-      response.getContentText().slice(0, 300));
+    throw new Error(apiErrorText(code, response.getContentText()));
   }
   return JSON.parse(response.getContentText());
 }

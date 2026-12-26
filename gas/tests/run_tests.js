@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -3022,6 +3022,38 @@ test('承認者の確認: 案内する手順の番号が手順書にあり、そ
   });
   const range = /手順 (\d+)〜(\d+) は要りません/.exec(logic);
   assert.ok(range && steps[range[1]] && steps[range[2]], '「要りません」の範囲が手順書にある');
+});
+
+
+test('API の失敗の文: 番号ごとに、何をすればよいかを書く。頭は「API エラー (番号)」のまま', () => {
+  const text = (code) => vm.runInContext('apiErrorText(' + code + ', ' + JSON.stringify('{"detail":"x"}') + ')', context);
+  assert.match(text(401), /^API エラー \(401\): /);
+  assert.match(text(401), /API_KEY/);
+  assert.match(text(404), /API_URL/);
+  assert.match(text(403), /配布者/);
+  assert.match(text(429), /0 時/);
+  assert.match(text(500), /もう一度/);
+  assert.match(text(503), /もう一度/);
+  assert.match(text(400), /詳細/);
+  // 詳細（API の応答）は 300 字までに切る
+  const long = vm.runInContext('apiErrorText(500, ' + JSON.stringify('あ'.repeat(1000)) + ')', context);
+  assert.ok(long.length < 500);
+});
+
+test('小説の時間の見込み: 1 万字で 40 秒ほど。4 分半を超えると、一時停止することも書く', () => {
+  const text = (chars) => vm.runInContext('estimateTextTimeText(' + chars + ')', context);
+  assert.match(text(10000), /約 40 秒/);
+  assert.match(text(2000), /約 10 秒/);
+  assert.match(text(100000), /約 7 分/);
+  assert.match(text(100000), /一時停止/);
+  assert.doesNotMatch(text(10000), /一時停止/);
+});
+
+
+test('承認者の確認: 確認が済んだら、残りの手順（3〜5）へ進むことを書く', () => {
+  const result = vm.runInContext('approverCheckSteps({ legacyKinds: [], works: [] })', context);
+  assert.strictEqual(result.done, true);
+  assert.match(result.next, /手順書の 3〜5/);
 });
 
 let failed = 0;

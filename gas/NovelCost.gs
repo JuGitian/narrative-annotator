@@ -41,7 +41,7 @@ function confirmNovelCost_(ui, work, chunks) {
   return confirmCost_(ui, work, {
     title: 'AIで物語構造を分析（小説）',
     remaining: '残り ' + Object.keys(chapters).length + ' 章・' + paragraphs + ' 段落・約 ' +
-      withThousands_(chars) + ' 字（API の呼び出し ' + chunks.length + ' 回）',
+      withThousands_(chars) + ' 字（API の呼び出し ' + chunks.length + ' 回）\n' + estimateTextTimeText(chars),
     estimate: function (model, day) {
       return chunks.reduce(function (sum, chunk) {
         return sum + estimateTextChunkYen(chunk, model, day);
