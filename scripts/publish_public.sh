@@ -106,22 +106,7 @@ if [[ ! -f "$TAXONOMY_FILE" ]]; then
   echo "  定義の語が公開に載らないかを調べられないので、出しません。場所を TAXONOMY_FILE で指定してください" >&2
   exit 1
 fi
-python3 - "$TAXONOMY_FILE" >> "$patterns" <<'PY'
-import json, re, sys
-words = set()
-def walk(value, key=""):
-    if isinstance(value, dict):
-        for k, v in value.items():
-            if k not in ("note", "version"):
-                walk(v, k)
-    elif isinstance(value, list):
-        for v in value:
-            walk(v, key)
-    elif isinstance(value, str) and (len(value) >= 4 or re.search(r"[()（）・/]", value)):
-        words.add(value)
-walk(json.load(open(sys.argv[1], encoding="utf-8")))
-print("\n".join(sorted(words)))
-PY
+python3 "${SCRIPT_DIR}/lab_terms.py" "$TAXONOMY_FILE" >> "$patterns"
 hits="$(cd "$STAGE" && grep -rlF -f "$patterns" . || true)"
 if [[ -n "$hits" ]]; then
   echo "ERROR: 出してはいけない文字列が次のファイルにあります（値は表示しません）:" >&2

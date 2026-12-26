@@ -484,6 +484,9 @@ PUBLIC_AUTHOR_EMAIL="$(gh api user -q '"\(.id)+\(.login)@users.noreply.github.co
   チェックアウト（別の worktree など）から出すときは、`FORBIDDEN_PATTERNS_FILE=<一覧のパス>` で指定します
 - 研究室の物語構造カテゴリ定義（`data/taxonomy.json`。コミットしない）の 4 字以上の語が中身にあっても止まります。
   定義のファイルが無いときは、調べられないので止まります（別の場所なら `TAXONOMY_FILE=<パス>` で指定）
+- 同じ語は、コミットの前にも調べられます（定義が手元にあるときだけ。CI では調べません）:
+  `ln -s ../../scripts/check_lab_terms.sh "$(git rev-parse --git-common-dir)/hooks/pre-commit"`。
+  当たったファイルの名前だけを出し、語は出しません
 - 個人のメールアドレス（noreply・example 以外）が中身にあっても止まります
 
 PDF のラスタライズには AGPL の PyMuPDF ではなく **pypdfium2**（BSD-3-Clause /

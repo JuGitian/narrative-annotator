@@ -52,8 +52,10 @@ jobs:
         run: |
           bash scripts/tests/test_deploy_cloud_run.sh
           bash scripts/tests/test_publish_public.sh
+          bash scripts/tests/test_check_lab_terms.sh
           shellcheck scripts/deploy_cloud_run.sh scripts/tests/test_deploy_cloud_run.sh \
             scripts/publish_public.sh scripts/tests/test_publish_public.sh \
+            scripts/check_lab_terms.sh scripts/tests/test_check_lab_terms.sh \
             scripts/tests/test_ci_workflow.sh
 
       # CI の定義の安全の条件（mac-ci・Dependabot・起動の条件）は開発用のリポジトリでだけ確かめる。
