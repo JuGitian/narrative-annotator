@@ -103,10 +103,15 @@ def _darken_left(page: Image.Image, darkest: int) -> Image.Image:
 class TestDegradedScans:
     """かすれ・傾き・濃さのむらのある画像。迷うページは読まない（誤って区切るより、落とす方が直しやすい）。"""
 
-    def test_傾いて行がつながりかけたページは読まない(self) -> None:
-        page = _page([20, 20, 8, 20, 20, 20, 2, 20]).rotate(2, fillcolor=255)
+    @pytest.mark.parametrize("angle", [-2, -1, 1, 2])
+    def test_傾いたページは_まっすぐに直してから読む(self, angle: float) -> None:
+        page = _page([20, 20, 0, 20, 20, 20, 2, 20]).rotate(angle, fillcolor=255)
 
-        assert read_lines(page) is None
+        assert find_blank_lines([page]) == [(2,)]
+
+    def test_直せないほど傾いたページは読まない(self) -> None:
+        page = _page([20, 20, 0, 20, 20, 20, 2, 20]).rotate(6, fillcolor=255)
+
         assert find_blank_lines([page]) == [()]
 
     def test_少しの傾きなら読む(self) -> None:
@@ -114,16 +119,16 @@ class TestDegradedScans:
 
         assert find_blank_lines([page]) == [(2,)]
 
-    def test_紙が暗い所のあるページは読まない(self) -> None:
-        page = _darken_left(_page(FULL), 120)
-
-        assert read_lines(page) is None
-        assert find_blank_lines([page]) == [()]
-
-    def test_紙が少し黄ばんでいるだけなら読む(self) -> None:
-        page = _darken_left(_page([20, 20, 0, 20, 20, 20, 20, 20]), 215)
+    @pytest.mark.parametrize("darkest", [120, 215])
+    def test_紙に濃さのむらがあっても_ならしてから読む(self, darkest: int) -> None:
+        page = _darken_left(_page([20, 20, 0, 20, 20, 20, 20, 20]), darkest)
 
         assert find_blank_lines([page]) == [(2,)]
+
+    def test_紙が暗すぎて字と見分けられないページは読まない(self) -> None:
+        page = _darken_left(_page(FULL), 60)
+
+        assert read_lines(page) is None
 
     def test_行の間隔が普段の整数倍からずれた列があるページは読まない(self) -> None:
         page = _page(FULL)

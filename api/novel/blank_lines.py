@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from itertools import accumulate
 from statistics import median, multimode
 
-from PIL import Image
+from PIL import Image, ImageFilter, ImageMath
 
 # これより暗い画素を字とみなす
 _INK = 128
@@ -33,6 +33,19 @@ _GAP_TOLERANCE = 0.15
 _MIN_PAPER = 192
 _PAPER_STRIPS = 16
 _PAPER_QUANTILE = 0.95
+# 紙のむらをならすときの、紙の明るさの見積もり（縮めた画像の明るい所を広げてぼかす）。
+# 縮めた後の紙の明るさがこれより暗い所があれば、字と見分けられないので扱わない
+_PAPER_REDUCE = 8
+_PAPER_SPREAD = 7
+_PAPER_BLUR = 3
+_DARKEST_PAPER = 96
+# 傾きを直す範囲と刻み（度）。これより傾いたページは、直しても行がそろわないので扱わない
+_MAX_SKEW = 3.0
+_SKEW_STEP = 0.25
+_SKEW_FINE_STEP = 0.05
+# これより小さい傾きは直さない（きれいな組版を回して画をぼかさない）
+_MIN_SKEW = 0.2
+_SKEW_REDUCE = 4
 # 行の間隔が普段のこの倍を超えたら空行
 _BLANK_GAP = 1.6
 # 余白を比べるときの、許すずれ（行の間隔に対する割合）。行が足りないことは行数で確かめてあり、
@@ -94,7 +107,10 @@ def read_lines(image: Image.Image) -> PageLines | None:
     Returns:
         行の並び。横書き・挿絵・行の少ないページなど、はっきり読めなければ None。
     """
-    gray = image.convert("L")
+    gray = _flatten_paper(image.convert("L"))
+    if gray is None:
+        return None
+    gray = _straighten(gray)
     if not _paper_is_even(gray):
         return None
     ink = gray.point([255] * _INK + [0] * (256 - _INK))
@@ -135,6 +151,45 @@ def read_lines(image: Image.Image) -> PageLines | None:
         tuple(lines), pitch, width,
         right_margin=image.width - lines[0].left - width, left_margin=lines[-1].left,
     )
+
+
+def _flatten_paper(gray: Image.Image) -> Image.Image | None:
+    """紙のむら（片側の暗さ・のどの影）をならす。紙が暗すぎて字と見分けられなければ None。
+
+    紙の明るさを、縮めた画像の明るい所を広げてぼかして見積もり、各画素をその明るさで割る。
+    """
+    small = gray.reduce(_PAPER_REDUCE) if min(gray.size) >= _PAPER_REDUCE * _PAPER_SPREAD else gray
+    paper = small.filter(ImageFilter.MaxFilter(_PAPER_SPREAD)).filter(
+        ImageFilter.GaussianBlur(_PAPER_BLUR))
+    if paper.getextrema()[0] < _DARKEST_PAPER:
+        return None
+    paper = paper.resize(gray.size, Image.Resampling.BILINEAR)
+    ratio = ImageMath.lambda_eval(
+        lambda a: a["g"] * 255 / a["p"], g=gray.convert("F"), p=paper.convert("F"))
+    return ImageMath.lambda_eval(lambda a: a["min"](a["r"], 255), r=ratio).convert("L")
+
+
+def _straighten(gray: Image.Image) -> Image.Image:
+    """傾きを直す。行の間の白い縦の筋がいちばん多くなる角度に回す。"""
+    small = gray.reduce(_SKEW_REDUCE).point([255] * _INK + [0] * (256 - _INK))
+
+    def gaps(angle: float) -> int:
+        columns = small.rotate(angle, resample=Image.Resampling.NEAREST, fillcolor=0).getprojection()[0]
+        return columns.count(0)
+
+    def best(center: float, step: float, count: int) -> float:
+        # 同じ多さなら、回す角度の小さい方を選ぶ
+        return max(
+            (center + step * index for index in range(-count, count + 1)),
+            key=lambda angle: (gaps(angle), -abs(angle)),
+        )
+
+    coarse = round(_MAX_SKEW / _SKEW_STEP)
+    angle = best(0.0, _SKEW_STEP, coarse)
+    angle = best(angle, _SKEW_FINE_STEP, round(_SKEW_STEP / _SKEW_FINE_STEP))
+    if abs(angle) < _MIN_SKEW:
+        return gray
+    return gray.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=255)
 
 
 def _paper_is_even(gray: Image.Image) -> bool:
