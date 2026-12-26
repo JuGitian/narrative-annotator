@@ -53,6 +53,36 @@ function confirmNovelCost_(ui, work, chunks) {
 }
 
 /**
+ * 画像・PDF の文字起こしを始める前に、ページ数と費用の見込みを示して確かめる。
+ * @param {GoogleAppsScript.Base.Ui} ui 画面
+ * @param {Object} work works の1件
+ * @param {Array<Object>} units 残りの取り込みの単位
+ * @param {boolean} pagesUnknown PDF の全ページ数がまだ分からない（最初の 1 回だけを見積もる）
+ * @return {boolean} 始めてよければ true
+ * @private
+ */
+function confirmTranscriptionCost_(ui, work, units, pagesUnknown) {
+  var pages = units.reduce(function (sum, unit) { return sum + transcriptionUnitPages(unit); }, 0);
+  return confirmCost_(ui, work, {
+    title: '小説を取り込む（AI で文字に起こす）',
+    remaining: pagesUnknown
+      ? '最初の ' + pages + ' ページを AI で文字に起こします。全体のページ数は、そのあとで分かるので、もう一度確かめます。\n' +
+        '（文字の層があれば、AI を使わずに読むので 0 円です。横書きの PDF に多い）'
+      : '残り ' + pages + ' ページを AI で文字に起こします（1 ページ約 ' + NOVEL_TRANSCRIBE_YEN_PER_PAGE + ' 円が目安）',
+    estimate: function (model, day) { return estimateTranscriptionYen(pages, model, day); },
+    note: function () { return ''; },
+    stopUnit: '次のページ'
+  });
+}
+
+/** 文字起こしの費用の記録（openCostMeter_）。1 回分の見込みで数える。 @private */
+function openTranscriptionMeter_(work) {
+  return openCostMeter_(work, function (unit, model, day) {
+    return estimateTranscriptionYen(transcriptionUnitPages(unit), model, day) || 0;
+  });
+}
+
+/**
  * 残りの量と費用の見込みを示して確かめる（小説・漫画で共通）。
  * 単価の分からないモデルと、見込みが上限を超えるときは始めない。
  * @param {GoogleAppsScript.Base.Ui} ui 画面

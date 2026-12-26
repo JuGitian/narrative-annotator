@@ -112,6 +112,11 @@ function ingestNovel() {
     }
     progress = progress || startNovelIngest_(work.name, choice);
   }
+  // 画像・PDF は AI で文字に起こすので、ページ数・費用の見込み・モデルを示し、押すまで呼ばない
+  if (novelNeedsTranscription(progress.kind) &&
+      !confirmTranscriptionCost_(ui, work, progress.units.slice(progress.next), pdfPagesUnknown_(progress))) {
+    return;
+  }
 
   if (!beginNovelRun_('取り込み')) return;
   var message;
@@ -152,10 +157,31 @@ function ingestNovelUnits_(folder, work, progress) {
   // 前の実行が、本文を保存した後・行を足す前に止まっていれば、その行を足す（API は呼ばない）
   if (doc) appendNovelDocRows_(sheet, work.name, progress.volume, doc);
 
+  // 文字起こしは使用量が返らないので、見込みで費用の記録に足し、上限に達したら次を送らない
+  var meter = transcribes ? openTranscriptionMeter_(work) : null;
+
   while (progress.next < progress.units.length) {
     var unit = progress.units[progress.next];
-    part = callNovelApi_('/novel/ingest',
-      novelIngestPayload(unit, novelNamesToSend(names, doc), visionModel));
+    if (meter && meter.exceeds(unit)) {
+      meter.save(true);
+      return {
+        title: '費用の上限（' + meter.limit + ' 円）に達するので、止めました',
+        body: progress.next + ' / ' + progress.units.length + ' 回分を取り込みました。\n' +
+          '続けるときは、費用を確かめてから、拡張機能 → Apps Script → プロジェクトの設定 → スクリプト プロパティ の ' +
+          NOVEL_COST_LIMIT_KEY + ' を上げ、もう一度「小説を取り込む」を選んでください（続きから進みます）。'
+      };
+    }
+    var pagesUnknown = pdfPagesUnknown_(progress);
+    try {
+      part = callNovelApi_('/novel/ingest',
+        novelIngestPayload(unit, novelNamesToSend(names, doc), visionModel));
+    } catch (error) {
+      // 4xx は AI を呼ぶ前に断られるので費用はかからない。それ以外は、かかったかもしれないので見込みで足す
+      if (meter && !/^API エラー \(4/.test(error.message)) { meter.add(unit, null); meter.save(false); }
+      throw error;
+    }
+    // 文字の層で読めた PDF は AI を使っていないので、足さない
+    if (meter && part.method !== 'text_layer') { meter.add(unit, part); meter.save(false); }
     if (transcribes) {
       // 画像の題はファイル名（p001 など）なので、作品名にする。PDF はファイル名（巻数）のまま
       part = nameNovelPart(part, progress.kind === 'image' ? work.name : progress.volume);
@@ -180,6 +206,15 @@ function ingestNovelUnits_(folder, work, progress) {
     appendNovelDocRows_(sheet, work.name, progress.volume, doc);
 
     if (progress.next >= progress.units.length) break;
+    // PDF の全ページ数が分かったら、残りの費用を示してもう一度確かめる
+    if (pagesUnknown && part.method !== 'text_layer' &&
+        !confirmTranscriptionCost_(SpreadsheetApp.getUi(), work, progress.units.slice(progress.next), false)) {
+      return {
+        title: '止めました',
+        body: progress.next + ' / ' + progress.units.length + ' 回分を取り込みました。\n' +
+          'もう一度「小説を取り込む」を選ぶと、続きから進みます（済んだページは送り直しません）。'
+      };
+    }
     var cancelled = isNovelCancelRequested_();
     if (cancelled || Date.now() - startedAt >= NOVEL_INGEST_DEADLINE_MS) {
       return {
@@ -191,6 +226,7 @@ function ingestNovelUnits_(folder, work, progress) {
   }
 
   clearNovelIngestProgress_();
+  if (meter) meter.save(true);
   return {
     title: '取り込みました: ' + (doc.title || progress.volume),
     body: '段落 ' + doc.paragraph_count + '\n章 ' + (doc.chapters || []).length + '\n' +
@@ -201,6 +237,11 @@ function ingestNovelUnits_(folder, work, progress) {
     next: '\n次にメニュー「小説」→「AIで物語構造を分析（小説）」を選んでください。',
     finished: true
   };
+}
+
+/** PDF の全ページ数がまだ分からない（最初の 1 回の前）か。 @private */
+function pdfPagesUnknown_(progress) {
+  return progress.kind === 'pdf' && progress.next === 0 && progress.units.length === 1;
 }
 
 /** 本文の段落のうち、まだシートに無いものの行を足す。 @private */

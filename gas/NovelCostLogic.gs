@@ -147,3 +147,35 @@ function estimateTextTimeText(chars) {
   }
   return text;
 }
+
+
+// 文字起こし（画像・文字の層の無い PDF）の 1 ページあたりの費用（円）。既定のモデルでの実績
+// （12/25、走れメロスなど。docs/novel-quality-1225.md）。API は文字起こしの使用量を返さないので、見込みで数える
+var NOVEL_TRANSCRIBE_YEN_PER_PAGE = 0.28;
+
+/**
+ * 文字起こしの費用の見込み（円）。既定のモデルの実績を、単価の比で直す。
+ * 入力と出力の比率は測っていないので、入力・出力（考える分の倍率つき）の比の大きいほうを使い、少なく見込まない。
+ * @param {number} pages ページ数
+ * @param {string} model モデル。空なら既定のモデル
+ * @param {string} day 'YYYY-MM-DD'
+ * @return {?number} 見込み（円）。単価の分からないモデルなら null
+ */
+function estimateTranscriptionYen(pages, model, day) {
+  var price = novelModelPrice(model, day);
+  if (!price) return null;
+  var base = novelModelPrice(NOVEL_DEFAULT_MODEL, day);
+  var ratio = Math.max(price.input / base.input, price.output / base.output * novelOutputFactor(model));
+  return pages * NOVEL_TRANSCRIBE_YEN_PER_PAGE * ratio;
+}
+
+/**
+ * 取り込みの 1 回分（画像 1 枚、または PDF の範囲）のページ数。
+ * 範囲の分からない PDF（最初の 1 回）は、1 回で送る上限のページ数とする。
+ * @param {{filename: string, page_range: (Array<number>|undefined)}} unit 取り込みの 1 回分
+ * @return {number} ページ数
+ */
+function transcriptionUnitPages(unit) {
+  if (unit.page_range) return unit.page_range[1] - unit.page_range[0] + 1;
+  return novelSourceKind(unit.filename) === 'pdf' ? PDF_PAGES_PER_CALL : 1;
+}

@@ -3056,6 +3056,22 @@ test('承認者の確認: 確認が済んだら、残りの手順（3〜5）へ�
   assert.match(result.next, /手順書の 3〜5/);
 });
 
+test('文字起こしの費用: 既定のモデルは 1 ページ 0.28 円（12/25 の実績）。ほかのモデルは単価の比で多めに見る', () => {
+  assert.ok(Math.abs(context.estimateTranscriptionYen(10, '', '2026-12-31') - 2.8) < 1e-9);
+  assert.ok(Math.abs(context.estimateTranscriptionYen(10, 'gemini-3.5-flash-lite', '2026-12-31') - 2.8) < 1e-9);
+  // 3.8-flash: 入力 2.5 倍・出力 1.5 倍 × 倍率 2.1 = 3.15 倍の大きいほう
+  assert.ok(Math.abs(context.estimateTranscriptionYen(10, 'gemini-3.8-flash', '2026-12-31') - 2.8 * 3.15) < 1e-9);
+  assert.strictEqual(context.estimateTranscriptionYen(0, '', '2026-12-31'), 0);
+  assert.strictEqual(context.estimateTranscriptionYen(3, 'no-such-model', '2026-12-31'), null);
+});
+
+test('文字起こしの費用: 1 回分のページ数（画像は 1 枚、PDF は範囲。範囲の分からない PDF は 1 回の上限）', () => {
+  assert.strictEqual(context.transcriptionUnitPages({ filename: 'p001.png' }), 1);
+  assert.strictEqual(context.transcriptionUnitPages({ filename: 'a.pdf', page_range: [9, 16] }), 8);
+  assert.strictEqual(context.transcriptionUnitPages({ filename: 'a.pdf', page_range: [17, 20] }), 4);
+  assert.strictEqual(context.transcriptionUnitPages({ filename: 'a.pdf' }), context.PDF_PAGES_PER_CALL);
+});
+
 test('比べる候補の gemini-3.1-flash-lite を選べ、単価は 12/26 に確かめた値（入力 0.25・出力 1.50）', () => {
   const price = context.novelModelPrice('gemini-3.1-flash-lite', '2026-12-31');
   assert.ok(price, '単価の表に無い');

@@ -2324,6 +2324,74 @@ test('小説の取り込み（画像）: 見出しの無い画像は作品名の
   assert.strictEqual(annotate[0].payload.paragraphs[1].text, texts['p001.png'][1] + '裏が痛くなった。');
 });
 
+test('小説の取り込み（画像）: 文字起こしの前に、ページ数・費用の見込み・モデルを出し、取り消せば AI を呼ばない', () => {
+  const context = novelContext({ files: [1, 2, 3].map((n) => ({ id: 'img-' + n, name: 'p00' + n + '.png', content: '' })) });
+  context.__alertAnswers.push('CANCEL');
+
+  vm.runInContext('ingestNovel()', context);
+
+  const shown = context.__alerts[0];
+  assert.ok(shown.includes('3 ページ'), shown);
+  assert.ok(shown.includes('約 1 円'), shown);
+  assert.ok(shown.includes('gemini-3.5-flash-lite'), shown);
+  assert.strictEqual(context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).length, 0);
+});
+
+test('小説の取り込み（PDF）: 最初の 8 ページの前と、全ページ数が分かった後の 2 回、費用を確かめる', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = (payload) => Object.assign(pdfIngest(payload), { method: 'transcription' });
+  context.__alertAnswers.push('OK', 'CANCEL');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.ok(context.__alerts[0].includes('8 ページ'), context.__alerts[0]);
+  assert.ok(context.__alerts[0].includes('文字の層があれば'), context.__alerts[0]);
+  assert.ok(context.__alerts[1].includes('残り 12 ページ'), context.__alerts[1]);
+  const sent = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.page_range);
+  assert.deepStrictEqual(sent, [[1, 8]], '取り消したら残りを送らない');
+  assert.deepStrictEqual(paragraphIds(context), ['p1a', 'p1b'], '済んだ分は残す');
+
+  // もう一度選ぶと、続きから（済んだ 8 ページは送り直さない）
+  context.__alertAnswers.push('YES');
+  vm.runInContext('ingestNovel()', context);
+  const again = context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.page_range);
+  assert.deepStrictEqual(again, [[1, 8], [9, 16], [17, 20]]);
+});
+
+test('小説の取り込み（PDF）: 文字の層で読めたら、2 回目の確認は出ない（費用がかからない）', () => {
+  const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
+  context.__ingestFor = (payload) => Object.assign(pdfIngest(payload), { source_pages: null, method: 'text_layer' });
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.strictEqual(context.__alerts.filter((a) => a.includes('AI で文字に起こす')).length, 1);
+});
+
+test('小説の取り込み（画像）: 文字起こしの見込みを費用の記録に足し、上限に達したら次の画像を送らずに止める', () => {
+  const context = novelContext({ files: [1, 2, 3, 4, 5].map((n) => ({ id: 'img-' + n, name: 'p00' + n + '.png', content: '' })) });
+  context.__ingestFor = (payload) => ({
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1, method: 'transcription',
+    chapters: [{ title: '', paragraphs: [{ paragraph_id: 'i-' + payload.drive_file_id, number: 1, text: payload.filename, kind: '地の文', rubies: [], break_before: false }] }]
+  });
+
+  vm.runInContext('ingestNovel()', context);
+
+  // 実績は返らないので、見込み（5 ページ 1.4 円）を足す
+  const cost = Object.values(context.__files).find((f) => f.name === '分析の費用.json');
+  assert.ok(cost, '費用の記録がある');
+  assert.ok(Math.abs(JSON.parse(cost.content).total - 1.4) < 1e-6, cost.content);
+
+  // 上限と比べる額が 1.9 円のとき、上限 2 円なら 1 枚目（0.28 円）で超えるので送らない
+  const limited = novelContext({ files: [
+    { id: 'img-1', name: 'p001.png', content: '' },
+    { id: 'cost-1', name: '分析の費用.json', content: JSON.stringify({ total: 1.9, since: 1.9 }) }
+  ] });
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('NOVEL_COST_LIMIT_YEN', '2')", limited);
+  vm.runInContext('ingestNovel()', limited);
+  assert.strictEqual(limited.__calls.filter((c) => c.url.endsWith('/novel/ingest')).length, 0);
+  assert.ok(limited.__alerts.some((a) => a.includes('上限')), limited.__alerts.join('\n---\n'));
+});
+
 test('小説の取り込み（PDF）: 時間切れで止まっても、次の実行で続きから進み、行は重ならない', () => {
   const context = novelContext({ files: [{ id: 'pdf-1', name: 'melos.pdf', content: '' }] });
   context.__ingestFor = pdfIngest;
@@ -4296,6 +4364,8 @@ test('長い小説の取り込み（PDF 3 巻、各 800 ページ）: 巻ごと�
   limitPropertySize(context);
   context.__ingestFor = (payload) => Object.assign(pdfIngest(payload), { source_pages: 800 });
   useFakeClock(context, 25);
+  // 3 巻で約 670 円の見込みになるので、上限を上げておく（上限で止まる動きは別のテストで確かめる）
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('NOVEL_COST_LIMIT_YEN', '1000')", context);
 
   LONG_VOLUMES.forEach((_, i) => {
     context.__promptAnswers.push(String(i + 1));
