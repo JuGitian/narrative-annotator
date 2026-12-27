@@ -115,3 +115,41 @@ function readPendingResult_(workName) {
 function clearPendingResult_(workName) {
   writeNovelJsonFile_(DriveApp.getFolderById(ensureSourceFolder_(workName)), NOVEL_PENDING_NAME, {});
 }
+
+// ---- 最後の結果（自動の続きは画面を出せないので、「処理の状況を確認」で見られるようにする） ----
+
+var NOVEL_LAST_RESULT_KEY = 'NOVEL_LAST_RESULT';
+
+/**
+ * 小説の取り込み・分析の最後の結果を残す。
+ * @param {string} label '取り込み' か '分析'
+ * @param {string} workName 作品名
+ * @param {string} title 結果の見出し（「取り込みました: …」「時間切れで一時停止しました」など）
+ * @param {string} body 詳しい文
+ * @private
+ */
+function recordNovelResult_(label, workName, title, body) {
+  PropertiesService.getDocumentProperties().setProperty(NOVEL_LAST_RESULT_KEY, JSON.stringify({
+    label: label, work: workName, title: title, body: String(body || '').slice(0, 600), at: Date.now()
+  }));
+}
+
+/**
+ * 「処理の状況を確認」に出す、小説の行。
+ * @return {string} 「■ 小説」から始まる文
+ * @private
+ */
+function novelStatusText_() {
+  var lines = [];
+  var run = currentNovelRun_();
+  if (run) lines.push('実行中: 小説の' + run.label);
+  var saved = PropertiesService.getDocumentProperties().getProperty(NOVEL_LAST_RESULT_KEY);
+  if (saved) {
+    var last = JSON.parse(saved);
+    var at = Utilities.formatDate(new Date(last.at), Session.getScriptTimeZone(), 'M/d H:mm');
+    lines.push('最後の' + last.label + '（' + last.work + (at ? '、' + at : '') + '）: ' + last.title +
+      (last.body ? '\n' + last.body : ''));
+  }
+  if (hasNovelResume_()) lines.push('続きは自動で進みます（PC を閉じていても進みます）');
+  return '■ 小説\n' + (lines.length > 0 ? lines.join('\n') : '記録はありません');
+}

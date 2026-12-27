@@ -809,6 +809,8 @@ function showDetectionStatus() {
     ? '■ AI分析\n' + annotateProgressMessage_(annotate)
     : '■ AI分析\n進行中の処理はありません');
 
+  lines.push(novelStatusText_());
+
   var triggerCount = ScriptApp.getProjectTriggers().filter(function (trigger) {
     var name = trigger.getHandlerFunction();
     return name === RESUME_TRIGGER_FUNCTION || name === ANNOTATE_RESUME_FUNCTION ||

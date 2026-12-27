@@ -5781,6 +5781,51 @@ test('小説の取り込みの再開: 自動の続きの途中で費用の上限
   assert.strictEqual(ingestResumes(context).length, 0, '予約を残さない');
 });
 
+// ---- 処理の状況に、小説の自動の続きの結果を出す（12/27） ----
+
+const statusText = (context) => {
+  context.SpreadsheetApp.getUi = context.__realGetUi || context.SpreadsheetApp.getUi;
+  vm.runInContext('showDetectionStatus()', context);
+  return lastAlert(context);
+};
+
+test('処理の状況: 自動の続きで取り込みが終わったら、「処理の状況を確認」でそれが分かる', () => {
+  const context = resumeImagesContext(30);
+  context.__realGetUi = context.SpreadsheetApp.getUi;
+  useFakeClock(context, 25);
+  context.__alertAnswers.push('OK');
+  vm.runInContext('ingestNovel()', context);
+  assert.match(statusText(context), /小説[\s\S]*取り込み[\s\S]*時間切れ/, '途中: 時間切れと続きの予約');
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+  for (let i = 0; i < 20 && ingestResumes(context).length > 0; i++) vm.runInContext('resumeNovelIngest()', context);
+
+  const text = statusText(context);
+  assert.match(text, /■ 小説/);
+  assert.match(text, /取り込みました/);
+  assert.match(text, /段落 30/);
+  assert.match(text, /AIで物語構造を分析（小説）/, '次に押すものを出す');
+});
+
+test('処理の状況: 自動の続きが失敗したら、その理由が分かる', () => {
+  const context = longNovelContext();
+  context.__realGetUi = context.SpreadsheetApp.getUi;
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+  context.UrlFetchApp.fetch = () => ({ getResponseCode: () => 503, getContentText: () => '{"detail":"down"}' });
+  assert.throws(() => vm.runInContext('resumeTextAnnotation()', context));
+
+  const text = statusText(context);
+  assert.match(text, /分析/);
+  assert.match(text, /失敗/);
+  assert.match(text, /503/);
+});
+
+test('処理の状況: 小説を何もしていなければ、小説の行は「ありません」', () => {
+  const context = novelContext();
+  assert.match(statusText(context), /■ 小説\n(進行中の処理|記録)はありません/);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

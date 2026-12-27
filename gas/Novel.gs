@@ -143,6 +143,7 @@ function ingestNovel() {
   } else {
     clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY);
   }
+  recordNovelResult_('取り込み', work.name, message.title, message.body + (message.next || ''));
   if (!message.finished || Date.now() - enteredAt >= NOVEL_CHAIN_MAX_MS) {
     ui.alert(message.title, message.body + (message.next || ''), ui.ButtonSet.OK);
     return;
@@ -484,16 +485,14 @@ function annotateNovelFrom_(deadlineFrom) {
   }
   if (outcome.status === 'timeout') scheduleNovelResume_(work.name);
   else clearNovelResume_();
+  recordNovelResult_('分析', work.name, NOVEL_ANNOTATE_TITLES[outcome.status], novelAnnotateSummary_(outcome));
 
   if (outcome.calls === 0 && outcome.restored === 0 && outcome.status === 'finished') {
     ui.alert('分析の済んでいない段落はありません。');
     return;
   }
   var answer = ui.alert(
-    {
-      finished: '分析しました', cancelled: '中止しました', timeout: '時間切れで一時停止しました',
-      limit: '費用の上限に達するので、次の章を送らずに止まりました'
-    }[outcome.status],
+    NOVEL_ANNOTATE_TITLES[outcome.status],
     'API の呼び出し ' + outcome.calls + ' 回 / シーン ' + outcome.scenes +
     ' / 費用 約 ' + outcome.yen.toFixed(1) + ' 円\n' +
     (outcome.restored > 0 ? '前の実行で書けなかった応答を、API を呼ばずに書きました\n' : '') +
@@ -540,11 +539,30 @@ function resumeTextAnnotation() {
   var outcome = null;
   try {
     outcome = annotateNovelText_(work, volumes, taxonomy, Date.now());
+    recordNovelResult_('分析', name, NOVEL_ANNOTATE_TITLES[outcome.status], novelAnnotateSummary_(outcome));
+  } catch (error) {
+    recordNovelResult_('分析', name, '失敗しました', String(error && error.message || error) +
+      '\nもう一度「AIで物語構造を分析（小説）」を選ぶと、続きから進みます。');
+    throw error;
   } finally {
     endNovelRun_();
     if (outcome && outcome.status === 'timeout') scheduleNovelResume_(name);
     else clearNovelResume_();
   }
+}
+
+var NOVEL_ANNOTATE_TITLES = {
+  finished: '分析しました', cancelled: '中止しました', timeout: '時間切れで一時停止しました',
+  limit: '費用の上限に達するので、次の章を送らずに止まりました'
+};
+
+/** 分析の結果の短い文（処理の状況に出す）。 @private */
+function novelAnnotateSummary_(outcome) {
+  return 'API の呼び出し ' + outcome.calls + ' 回 / シーン ' + outcome.scenes +
+    ' / 費用 約 ' + outcome.yen.toFixed(1) + ' 円' +
+    { finished: '\n段落のビューワーで結果を見られます', timeout: '\n続きは自動で進みます',
+      limit: '\n費用を確かめてから NOVEL_COST_LIMIT_YEN を上げ、もう一度選ぶと続きから進みます',
+      cancelled: '' }[outcome.status];
 }
 
 /** 分析の続きを自動で進める予約をする（前の予約は消す）。 @private */
@@ -627,6 +645,12 @@ function resumeNovelIngest() {
   var message = null;
   try {
     message = ingestNovelUnits_(folder, work, progress);
+    recordNovelResult_('取り込み', name, message.title,
+      message.status === 'timeout' ? message.body.replace(NOVEL_INGEST_AGAIN_TEXT, '続きは自動で進みます。') : message.body + (message.next || ''));
+  } catch (error) {
+    recordNovelResult_('取り込み', name, '失敗しました', String(error && error.message || error) +
+      '\nもう一度「小説を取り込む」を選ぶと、続きから進みます。');
+    throw error;
   } finally {
     endNovelRun_();
     if (message && message.status === 'timeout') {
