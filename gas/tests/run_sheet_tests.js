@@ -343,8 +343,20 @@ function makeContext(shape) {
     LockService: { getDocumentLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
     Session: { getScriptTimeZone: () => 'Asia/Tokyo' },
     MimeType: { PDF: 'application/pdf' },
-    // 再開の予約は無い（予約の中身を見るテストは、それぞれで差し替える）
-    ScriptApp: { getProjectTriggers: () => [] }
+    // 再開の予約。初めは無い。予約すると __triggers に入る（中身を見るテストは、それぞれで差し替えてもよい）
+    ScriptApp: {
+      getProjectTriggers: () => sandbox.__triggers.slice(),
+      deleteTrigger: (trigger) => { sandbox.__triggers.splice(sandbox.__triggers.indexOf(trigger), 1); },
+      newTrigger: (name) => {
+        const builder = {
+          timeBased: () => builder,
+          after: (ms) => { builder.ms = ms; return builder; },
+          create: () => { sandbox.__triggers.push({ getHandlerFunction: () => name, ms: builder.ms }); }
+        };
+        return builder;
+      }
+    },
+    __triggers: []
   };
 
   const context = vm.createContext(sandbox);
@@ -5589,6 +5601,74 @@ test('小説の分析: 応答のたびに、作品の一覧・別名・段落の
   assert.ok((reads['works*'] || 0) <= 4, '作品の一覧は実行の初めだけ読む: ' + JSON.stringify(reads));
   assert.ok((reads['_characters*'] || 0) <= 2, '別名は 1 回の実行で 1 度だけ読む: ' + JSON.stringify(reads));
   assert.ok((reads['paragraphs*'] || 0) <= calls + 4, '段落のシート全体は、応答あたり 1 度まで: ' + JSON.stringify(reads));
+});
+
+// ---- 小説の分析の自動の再開（12/27） ----
+
+const novelResumes = (context) => context.__triggers.filter((t) => t.getHandlerFunction() === 'resumeTextAnnotation');
+
+test('小説の分析の再開: 時間切れで止まったら、続きを自動で進める予約をし、画面にそう出す', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.match(lastAlert(context), /時間切れで一時停止/);
+  assert.match(lastAlert(context), /自動で/);
+  assert.strictEqual(novelResumes(context).length, 1, '予約は 1 つ');
+});
+
+test('小説の分析の再開: 予約から、画面を出さずに続きを進め、終わったら予約を残さない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  const alerts = context.__alerts.length;
+  // トリガーからの実行では画面を使えない
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+
+  for (let i = 0; i < 60 && novelResumes(context).length > 0; i++) vm.runInContext('resumeTextAnnotation()', context);
+
+  assert.strictEqual(novelResumes(context).length, 0, '終わったら予約は無い');
+  assert.strictEqual(context.__alerts.length, alerts, '画面は出さない');
+  assert.deepStrictEqual(sentParagraphs(context), paragraphIds(context), '重なりも抜けも無い');
+  assert.strictEqual(context.__calls.length, 300);
+});
+
+test('小説の分析の再開: 予約の後に人がメニューから続けても、2 度は送らず、予約は 1 つのまま', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.ok(novelResumes(context).length <= 1);
+  const sent = sentParagraphs(context);
+  assert.strictEqual(new Set(sent).size, sent.length, '同じ段落を 2 度送らない');
+});
+
+test('小説の分析の再開: 「実行中の処理を中止」で、予約も消す', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  context.__alertAnswers.push('OK');
+
+  vm.runInContext('cancelAllProcesses()', context);
+
+  assert.strictEqual(novelResumes(context).length, 0);
+  const calls = context.__calls.length;
+  vm.runInContext('resumeTextAnnotation()', context);
+  assert.strictEqual(context.__calls.length, calls, '消した後に予約が動いても送らない');
+});
+
+test('小説の分析の再開: 費用の上限で止まったら、予約しない（人が見込みを確かめ直してから続ける）', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('NOVEL_COST_LIMIT_YEN', '0.5');", context);
+  context.__alertAnswers.push('OK');
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.strictEqual(novelResumes(context).length, 0, lastAlert(context));
 });
 
 let failed = 0;

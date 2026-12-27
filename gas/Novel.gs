@@ -12,6 +12,12 @@
 // 打ち切られても、もう一度実行すれば続きから進む
 var TEXT_ANNOTATE_DEADLINE_MS = 4.5 * 60 * 1000;
 
+// 時間切れで止まったら、この秒数の後に続きを自動で進める（漫画の分析と同じ。docs/TRY_ONE_BOOK.md）。
+// 費用は始める前に残り全体の見込みで確かめてあり、上限（NOVEL_COST_LIMIT_YEN）で止まる
+var NOVEL_RESUME_FUNCTION = 'resumeTextAnnotation';
+var NOVEL_RESUME_KEY = 'NOVEL_TEXT_RESUME_WORK';
+var NOVEL_RESUME_DELAY_SECONDS = 60;
+
 var NOVEL_JSON_SUFFIX = '.paragraphs.json';
 
 // 取り込みを続ける時間。PDF・画像は1回 20 秒前後かかる
@@ -459,6 +465,8 @@ function annotateNovelFrom_(deadlineFrom) {
   } finally {
     endNovelRun_();
   }
+  if (outcome.status === 'timeout') scheduleNovelResume_(work.name);
+  else clearNovelResume_();
 
   if (outcome.calls === 0 && outcome.restored === 0 && outcome.status === 'finished') {
     ui.alert('分析の済んでいない段落はありません。');
@@ -477,10 +485,75 @@ function annotateNovelFrom_(deadlineFrom) {
       : '') + '\n' +
     (outcome.status === 'finished'
       ? 'シーン・カテゴリ・感情・話者を、段落のシートに書きました。\n\n段落のビューワーを開きますか？（結果を読みながら直せます）'
-      : '続きは、もう一度「AIで物語構造を分析（小説）」を選ぶと進みます。'),
+      : outcome.status === 'timeout'
+        ? '続きは 1 分ほど後に自動で進みます（PC を閉じていても進み、終わるか費用の上限で止まります）。\n' +
+          '進み具合は段落のシートで見られます。止めるときは「実行中の処理を中止」を選んでください。'
+        : '続きは、もう一度「AIで物語構造を分析（小説）」を選ぶと進みます。'),
     outcome.status === 'finished' ? ui.ButtonSet.YES_NO : ui.ButtonSet.OK
   );
   if (outcome.status === 'finished' && answer === ui.Button.YES) openNovelViewer();
+}
+
+/**
+ * トリガーからの再開（時間切れの後の続き）。画面は出さない（トリガーからは出せない）。
+ *
+ * 時間切れならもう一度予約し、終わる・中止・費用の上限・失敗では予約を残さない。
+ * 失敗はトリガーの失敗として持ち主にメールで届く。続きはメニューから選び直せば進む。
+ */
+function resumeTextAnnotation() {
+  removeNovelResumeTriggers_();
+  var name = PropertiesService.getDocumentProperties().getProperty(NOVEL_RESUME_KEY);
+  if (!name) return;
+  // 人がメニューから実行している間は、待ってからもう一度
+  if (currentNovelRun_()) { scheduleNovelResume_(name); return; }
+
+  var work = findWork_(name);
+  var rows = work && isNovelWork(work) ? readParagraphRows_(paragraphsSheetFor_(work.name)) : [];
+  var volumes = rows.length > 0 ? readNovelVolumes_(work.name, rows) : [];
+  var taxonomy = readTaxonomy_();
+  if (volumes.length === 0 || taxonomy.categories.length === 0) { clearNovelResume_(); return; }
+
+  var started = false;
+  try {
+    started = beginNovelRun_('分析');
+  } catch (error) {
+    started = false;  // ほかの処理が実行中の案内は、画面が無いので出せない
+  }
+  if (!started) { scheduleNovelResume_(name); return; }
+  var outcome = null;
+  try {
+    outcome = annotateNovelText_(work, volumes, taxonomy, Date.now());
+  } finally {
+    endNovelRun_();
+    if (outcome && outcome.status === 'timeout') scheduleNovelResume_(name);
+    else clearNovelResume_();
+  }
+}
+
+/** 続きを自動で進める予約をする（前の予約は消す）。 @private */
+function scheduleNovelResume_(workName) {
+  removeNovelResumeTriggers_();
+  PropertiesService.getDocumentProperties().setProperty(NOVEL_RESUME_KEY, workName);
+  ScriptApp.newTrigger(NOVEL_RESUME_FUNCTION)
+    .timeBased().after(NOVEL_RESUME_DELAY_SECONDS * 1000).create();
+}
+
+/** 続きの予約を消す。 @private */
+function clearNovelResume_() {
+  PropertiesService.getDocumentProperties().deleteProperty(NOVEL_RESUME_KEY);
+  removeNovelResumeTriggers_();
+}
+
+/** 続きの予約があるか。 @private */
+function hasNovelResume_() {
+  return Boolean(PropertiesService.getDocumentProperties().getProperty(NOVEL_RESUME_KEY));
+}
+
+/** 続きのトリガーを消す。 @private */
+function removeNovelResumeTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(function (trigger) {
+    if (trigger.getHandlerFunction() === NOVEL_RESUME_FUNCTION) ScriptApp.deleteTrigger(trigger);
+  });
 }
 
 /**
