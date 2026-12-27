@@ -264,7 +264,9 @@ function makeContext(shape) {
       getUi: () => ({
         alert: (...args) => {
           alerts.push(args.join('\n'));
-          return alertAnswers.length > 0 ? alertAnswers.shift() : 'OK';
+          // 答えに関数を置くと、画面を開いている間に起きることを試せる（関数の返り値が答え）
+          const answer = alertAnswers.length > 0 ? alertAnswers.shift() : 'OK';
+          return typeof answer === 'function' ? answer() : answer;
         },
         prompt: (...args) => {
           prompts.push(args.join('\n'));
@@ -5824,6 +5826,148 @@ test('処理の状況: 自動の続きが失敗したら、その理由が分か
 test('処理の状況: 小説を何もしていなければ、小説の行は「ありません」', () => {
   const context = novelContext();
   assert.match(statusText(context), /■ 小説\n(進行中の処理|記録)はありません/);
+});
+
+// ---- 自動の続きのレビューの指摘（12/27） ----
+
+const noUi = (context) => { context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); }; };
+const keyOf = (context, key) => vm.runInContext('PropertiesService.getDocumentProperties().getProperty(' + key + ')', context);
+
+test('自動の続きの直し 1: 自動の続きが実行を始める直前に中止されたら、送らず、予約も作り直さない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  // 予約を読んでから実行の印を付けるまでの間に、中止の画面の OK が押された場面
+  vm.runInContext('__begin = beginNovelRun_; beginNovelRun_ = function (label) { clearAllNovelResumes_(); return __begin(label); };', context);
+  noUi(context);
+  const calls = context.__calls.length;
+
+  vm.runInContext('resumeTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, calls, '送らない');
+  assert.strictEqual(novelResumes(context).length, 0, '予約を作り直さない');
+  assert.strictEqual(vm.runInContext('currentNovelRun_()', context), null);
+});
+
+test('自動の続きの直し 1: 中止の画面を開いている間に自動の続きが始まっていたら、その実行にも中止を伝える', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  // 画面を開いている間に、自動の続きが実行の印を付けた
+  context.__alertAnswers.push(() => {
+    vm.runInContext("PropertiesService.getDocumentProperties().setProperty(NOVEL_RUN_KEY, JSON.stringify({ label: '分析', startedAt: Date.now() }));", context);
+    return 'OK';
+  });
+
+  vm.runInContext('cancelAllProcesses()', context);
+
+  assert.strictEqual(vm.runInContext('isNovelCancelRequested_()', context), true, '実行中の処理に中止の印を付ける');
+});
+
+test('自動の続きの直し 2: 確認の画面を開いている間に自動の続きが進んでも、済んだ画像を送り直さない', () => {
+  const context = resumeImagesContext(30);
+  useFakeClock(context, 25);
+  context.__alertAnswers.push('OK');
+  vm.runInContext('ingestNovel()', context);
+  // 人が「小説を取り込む」→「続きがあります」→「はい」→ 費用の確認を開いている間に、自動の続きが進む
+  context.__alertAnswers.push('YES', () => {
+    const ui = context.SpreadsheetApp.getUi;
+    noUi(context);
+    vm.runInContext('resumeNovelIngest()', context);
+    context.SpreadsheetApp.getUi = ui;
+    return 'OK';
+  });
+
+  vm.runInContext('ingestNovel()', context);
+  for (let i = 0; i < 20 && ingestResumes(context).length > 0; i++) { noUi(context); vm.runInContext('resumeNovelIngest()', context); }
+
+  const sent = ingestedImages(context);
+  assert.strictEqual(new Set(sent).size, sent.length, '同じ画像を 2 度送らない: ' + sent.length);
+  assert.strictEqual(sent.length, 30);
+});
+
+test('自動の続きの直し 3: 人の実行が失敗で終わったら、前の予約を残さない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  context.UrlFetchApp.fetch = () => ({ getResponseCode: () => 503, getContentText: () => '{"detail":"down"}' });
+  context.__alertAnswers.push('OK');
+
+  assert.throws(() => vm.runInContext('runTextAnnotation()', context));
+
+  assert.strictEqual(novelResumes(context).length, 0, '失敗で送り続けない');
+  assert.strictEqual(keyOf(context, 'NOVEL_RESUME_KEY'), null);
+});
+
+test('自動の続きの直し 4: 費用の確認で「始めない」と答えたら、予約も消す', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  context.__alertAnswers.push('CANCEL');
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.strictEqual(novelResumes(context).length, 0, '人が始めないと答えたら、自動でも始めない');
+});
+
+test('自動の続きの直し 4: 取り込みの費用の確認で「始めない」と答えたら、予約も消す', () => {
+  const context = resumeImagesContext(30);
+  useFakeClock(context, 25);
+  context.__alertAnswers.push('OK');
+  vm.runInContext('ingestNovel()', context);
+  context.__alertAnswers.push('YES', 'CANCEL');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.strictEqual(ingestResumes(context).length, 0);
+});
+
+test('自動の続きの直し 5: 自動の続きで 1 つもシーンが付かなければ、次の予約をしない（送り直しを繰り返さない）', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25, (url, payload) => url.endsWith('/annotate-text')
+    ? { scenes: [], paragraphs: [], characters: [], scene_count: 0, model: 'gemini-3.5-flash-lite' } : null);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(novelResumes(context).length, 1, '前提: 人の実行では時間切れで予約する');
+  noUi(context);
+
+  vm.runInContext('resumeTextAnnotation()', context);
+
+  assert.strictEqual(novelResumes(context).length, 0, '進まないのに送り続けない');
+  assert.match(vm.runInContext('novelStatusText_()', context), /シーンが付かなかった|進みません/);
+});
+
+test('自動の続きの直し 6: 予約のトリガーを作れなければ、「続きは自動で進みます」とは出さない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  context.ScriptApp.newTrigger = () => ({ timeBased() { return this; }, after() { return this; }, create() { throw new Error('トリガーの数の上限'); } });
+
+  try { vm.runInContext('runTextAnnotation()', context); } catch (ignored) { /* 作れなかったことは伝わればよい */ }
+
+  assert.strictEqual(keyOf(context, 'NOVEL_RESUME_KEY'), null, '予約の記録だけが残らない');
+  assert.doesNotMatch(vm.runInContext('novelStatusText_()', context), /続きは自動で進みます/);
+});
+
+test('自動の続きの直し 9: 予約の後に works のモデルを単価の分からない物に変えたら、自動の続きは送らない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  const worksCol = vm.runInContext('WORKS_COL', context);
+  context.__sheets.works.rows.forEach((row) => { row[worksCol.MODEL - 1] = 'no-such-model'; });
+  noUi(context);
+  const calls = context.__calls.length;
+
+  vm.runInContext('resumeTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, calls);
+  assert.strictEqual(novelResumes(context).length, 0);
+});
+
+test('自動の続きの直し: 頒布用に初期化すると、自動の続きの予約と最後の結果も消す', () => {
+  const src = vm.runInContext('typeof prepareForDistribution', defaultContext());
+  assert.strictEqual(src, 'function');
+  const body = require('fs').readFileSync(require('path').join(__dirname, '..', 'Distribute.gs'), 'utf8');
+  assert.match(body, /clearAllNovelResumes_\(\)/);
+  assert.match(body, /NOVEL_LAST_RESULT_KEY/);
 });
 
 let failed = 0;

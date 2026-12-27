@@ -150,6 +150,14 @@ function novelStatusText_() {
     lines.push('最後の' + last.label + '（' + last.work + (at ? '、' + at : '') + '）: ' + last.title +
       (last.body ? '\n' + last.body : ''));
   }
-  if (hasNovelResume_()) lines.push('続きは自動で進みます（PC を閉じていても進みます）');
+  if (hasNovelResume_()) {
+    // 記録だけが残り、トリガーが無いこともある（実行が打ち切られたときなど）
+    var scheduled = ScriptApp.getProjectTriggers().some(function (trigger) {
+      var fn = trigger.getHandlerFunction();
+      return fn === NOVEL_RESUME_FUNCTION || fn === NOVEL_INGEST_RESUME_FUNCTION;
+    });
+    lines.push(scheduled ? '続きは自動で進みます（PC を閉じていても進みます）'
+      : '自動の続きの予約が切れています。もう一度メニューから選ぶと、続きから進みます');
+  }
   return '■ 小説\n' + (lines.length > 0 ? lines.join('\n') : '記録はありません');
 }

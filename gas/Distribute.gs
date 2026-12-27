@@ -114,6 +114,9 @@ function prepareForDistribution() {
   removeResumeTriggers_();
   // 小説の取り込みの途中の記録は、配布者の Drive のファイルを指すので消す
   PropertiesService.getDocumentProperties().deleteProperty(NOVEL_INGEST_PROGRESS_KEY);
+  // 小説の自動の続きの予約と最後の結果も、配布者の作品を指すので消す
+  clearAllNovelResumes_();
+  PropertiesService.getDocumentProperties().deleteProperty(NOVEL_LAST_RESULT_KEY);
   clearViewerCache();
 
   var hasApi = Boolean(scriptProps.getProperty('API_URL')) &&

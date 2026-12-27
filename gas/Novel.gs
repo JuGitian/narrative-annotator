@@ -98,7 +98,10 @@ function ingestNovel() {
   var folder = DriveApp.getFolderById(folderId);
 
   var progress = resumableNovelIngest_(ui, folder, work.name);
-  if (progress && progress.cancelled) return;
+  if (progress && progress.cancelled) {
+    clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY);
+    return;
+  }
   if (!progress) {
     var choices = novelIngestChoices(listFolderFiles_(folder));
     if (choices.length === 0) {
@@ -124,10 +127,23 @@ function ingestNovel() {
   // 画像・PDF は AI で文字に起こすので、ページ数・費用の見込み・モデルを示し、押すまで呼ばない
   if (novelNeedsTranscription(progress.kind) &&
       !confirmTranscriptionCost_(ui, work, progress.units.slice(progress.next), pdfPagesUnknown_(progress))) {
+    clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY);  // 始めないなら、自動の続きも止める
     return;
   }
 
   if (!beginNovelRun_('取り込み')) return;
+  // 人が実行する間は、前の予約を消す（失敗で終わっても、予約が残って送り続けない）
+  clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY);
+  // 画面を開いている間に自動の続きが進んでいれば、本文の JSON の済んだ数から続ける（同じページを送り直さない）。
+  // 自動の続きが終えていれば、済んだ数は全体と同じになり、何も送らずに終わる
+  if (novelNeedsTranscription(progress.kind) && progress.next > 0 &&
+      folder.getFilesByName(progress.volume + NOVEL_JSON_SUFFIX).hasNext()) {
+    var latest = readNovelJson_(folder, progress.volume).ingest;
+    if (latest && latest.done > progress.next) {
+      progress.units = latest.units;
+      progress.next = latest.done;
+    }
+  }
   var message;
   try {
     message = ingestNovelUnits_(folder, work, progress);
@@ -335,6 +351,7 @@ function resumableNovelIngest_(ui, folder, workName) {
     '行が重なるのを防ぐため、同じものをもう一度は取り込めません）。', ui.ButtonSet.YES_NO_CANCEL);
   if (answer === ui.Button.YES) return progress;
   if (answer === ui.Button.NO) {
+    clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY);
     delete doc.ingest;
     saveNovelJson_(folder, progress.volume, doc);
     clearNovelIngestProgress_();
@@ -474,9 +491,14 @@ function annotateNovelFrom_(deadlineFrom) {
   }
 
   var remaining = remainingTextChunks(volumes, paragraphState_(rows), TEXT_CHUNK_CHARS);
-  if (remaining.length > 0 && !confirmNovelCost_(ui, work, remaining)) return;
+  if (remaining.length > 0 && !confirmNovelCost_(ui, work, remaining)) {
+    clearNovelResume_();  // 人が始めないと答えたら、自動の続きも止める
+    return;
+  }
 
   if (!beginNovelRun_('分析')) return;
+  // 人が実行する間は、前の予約を消す（失敗で終わっても、予約が残って送り続けない）
+  clearNovelResume_();
   var outcome;
   try {
     outcome = annotateNovelText_(work, volumes, taxonomy, deadlineFrom);
@@ -523,34 +545,41 @@ function resumeTextAnnotation() {
   // 人がメニューから実行している間は、待ってからもう一度
   if (currentNovelRun_()) { scheduleNovelResume_(name); return; }
 
-  var work = findWork_(name);
-  var rows = work && isNovelWork(work) ? readParagraphRows_(paragraphsSheetFor_(work.name)) : [];
-  var volumes = rows.length > 0 ? readNovelVolumes_(work.name, rows) : [];
-  var taxonomy = readTaxonomy_();
-  if (volumes.length === 0 || taxonomy.categories.length === 0) { clearNovelResume_(); return; }
-
+  var outcome = null;
   var started = false;
   try {
-    started = beginNovelRun_('分析');
-  } catch (error) {
-    started = false;  // ほかの処理が実行中の案内は、画面が無いので出せない
-  }
-  if (!started) { scheduleNovelResume_(name); return; }
-  var outcome = null;
-  try {
+    var work = findWork_(name);
+    var rows = work && isNovelWork(work) ? readParagraphRows_(paragraphsSheetFor_(work.name)) : [];
+    var volumes = rows.length > 0 ? readNovelVolumes_(work.name, rows) : [];
+    var taxonomy = readTaxonomy_();
+    if (volumes.length === 0 || taxonomy.categories.length === 0) return;
+    // 予約の後に works のモデルを単価の分からない物に変えたら、上限を数えられないので送らない
+    if (!novelModelPrice(work.model, novelCostDay_())) {
+      recordNovelResult_('分析', name, '自動の続きを止めました', 'works の「モデル」の単価が分かりません: ' + work.model);
+      return;
+    }
+    started = beginNovelRunQuietly_('分析');
+    if (!started) { outcome = { status: 'timeout' }; return; }  // ほかの実行が終わってから、もう一度
+    // 予約を読んでから印を付けるまでの間に中止されていれば、送らない
+    if (PropertiesService.getDocumentProperties().getProperty(NOVEL_RESUME_KEY) !== name) return;
     outcome = annotateNovelText_(work, volumes, taxonomy, Date.now());
-    recordNovelResult_('分析', name, NOVEL_ANNOTATE_TITLES[outcome.status], novelAnnotateSummary_(outcome));
+    if (outcome.status === 'timeout' && outcome.scenes === 0 && outcome.restored === 0) {
+      outcome.status = 'stalled';
+      recordNovelResult_('分析', name, '自動の続きを止めました', novelAnnotateSummary_(outcome) +
+        '\nこの実行ではシーンが付かなかった段落ばかりで、進みません。段落のシートを見てから、' +
+        'もう一度「AIで物語構造を分析（小説）」を選んでください。');
+    } else {
+      recordNovelResult_('分析', name, NOVEL_ANNOTATE_TITLES[outcome.status], novelAnnotateSummary_(outcome));
+    }
   } catch (error) {
     recordNovelResult_('分析', name, '失敗しました', String(error && error.message || error) +
       '\nもう一度「AIで物語構造を分析（小説）」を選ぶと、続きから進みます。');
     throw error;
   } finally {
-    endNovelRun_();
-    if (outcome && outcome.status === 'timeout') scheduleNovelResume_(name);
-    else clearNovelResume_();
+    if (started) endNovelRun_();
+    finishNovelResume_(NOVEL_RESUME_FUNCTION, NOVEL_RESUME_KEY, name, outcome && outcome.status === 'timeout');
   }
 }
-
 var NOVEL_ANNOTATE_TITLES = {
   finished: '分析しました', cancelled: '中止しました', timeout: '時間切れで一時停止しました',
   limit: '費用の上限に達するので、次の章を送らずに止まりました'
@@ -590,8 +619,9 @@ function clearAllNovelResumes_() {
 /** 続きの予約をする。作品名をプロパティに残し、NOVEL_RESUME_DELAY_SECONDS 後に fn を呼ぶ。 @private */
 function scheduleNovelTrigger_(fn, key, workName) {
   removeNovelTriggers_(fn);
-  PropertiesService.getDocumentProperties().setProperty(key, workName);
+  // トリガーを作れたときだけ記録を残す（作れないのに「続きは自動で進みます」と出さない）
   ScriptApp.newTrigger(fn).timeBased().after(NOVEL_RESUME_DELAY_SECONDS * 1000).create();
+  PropertiesService.getDocumentProperties().setProperty(key, workName);
 }
 
 /** 続きの予約と、残した作品名を消す。 @private */
@@ -621,46 +651,87 @@ function resumeNovelIngest() {
   if (!name) return;
   if (currentNovelRun_()) { scheduleNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, name); return; }
 
-  var saved = props.getProperty(NOVEL_INGEST_PROGRESS_KEY);
-  var progress = saved ? JSON.parse(saved) : null;
-  var work = findWork_(name);
-  var folder = work && progress && progress.work === name ? DriveApp.getFolderById(ensureSourceFolder_(name)) : null;
-  if (!folder || !folder.getFilesByName(progress.volume + NOVEL_JSON_SUFFIX).hasNext()) {
-    clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY);
-    return;
+  var message = null;
+  var started = false;
+  var again = false;
+  try {
+    var work = findWork_(name);
+    if (!work) return;
+    if (!novelModelPrice(work.model, novelCostDay_())) {
+      recordNovelResult_('取り込み', name, '自動の続きを止めました', 'works の「モデル」の単価が分かりません: ' + work.model);
+      return;
+    }
+    started = beginNovelRunQuietly_('取り込み');
+    if (!started) { again = true; return; }  // ほかの実行が終わってから
+    // 予約を読んでから印を付けるまでの間に中止されていれば、送らない
+    if (props.getProperty(NOVEL_INGEST_RESUME_KEY) !== name) return;
+    // 取り込みの記録は、実行の印を付けた後に読む（人の実行と同じ所を送らないため）
+    var progress = currentNovelIngestProgress_(name);
+    if (!progress) return;
+    message = ingestNovelUnits_(progress.folder, work, progress);
+    again = message.status === 'timeout';
+    recordNovelResult_('取り込み', name, message.title,
+      again ? message.body.replace(NOVEL_INGEST_AGAIN_TEXT, '続きは自動で進みます。') : message.body + (message.next || ''));
+  } catch (error) {
+    again = false;
+    recordNovelResult_('取り込み', name, '失敗しました', String(error && error.message || error) +
+      '\nもう一度「小説を取り込む」を選ぶと、続きから進みます。');
+    throw error;
+  } finally {
+    if (started) endNovelRun_();
+    finishNovelResume_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, name, again);
   }
+}
+
+/**
+ * 取り込みの途中の記録を、本文の JSON の済んだ数とあわせて読む。無い・別の作品・本文が消えていれば null。
+ * @param {string} workName 作品名
+ * @return {?Object} 記録（folder も付ける）
+ * @private
+ */
+function currentNovelIngestProgress_(workName) {
+  var saved = PropertiesService.getDocumentProperties().getProperty(NOVEL_INGEST_PROGRESS_KEY);
+  var progress = saved ? JSON.parse(saved) : null;
+  if (!progress || progress.work !== workName) return null;
+  var folder = DriveApp.getFolderById(ensureSourceFolder_(workName));
+  if (!folder.getFilesByName(progress.volume + NOVEL_JSON_SUFFIX).hasNext()) return null;
   var doc = readNovelJson_(folder, progress.volume);
   if (doc.ingest) {
     progress.units = doc.ingest.units;
     progress.next = doc.ingest.done;
   }
+  progress.folder = folder;
+  return progress;
+}
 
-  var started = false;
+/**
+ * 実行の印を、画面を出さずに付ける（トリガーから）。付けられなければ false。
+ * @private
+ */
+function beginNovelRunQuietly_(label) {
   try {
-    started = beginNovelRun_('取り込み');
+    return beginNovelRun_(label);
   } catch (error) {
-    started = false;  // ほかの処理が実行中の案内は、画面が無いので出せない
-  }
-  if (!started) { scheduleNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, name); return; }
-  var message = null;
-  try {
-    message = ingestNovelUnits_(folder, work, progress);
-    recordNovelResult_('取り込み', name, message.title,
-      message.status === 'timeout' ? message.body.replace(NOVEL_INGEST_AGAIN_TEXT, '続きは自動で進みます。') : message.body + (message.next || ''));
-  } catch (error) {
-    recordNovelResult_('取り込み', name, '失敗しました', String(error && error.message || error) +
-      '\nもう一度「小説を取り込む」を選ぶと、続きから進みます。');
-    throw error;
-  } finally {
-    endNovelRun_();
-    if (message && message.status === 'timeout') {
-      scheduleNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, name);
-    } else {
-      clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY);
-    }
+    return false;  // ほかの処理が実行中の案内は、画面が無いので出せない
   }
 }
 
+/**
+ * 自動の続きの終わりに、予約をし直すか消す。中止で予約の記録が消されていれば、し直さない。
+ * ここでの失敗は、元の失敗を隠さないように投げない。
+ * @private
+ */
+function finishNovelResume_(fn, key, workName, again) {
+  try {
+    if (again && PropertiesService.getDocumentProperties().getProperty(key) === workName) {
+      scheduleNovelTrigger_(fn, key, workName);
+    } else {
+      clearNovelTrigger_(fn, key);
+    }
+  } catch (ignored) {
+    // 予約の記録が残っても、状況の画面はトリガーの有無で見分ける（novelStatusText_）
+  }
+}
 /**
  * まだシーンの無い段落を、終わるか・時間切れか・中止まで分析する。
  * @param {Object} work works の1件

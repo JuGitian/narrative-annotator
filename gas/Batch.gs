@@ -852,7 +852,8 @@ function cancelAllProcesses() {
   clearDetectProgress();
   clearAnnotateProgress();
   clearAllNovelResumes_();
-  if (novel) requestNovelCancel_();
+  // 画面を開いている間に自動の続きが始まっていることがあるので、印を読み直す
+  if (novel || currentNovelRun_()) requestNovelCancel_();
   ui.alert('中止しました', '取り込み済みの結果はそのまま残っています。' +
     (novel ? '\n小説の' + novel.label + 'は、送信中の 1 回が終わったところで止まります。' : ''), ui.ButtonSet.OK);
 }
