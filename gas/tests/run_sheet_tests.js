@@ -2406,10 +2406,11 @@ test('小説の取り込み（画像）: 文字起こしの見込みを費用の
   assert.ok(cost, '費用の記録がある');
   assert.ok(Math.abs(JSON.parse(cost.content).total - 1.4) < 1e-6, cost.content);
 
-  // 上限と比べる額が 1.9 円のとき、上限 2 円なら 1 枚目（0.28 円）で超えるので送らない
+  // 文字起こしの上限と比べる額が 1.9 円のとき、上限 2 円なら 1 枚目（0.28 円）で超えるので送らない
+  // （分析の積み上げ since とは別に持つ。12/27 のレビューの指摘）
   const limited = novelContext({ files: [
     { id: 'img-1', name: 'p001.png', content: '' },
-    { id: 'cost-1', name: '分析の費用.json', content: JSON.stringify({ total: 1.9, since: 1.9 }) }
+    { id: 'cost-1', name: '分析の費用.json', content: JSON.stringify({ total: 1.9, since: 0, transcribeSince: 1.9 }) }
   ] });
   vm.runInContext("PropertiesService.getScriptProperties().setProperty('NOVEL_COST_LIMIT_YEN', '2')", limited);
   vm.runInContext('ingestNovel()', limited);
@@ -5968,6 +5969,59 @@ test('自動の続きの直し: 頒布用に初期化すると、自動の続き
   const body = require('fs').readFileSync(require('path').join(__dirname, '..', 'Distribute.gs'), 'utf8');
   assert.match(body, /clearAllNovelResumes_\(\)/);
   assert.match(body, /NOVEL_LAST_RESULT_KEY/);
+});
+
+// ---- 2 回目のレビューの指摘（12/27） ----
+
+const costRecord = (context) => {
+  const file = Object.values(context.__files).find((f) => f.name === '分析の費用.json');
+  return file ? JSON.parse(file.content) : null;
+};
+
+test('費用の上限: 文字起こしが終わっても、分析の途中の積み上げ（上限と比べる額）は 0 に戻さない', () => {
+  const context = resumeImagesContext(2);
+  // 分析が途中で止まり、上限と比べる額が 90 円残っている
+  vm.runInContext("writeNovelCost_(activeNovelWork_().name, { total: 90, since: 90 });", context);
+  context.__alertAnswers.push('OK');
+
+  vm.runInContext('ingestNovel()', context);
+
+  const record = costRecord(context);
+  assert.ok(Math.abs(record.since - 90) < 1e-6, '分析の積み上げは 90 円のまま: ' + JSON.stringify(record));
+  assert.ok(record.total > 90, '実績の合計には文字起こしも足す');
+});
+
+test('費用の上限: 分析の途中の積み上げが残っていても、文字起こしの上限の判定には混ぜない', () => {
+  const context = resumeImagesContext(2);
+  vm.runInContext("writeNovelCost_(activeNovelWork_().name, { total: 99.9, since: 99.9 });", context);
+  context.__alertAnswers.push('OK');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.strictEqual(ingestedImages(context).length, 2, '文字起こしは自分の分だけで上限と比べる: ' + lastAlert(context));
+});
+
+test('小説の分析: 実行の途中で人が直した値を、次の応答の書き込みで古い値に戻さない', () => {
+  const context = longNovelContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  let firstId = null;
+  useFakeClock(context, 1, (url, payload, count) => {
+    if (!url.endsWith('/annotate-text')) return null;
+    if (firstId === null) { firstId = payload.paragraphs[0].paragraph_id; return null; }
+    // 2 回目の応答を待つ間に、人が 1 回目に分析された段落の主語と備考を直す
+    const row = context.__novelSheet().rows.find((r) => r[col.PARAGRAPH_ID - 1] === firstId);
+    row[col.SUBJECT - 1] = '人が直した主語';
+    row[col.NOTE - 1] = '人のメモ';
+    return null;
+  });
+  vm.runInContext('TEXT_ANNOTATE_DEADLINE_MS = 60 * 1000;', context);
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const row = context.__novelSheet().rows.find((r) => r[col.PARAGRAPH_ID - 1] === firstId);
+  assert.ok(context.__calls.filter((c) => c.url.endsWith('/annotate-text')).length >= 3, '前提: 何回か送った');
+  assert.strictEqual(row[col.SUBJECT - 1], '人が直した主語');
+  assert.strictEqual(row[col.NOTE - 1], '人のメモ');
 });
 
 let failed = 0;

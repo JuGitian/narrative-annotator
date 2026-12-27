@@ -85,7 +85,7 @@ function confirmTranscriptionCost_(ui, work, units, pagesUnknown) {
 function openTranscriptionMeter_(work) {
   return openCostMeter_(work, function (unit, model, day) {
     return estimateTranscriptionYen(transcriptionUnitPages(unit), model, day) || 0;
-  });
+  }, undefined, 'transcribeSince');
 }
 
 /**
@@ -143,10 +143,13 @@ function withThousands_(value) {
  *     add（かかった分を足す）・save（Drive に書く）
  * @private
  */
-function openCostMeter_(work, estimateYen, startRatio) {
+function openCostMeter_(work, estimateYen, startRatio, sinceKey) {
   var limit = readNovelCostLimit_();
   var day = novelCostDay_();
-  var saved = readNovelCost_(work.name);
+  var record = readNovelCost_(work.name);
+  // 上限と比べる額は、分析と文字起こしで別に持つ（片方が終わって 0 に戻すと、もう片方の積み上げも消えるため）
+  var key = sinceKey || 'since';
+  var saved = { total: record.total, since: Number(record[key]) || 0 };
   var model = work.model;
   // この実行の実績と見込み。実績のほうが高ければ、その比で次の 1 回を見積もる
   var actual = 0;
@@ -178,7 +181,10 @@ function openCostMeter_(work, estimateYen, startRatio) {
     /** ended は、分析が終わったか上限で止まったとき（次は 0 円から数える）。 */
     save: function (ended) {
       if (actual === 0 && !ended) return;
-      writeNovelCost_(work.name, { total: saved.total, since: ended ? 0 : saved.since });
+      var latest = readNovelCost_(work.name);
+      latest.total = saved.total;
+      latest[key] = ended ? 0 : saved.since;
+      writeNovelCost_(work.name, latest);
     }
   };
 }
@@ -224,5 +230,8 @@ function readNovelCost_(workName) {
   var files = DriveApp.getFolderById(ensureSourceFolder_(workName)).getFilesByName(NOVEL_COST_NAME);
   if (!files.hasNext()) return { total: 0, since: 0 };
   var saved = JSON.parse(files.next().getBlob().getDataAsString());
-  return { total: Number(saved.total) || 0, since: Number(saved.since) || 0 };
+  var record = { total: Number(saved.total) || 0, since: Number(saved.since) || 0 };
+  // 文字起こしの上限と比べる額（openTranscriptionMeter_）。文字起こしをした作品にだけある
+  if (saved.transcribeSince !== undefined) record.transcribeSince = Number(saved.transcribeSince) || 0;
+  return record;
 }

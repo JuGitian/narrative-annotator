@@ -850,9 +850,10 @@ function storeTextResult_(run, result) {
     return current && !current.deleted && String(current.scene) === '';
   });
   if (results.length > 0) {
+    var before = snapshotTextColumns_(run.rows);
     applyTextResults(run.rows, results);
     separateTextScenes(run.rows, results);
-    writeTextAnnotationColumns_(run.sheet, run.rows);
+    writeTextAnnotationColumns_(run.sheet, run.rows, before);
     // 「要再分析」の段落が無ければ、シートを読み直さない（印は本文を直したときだけ付く）
     var staleIds = results.map(function (p) { return p.paragraph_id; }).filter(function (id) {
       return run.rows.some(function (row) {
@@ -1032,16 +1033,45 @@ function appendParagraphRows_(sheet, rows) {
  * シーンは最後に書く。途中で止まったときに、ほかの列が空のまま分析済みと見なさないため。
  * @private
  */
-function writeTextAnnotationColumns_(sheet, rows) {
+function writeTextAnnotationColumns_(sheet, rows, before) {
+  var columns = TEXT_WRITE_KEYS_.map(function (key) { return PARAGRAPHS_COL[key]; });
+  // AI の値は空の欄にだけ入れる（applyTextResults と同じ）。分析の間に人が書いた値も上書きしない
+  var fillOnly = {};
+  TEXT_RESULT_FIELDS_.forEach(function (pair) { fillOnly[PARAGRAPHS_COL[pair[1]]] = true; });
   var all = sheet.getRange(2, 1, sheet.getLastRow() - 1, PARAGRAPHS_HEADERS.length).getValues();
   var byId = {};
   rows.forEach(function (row) { byId[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])] = row; });
-  var merged = all.map(function (row) {
-    return byId[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])] || row;
+  // 今のシートの行に、この応答で変わった値だけを重ねる。実行の初めに読んだ値で全行を書き戻すと、
+  // 実行の途中で人が直した値が古い値に戻る
+  var merged = all.map(function (fresh) {
+    var id = String(fresh[PARAGRAPHS_COL.PARAGRAPH_ID - 1]);
+    var mine = byId[id];
+    if (!mine) return fresh;
+    var old = before ? before[id] : null;
+    var out = fresh.slice();
+    columns.forEach(function (column, index) {
+      var value = mine[column - 1];
+      if (old && String(old[index]) === String(value)) return;  // この応答では変えていない
+      if (fillOnly[column] && String(fresh[column - 1] || '') !== '') return;
+      out[column - 1] = value;
+    });
+    return out;
   });
-  writeColumns_(sheet, merged, ['SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS', 'SCENE_CHARS',
-    'PARAGRAPH_CHARS', 'SCENE_EMOTION', 'PARAGRAPH_EMOTION', 'VIEWPOINT', 'FLASHBACK',
-    'SPEAKER', 'SCENE'].map(function (key) { return PARAGRAPHS_COL[key]; }));
+  writeColumns_(sheet, merged, columns);
+}
+
+/** 分析が書く列（シーンは最後。途中で止まったときに、ほかの列が空のまま分析済みと見なさないため）。 */
+var TEXT_WRITE_KEYS_ = ['SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS', 'SCENE_CHARS',
+  'PARAGRAPH_CHARS', 'SCENE_EMOTION', 'PARAGRAPH_EMOTION', 'VIEWPOINT', 'FLASHBACK', 'SPEAKER', 'SCENE'];
+
+/** 分析が書く列の、今の値の控え（writeTextAnnotationColumns_ が、この応答で変わった値を見分ける）。 @private */
+function snapshotTextColumns_(rows) {
+  var columns = TEXT_WRITE_KEYS_.map(function (key) { return PARAGRAPHS_COL[key]; });
+  var snapshot = {};
+  rows.forEach(function (row) {
+    snapshot[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])] = columns.map(function (column) { return row[column - 1]; });
+  });
+  return snapshot;
 }
 
 /**
