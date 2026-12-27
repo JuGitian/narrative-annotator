@@ -29,6 +29,7 @@ function saveNovelEdits(workName, request) {
     var revision = request.revision;
     var ops = request.ops || [];
     var chapterOps = request.chapterOps || [];
+    refuseEditsDuringAnalysis_(ops, chapterOps, request.changes || []);
     var applyChapterOps = function (docs) {
       return applyNovelChapterOps(docs.current, docs.original, chapterOps, docs.ids);
     };
@@ -255,6 +256,23 @@ function novelWorkForEdit_(workName) {
     throw new Error('作業中の作品が、画面を開いたときと違います。開き直してください');
   }
   return work;
+}
+
+/**
+ * 分析の実行中は、本文・章・シーン番号の直しを断る。分析は実行の初めに読んだ本文と番号で進むので、
+ * 直す前の本文の結果が「要再分析」の印なしで残ったり、シーン番号が重なったりするため。
+ * 主語などの直しは、分析が空の欄にだけ書くので、そのまま保存する。
+ * @private
+ */
+function refuseEditsDuringAnalysis_(ops, chapterOps, changes) {
+  var run = currentNovelRun_();
+  if (!run || run.label !== '分析') return;
+  var scenes = changes.some(function (change) {
+    return change.values && Object.prototype.hasOwnProperty.call(change.values, 'scene');
+  });
+  if (ops.length === 0 && chapterOps.length === 0 && !scenes) return;
+  throw new Error('分析の実行中は、本文・章・シーン番号の直しを保存できません。' +
+    '分析が終わるか、メニューの「実行中の処理を中止」で止めてから、もう一度保存してください（画面の直しはそのまま残ります）');
 }
 
 /** 2人が同時に保存して、片方の直しが消えるのを防ぐ。 @private */

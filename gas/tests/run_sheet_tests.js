@@ -6024,6 +6024,97 @@ test('小説の分析: 実行の途中で人が直した値を、次の応答の
   assert.strictEqual(row[col.NOTE - 1], '人のメモ');
 });
 
+test('文字起こしの費用: 実績が見込みより高かった比（見開きなど）を記録し、次の実行の最初の 1 枚から使う', () => {
+  // 1 枚の見込み 0.28 円に対し、実績 0.64 円（0.004 ドル × 160）。見開きを 2 ページに分けて起こした場合
+  const first = novelContext({ files: [{ id: 'img-1', name: 'p001.png', content: '' }] });
+  first.__ingestFor = (payload) => ({
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1, method: 'transcription', usage: { cost_usd: 0.004 },
+    chapters: [{ title: '', paragraphs: [{ paragraph_id: 'r-' + payload.drive_file_id, number: 1, text: 'x', kind: '地の文', rubies: [], break_before: false }] }]
+  });
+  vm.runInContext('ingestNovel()', first);
+  const record = JSON.parse(Object.values(first.__files).find((f) => f.name === '分析の費用.json').content);
+  assert.ok(record.transcribeRatio > 2.2 && record.transcribeRatio < 2.4, JSON.stringify(record));
+
+  // 次の実行: 上限 0.5 円。見込みだけなら 0.28 円で送るが、比 2.3 倍の 0.64 円なので送らない
+  const next = novelContext({ files: [
+    { id: 'img-2', name: 'p002.png', content: '' },
+    { id: 'cost-1', name: '分析の費用.json', content: JSON.stringify(record) }
+  ] });
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('NOVEL_COST_LIMIT_YEN', '0.5')", next);
+  next.__alertAnswers.push('OK');
+  vm.runInContext('ingestNovel()', next);
+  assert.strictEqual(next.__calls.filter((c) => c.url.endsWith('/novel/ingest')).length, 0, next.__alerts.join('\n---\n'));
+});
+
+test('文字起こしの費用: 始める前の確認で、見開きの画像は 2 ページ分かかることを知らせる', () => {
+  const source = vm.runInContext('confirmTranscriptionCost_.toString()', novelContext({ files: [] }));
+  assert.ok(/見開き/.test(source), '確認の文に見開きの注意がある');
+});
+
+// ---- 3 回目のレビューの指摘: 分析と保存がぶつかる（12/27） ----
+
+test('分析と保存: 分析は結果をシートに書く間、保存と同じロックを取る', () => {
+  const context = longNovelContext();
+  const sheet = context.__novelSheet();
+  const original = sheet.getRange.bind(sheet);
+  let held = 0;
+  context.LockService.getDocumentLock = () => ({
+    tryLock: () => { held += 1; return true; },
+    releaseLock: () => { held -= 1; }
+  });
+  let writesWithoutLock = 0;
+  sheet.getRange = (...args) => {
+    const range = original(...args);
+    const setValues = range.setValues && range.setValues.bind(range);
+    if (setValues) range.setValues = (values) => { if (held === 0) writesWithoutLock += 1; return setValues(values); };
+    return range;
+  };
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  assert.ok(context.__calls.some((c) => c.url.endsWith('/annotate-text')), '前提: 分析した');
+  assert.strictEqual(writesWithoutLock, 0, '段落のシートに、ロックなしで書いた回数');
+});
+
+test('分析と保存: 論理削除した段落（つないで消えた側など）には、分析の値を書かない', () => {
+  const context = longNovelContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  let target = null;
+  useFakeClock(context, 1, (url, payload) => {
+    if (!url.endsWith('/annotate-text') || target) return null;
+    // 送った後、応答が返るまでの間に、人が段落をつないで、その段落が論理削除になる
+    target = payload.paragraphs[0].paragraph_id;
+    context.__novelSheet().rows.find((r) => r[col.PARAGRAPH_ID - 1] === target)[col.DELETED - 1] = true;
+    return null;
+  });
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const row = context.__novelSheet().rows.find((r) => r[col.PARAGRAPH_ID - 1] === target);
+  assert.strictEqual(String(row[col.SCENE - 1]), '', '消えた段落にシーンを書かない');
+  assert.strictEqual(String(row[col.SUBJECT - 1]), '', '消えた段落に主語を書かない');
+});
+
+test('分析と保存: 分析の実行中は、本文の直しを保存しない（直す前の本文の結果が、印なしで残るため）', () => {
+  const context = viewerContext();
+  vm.runInContext("beginNovelRun_('分析')", context);
+  assert.throws(() => saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] }), /分析の実行中/);
+  assert.strictEqual(novelJson(context, '.edited.json'), null, '本文は書かない');
+});
+
+test('分析と保存: 分析の実行中は、シーン番号の直しを保存しない。主語などの直しは保存できる', () => {
+  const context = viewerContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const analyzed = context.__novelSheet().rows.find((r) => r[col.PARAGRAPH_ID - 1] && String(r[col.SCENE - 1]) !== '');
+  const id = analyzed[col.PARAGRAPH_ID - 1];
+  vm.runInContext("beginNovelRun_('分析')", context);
+
+  assert.throws(() => saveEdits(context, { changes: [{ paragraph_id: id, values: { scene: 99 } }] }), /分析の実行中/);
+  saveEdits(context, { changes: [{ paragraph_id: id, values: { subject: '人の直し' } }] });
+  assert.strictEqual(novelRow(context, id)[col.SUBJECT - 1], '人の直し');
+  assert.notStrictEqual(novelRow(context, id)[col.SCENE - 1], 99);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

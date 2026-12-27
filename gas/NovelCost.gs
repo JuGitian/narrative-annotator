@@ -74,7 +74,9 @@ function confirmTranscriptionCost_(ui, work, units, pagesUnknown) {
     remaining: pagesUnknown
       ? '最初の ' + pages + ' ページを AI で文字に起こします。全体のページ数は、そのあとで分かるので、もう一度確かめます。\n' +
         '（文字の層があれば、AI を使わずに読むので 0 円です。横書きの PDF に多い）'
-      : '残り ' + pages + ' ページを AI で文字に起こします（1 ページ約 ' + NOVEL_TRANSCRIBE_YEN_PER_PAGE + ' 円が目安）' + gapNote,
+      : '残り ' + pages + ' ページを AI で文字に起こします（1 ページ約 ' + NOVEL_TRANSCRIBE_YEN_PER_PAGE + ' 円が目安）' +
+        '\n※ 見開きの画像（横長）は 2 ページに分けて起こすので、1 枚で 2 ページ分かかります。見開きが多いと、見込みの倍近くになります' +
+        gapNote,
     estimate: function (model, day) { return estimateTranscriptionYen(pages, model, day); },
     note: function () { return ''; },
     stopUnit: '次のページ'
@@ -85,7 +87,7 @@ function confirmTranscriptionCost_(ui, work, units, pagesUnknown) {
 function openTranscriptionMeter_(work) {
   return openCostMeter_(work, function (unit, model, day) {
     return estimateTranscriptionYen(transcriptionUnitPages(unit), model, day) || 0;
-  }, undefined, 'transcribeSince');
+  }, undefined, { since: 'transcribeSince', ratio: 'transcribeRatio' });
 }
 
 /**
@@ -139,16 +141,20 @@ function withThousands_(value) {
  * @param {{name: string, model: string}} work 作品
  * @param {function(Object, string, string): number} estimateYen 1 回分・モデル・日付から、見込み（円）を出す関数
  * @param {number=} startRatio 前の実行から引き継ぐ「実績 ÷ 見込み」の比（ratio の値）。無ければ 1
+ * @param {{since: string, ratio: (string|undefined)}=} keys 費用の記録の中で使う名前。無ければ分析の since。ratio があれば比も記録に残す
  * @return {Object} limit（上限）・ratio（実績 ÷ 見込みの比。1 以上）・exceeds（次を送ると上限を超えるか）・
  *     add（かかった分を足す）・save（Drive に書く）
  * @private
  */
-function openCostMeter_(work, estimateYen, startRatio, sinceKey) {
+function openCostMeter_(work, estimateYen, startRatio, keys) {
   var limit = readNovelCostLimit_();
   var day = novelCostDay_();
   var record = readNovelCost_(work.name);
   // 上限と比べる額は、分析と文字起こしで別に持つ（片方が終わって 0 に戻すと、もう片方の積み上げも消えるため）
-  var key = sinceKey || 'since';
+  var key = keys && keys.since || 'since';
+  // 比を記録に残す名前（文字起こし）。あれば、前の実行の比から始める
+  var ratioKey = keys && keys.ratio;
+  if (ratioKey && !startRatio) startRatio = Number(record[ratioKey]) || 1;
   var saved = { total: record.total, since: Number(record[key]) || 0 };
   var model = work.model;
   // この実行の実績と見込み。実績のほうが高ければ、その比で次の 1 回を見積もる
@@ -184,6 +190,7 @@ function openCostMeter_(work, estimateYen, startRatio, sinceKey) {
       var latest = readNovelCost_(work.name);
       latest.total = saved.total;
       latest[key] = ended ? 0 : saved.since;
+      if (ratioKey) latest[ratioKey] = Math.round(ratio() * 1000) / 1000;
       writeNovelCost_(work.name, latest);
     }
   };
@@ -233,5 +240,7 @@ function readNovelCost_(workName) {
   var record = { total: Number(saved.total) || 0, since: Number(saved.since) || 0 };
   // 文字起こしの上限と比べる額（openTranscriptionMeter_）。文字起こしをした作品にだけある
   if (saved.transcribeSince !== undefined) record.transcribeSince = Number(saved.transcribeSince) || 0;
+  // 文字起こしの実績 ÷ 見込みの比。見開きの画像は 2 ページ分かかるので、次の実行の最初の 1 枚から使う
+  if (saved.transcribeRatio !== undefined) record.transcribeRatio = Number(saved.transcribeRatio) || 1;
   return record;
 }

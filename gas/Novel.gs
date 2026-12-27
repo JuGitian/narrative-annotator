@@ -853,14 +853,18 @@ function storeTextResult_(run, result) {
     var before = snapshotTextColumns_(run.rows);
     applyTextResults(run.rows, results);
     separateTextScenes(run.rows, results);
-    writeTextAnnotationColumns_(run.sheet, run.rows, before);
     // 「要再分析」の段落が無ければ、シートを読み直さない（印は本文を直したときだけ付く）
     var staleIds = results.map(function (p) { return p.paragraph_id; }).filter(function (id) {
       return run.rows.some(function (row) {
         return String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1]) === id && isNovelStale(row[PARAGRAPHS_COL.TEXT_EDIT - 1]);
       });
     });
-    if (staleIds.length > 0) clearNovelStaleForIds_(run.sheet, staleIds);
+    // 読んでから書くまでの間に、ビューワーの保存（行の差し込み・印の付け直し）が割り込まないよう、
+    // 保存と同じロックの中で書く
+    withNovelEditLock_(function () {
+      writeTextAnnotationColumns_(run.sheet, run.rows, before);
+      if (staleIds.length > 0) clearNovelStaleForIds_(run.sheet, staleIds);
+    });
   }
   run.characters = run.characters.concat(
     appendCharacters_(run.characters, result.characters || [], run.work.name)
@@ -1046,7 +1050,8 @@ function writeTextAnnotationColumns_(sheet, rows, before) {
   var merged = all.map(function (fresh) {
     var id = String(fresh[PARAGRAPHS_COL.PARAGRAPH_ID - 1]);
     var mine = byId[id];
-    if (!mine) return fresh;
+    // 論理削除した段落（分析の間に、つないで消えた側など）には書かない
+    if (!mine || String(fresh[PARAGRAPHS_COL.DELETED - 1]).toUpperCase() === 'TRUE') return fresh;
     var old = before ? before[id] : null;
     var out = fresh.slice();
     columns.forEach(function (column, index) {
