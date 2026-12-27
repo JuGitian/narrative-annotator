@@ -296,10 +296,14 @@ function ensurePagesFolder_(work) {
  */
 function ensureSourceFolder_(work) {
   var name = resolveWork_(work);
+  // 1 回の実行の中では、確かめたフォルダを覚えておく（控え・費用・記録を書くたびに
+  // works を読み、Drive に問い合わせると遅い）。GAS の大域変数は実行ごとに作り直される
+  if (name && SOURCE_FOLDER_SEEN_[name]) return SOURCE_FOLDER_SEEN_[name];
   var registered = name ? findWork_(name) : null;
   if (registered && registered.sourceFolderId) {
     try {
       DriveApp.getFolderById(registered.sourceFolderId);
+      if (name) SOURCE_FOLDER_SEEN_[name] = registered.sourceFolderId;
       return registered.sourceFolderId;
     } catch (error) {
       // 使えないので作り直す
@@ -311,6 +315,9 @@ function ensureSourceFolder_(work) {
   if (registered) updateWorkFolders_(name, folders);
   return folders.sourceFolderId;
 }
+
+/** ensureSourceFolder_ が、この実行の中で確かめた作品ごとのフォルダ ID。 @private */
+var SOURCE_FOLDER_SEEN_ = {};
 
 /**
  * 作品のフォルダ ID を登録に書き戻す。

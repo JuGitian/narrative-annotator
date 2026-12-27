@@ -5560,6 +5560,37 @@ test('小説の分析: 結果の列は隣り合う所をまとめて書き、備
   assert.ok(sheet.rows.every((row) => String(row[col.SCENE - 1]) !== ''), 'シーンは書けている');
 });
 
+test('小説の分析: 応答のたびに、作品の一覧・別名・段落のシートを読み直しすぎない（読み込みを減らす）', () => {
+  const context = novelContext();
+  const n = 300;
+  const paras = Array.from({ length: n }, (_, i) => ({ paragraph_id: 'r' + i, number: i + 1,
+    text: '本文の段落です。'.repeat(8), kind: i % 3 ? '地の文' : '会話', rubies: [], break_before: false }));
+  context.__ingestFor = () => ({ title: '長い', author: '', colophon: '', paragraph_count: n, chapters: [{ title: '', paragraphs: paras }] });
+  context.__alertAnswers.push('NO');
+  vm.runInContext('ingestNovel()', context);
+  const reads = {};
+  Object.keys(context.__sheets).forEach((name) => {
+    const sheet = context.__sheets[name];
+    const original = sheet.getRange.bind(sheet);
+    sheet.getRange = (row, column, rows, columns) => {
+      const range = original(row, column, rows, columns);
+      const get = range.getValues.bind(range);
+      range.getValues = () => { const key = name.replace(/_[^_]*$/, '') + ((rows || 1) > 1 ? '*' : ''); reads[key] = (reads[key] || 0) + 1; return get(); };
+      return range;
+    };
+  });
+  context.__alertAnswers.length = 0;
+  context.__alertAnswers.push('OK', 'NO', 'NO', 'NO');
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const calls = context.__calls.filter((c) => c.url.endsWith('/annotate-text')).length;
+  assert.ok(calls >= 3, '前提: 何回かに分けて送った ' + calls);
+  assert.ok((reads['works*'] || 0) <= 4, '作品の一覧は実行の初めだけ読む: ' + JSON.stringify(reads));
+  assert.ok((reads['_characters*'] || 0) <= 2, '別名は 1 回の実行で 1 度だけ読む: ' + JSON.stringify(reads));
+  assert.ok((reads['paragraphs*'] || 0) <= calls + 4, '段落のシート全体は、応答あたり 1 度まで: ' + JSON.stringify(reads));
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

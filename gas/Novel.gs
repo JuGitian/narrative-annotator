@@ -592,7 +592,9 @@ function annotateNovelChunks_(run, volumes, vocabulary, meter, sent, outcome) {
  */
 function storeTextResult_(run, result) {
   // 分析者が _characters の「別名」に書いた呼び名は、本名にそろえてから書く
-  result = canonicalizeAnnotateResult_(result, 'paragraphs', readCharacterAliases_(run.work.name));
+  // 別名は 1 回の実行で 1 度だけ読む（応答のたびに読み直さない）
+  if (!run.aliases) run.aliases = readCharacterAliases_(run.work.name);
+  result = canonicalizeAnnotateResult_(result, 'paragraphs', run.aliases);
   var state = paragraphState_(run.rows);
   var results = (result.paragraphs || []).filter(function (entry) {
     var current = state[entry.paragraph_id];
@@ -602,7 +604,13 @@ function storeTextResult_(run, result) {
     applyTextResults(run.rows, results);
     separateTextScenes(run.rows, results);
     writeTextAnnotationColumns_(run.sheet, run.rows);
-    clearNovelStaleForIds_(run.sheet, results.map(function (p) { return p.paragraph_id; }));
+    // 「要再分析」の段落が無ければ、シートを読み直さない（印は本文を直したときだけ付く）
+    var staleIds = results.map(function (p) { return p.paragraph_id; }).filter(function (id) {
+      return run.rows.some(function (row) {
+        return String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1]) === id && isNovelStale(row[PARAGRAPHS_COL.TEXT_EDIT - 1]);
+      });
+    });
+    if (staleIds.length > 0) clearNovelStaleForIds_(run.sheet, staleIds);
   }
   run.characters = run.characters.concat(
     appendCharacters_(run.characters, result.characters || [], run.work.name)
