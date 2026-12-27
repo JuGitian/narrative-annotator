@@ -782,11 +782,9 @@ function writeTextAnnotationColumns_(sheet, rows) {
   var merged = all.map(function (row) {
     return byId[String(row[PARAGRAPHS_COL.PARAGRAPH_ID - 1])] || row;
   });
-  ['SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS', 'SCENE_CHARS',
-   'PARAGRAPH_CHARS', 'SCENE_EMOTION', 'PARAGRAPH_EMOTION', 'VIEWPOINT', 'FLASHBACK',
-   'SPEAKER', 'SCENE'].forEach(function (key) {
-    writeColumn_(sheet, merged, PARAGRAPHS_COL[key]);
-  });
+  writeColumns_(sheet, merged, ['SUBJECT', 'MID_CAT', 'SUB_CAT', 'OBJECT', 'SYNOPSIS', 'SCENE_CHARS',
+    'PARAGRAPH_CHARS', 'SCENE_EMOTION', 'PARAGRAPH_EMOTION', 'VIEWPOINT', 'FLASHBACK',
+    'SPEAKER', 'SCENE'].map(function (key) { return PARAGRAPHS_COL[key]; }));
 }
 
 /**

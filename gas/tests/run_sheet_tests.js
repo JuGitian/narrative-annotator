@@ -5527,6 +5527,39 @@ test('初めて使う人の目で: 小説の費用の見込みの画面に、か
   assert.ok(context.__alerts.some((a) => /費用の見込み/.test(a) && /時間の見込み 約 \d+ 秒/.test(a)));
 });
 
+test('小説の分析: 結果の列は隣り合う所をまとめて書き、備考の列には書かない（書き込みの回数を減らす）', () => {
+  const context = novelContext();
+  const n = 300;
+  const paras = Array.from({ length: n }, (_, i) => ({ paragraph_id: 'w' + i, number: i + 1,
+    text: '本文の段落です。'.repeat(8), kind: i % 3 ? '地の文' : '会話', rubies: [], break_before: false }));
+  context.__ingestFor = () => ({ title: '長い', author: '', colophon: '', paragraph_count: n, chapters: [{ title: '', paragraphs: paras }] });
+  context.__alertAnswers.push('NO');
+  vm.runInContext('ingestNovel()', context);
+  const name = Object.keys(context.__sheets).find((key) => key.startsWith('paragraphs_'));
+  const sheet = context.__sheets[name];
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  sheet.rows.forEach((row, index) => { row[col.NOTE - 1] = '分析者のメモ ' + index; });
+  const writes = [];
+  const original = sheet.getRange.bind(sheet);
+  sheet.getRange = (row, column, rows, columns) => {
+    const range = original(row, column, rows, columns);
+    const set = range.setValues.bind(range);
+    range.setValues = (values) => { writes.push({ column, columns: columns || 1 }); return set(values); };
+    return range;
+  };
+  context.__alertAnswers.length = 0;
+  context.__alertAnswers.push('OK', 'NO', 'NO', 'NO');
+
+  vm.runInContext('runTextAnnotation()', context);
+
+  const calls = context.__calls.filter((c) => c.url.endsWith('/annotate-text')).length;
+  assert.ok(calls >= 3, '前提: 何回かに分けて送った ' + calls);
+  assert.ok(writes.length <= calls * 6, '1 回の応答あたりの書き込みは 6 回まで: ' + writes.length + ' / ' + calls);
+  assert.ok(writes.every((w) => col.NOTE < w.column || w.column + w.columns - 1 < col.NOTE), '備考の列を含む範囲に書かない');
+  assert.ok(sheet.rows.every((row, index) => row[col.NOTE - 1] === '分析者のメモ ' + index), '備考は元のまま');
+  assert.ok(sheet.rows.every((row) => String(row[col.SCENE - 1]) !== ''), 'シーンは書けている');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

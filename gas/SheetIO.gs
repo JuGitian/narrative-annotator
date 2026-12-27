@@ -822,6 +822,21 @@ function writeColumn_(sheet, data, column) {
 }
 
 /**
+ * 複数の列を、隣り合う所をまとめて書く（columnRuns）。書かない列の値には触れない。
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet シート
+ * @param {Array<Array<*>>} data 2 行目からの全行
+ * @param {Array<number>} columns 書く列の番号（1 始まり）
+ * @private
+ */
+function writeColumns_(sheet, data, columns) {
+  if (data.length === 0) return;
+  columnRuns(columns).forEach(function (run) {
+    var values = data.map(function (row) { return row.slice(run.start - 1, run.start - 1 + run.count); });
+    sheet.getRange(2, run.start, values.length, run.count).setValues(values);
+  });
+}
+
+/**
  * ビューワー用: ページ画像を data URI で返す。
  *
  * 画像未設定（デモデータ等）や取得失敗時は null（ビューワーは

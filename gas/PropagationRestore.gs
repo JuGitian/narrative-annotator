@@ -156,6 +156,6 @@ function writeRestore_(sheet, writes) {
       count += 1;
     });
   });
-  Object.keys(touched).forEach(function (column) { writeColumn_(sheet, data, Number(column)); });
+  writeColumns_(sheet, data, Object.keys(touched).map(Number));
   return count;
 }

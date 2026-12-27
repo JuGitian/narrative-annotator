@@ -512,12 +512,10 @@ function writeAnnotations(rows, work) {
     updated += 1;
   });
 
-  [PANELS_COL.SCENE, PANELS_COL.SUBJECT, PANELS_COL.MID_CAT,
-   PANELS_COL.SUB_CAT, PANELS_COL.OBJECT, PANELS_COL.SYNOPSIS,
-   PANELS_COL.SCENE_CHARS, PANELS_COL.PANEL_CHARS,
-   PANELS_COL.SCENE_EMOTION, PANELS_COL.PANEL_EMOTION].forEach(function (column) {
-    writeColumn_(sheet, data, column);
-  });
+  writeColumns_(sheet, data, [PANELS_COL.SCENE, PANELS_COL.SUBJECT, PANELS_COL.MID_CAT,
+    PANELS_COL.SUB_CAT, PANELS_COL.OBJECT, PANELS_COL.SYNOPSIS,
+    PANELS_COL.SCENE_CHARS, PANELS_COL.PANEL_CHARS,
+    PANELS_COL.SCENE_EMOTION, PANELS_COL.PANEL_EMOTION]);
   clearViewerCache();
   return { updated: updated };
 }

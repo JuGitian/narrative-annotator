@@ -100,3 +100,26 @@ function bboxDiffers_(a, b) {
   }
   return false;
 }
+
+/**
+ * 書く列の番号を、隣り合う所ごとの範囲にまとめる。
+ *
+ * 1 列ずつ setValues すると、列の数だけシートへの書き込みが起きて遅い。隣り合う列は
+ * 1 つの範囲で書けば回数が減る。間の列（備考など、ツールが書かない列）は含めないので、
+ * 分析者がその列に書いた値を上書きしない。
+ * @param {Array<number>} columns 列の番号（1 始まり。順不同・重なりは可）
+ * @return {Array<{start: number, count: number}>} 左から順の範囲
+ */
+function columnRuns(columns) {
+  var sorted = columns.slice().sort(function (a, b) { return a - b; });
+  var runs = [];
+  sorted.forEach(function (column) {
+    var last = runs[runs.length - 1];
+    if (last && column <= last.start + last.count) {
+      last.count = Math.max(last.count, column - last.start + 1);
+      return;
+    }
+    runs.push({ start: column, count: 1 });
+  });
+  return runs;
+}

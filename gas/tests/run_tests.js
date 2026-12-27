@@ -3129,6 +3129,15 @@ test('画像のページの抜け: 名前の番号の飛びを返す（番号の
   assert.deepStrictEqual(gaps(['v2_p001.png', 'v2_p003.png']), [2]);
 });
 
+test('列のまとめ書き: 隣り合う列を 1 つの範囲にまとめ、間の列（備考など）は含めない', () => {
+  const norm = (value) => JSON.parse(JSON.stringify(value));
+  // 小説の分析で書く列: シーン 3・話者 6・主語〜目的語 8〜11・あらすじ〜回想 13〜19（備考 12 は書かない）
+  assert.deepStrictEqual(norm(context.columnRuns([8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 6, 3])),
+    [{ start: 3, count: 1 }, { start: 6, count: 1 }, { start: 8, count: 4 }, { start: 13, count: 7 }]);
+  assert.deepStrictEqual(norm(context.columnRuns([5, 5, 4])), [{ start: 4, count: 2 }], '重なりは 1 つにする');
+  assert.deepStrictEqual(norm(context.columnRuns([])), []);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

@@ -166,6 +166,6 @@ function saveNovelViewerChanges(workName, changes) {
     });
     updated += 1;
   });
-  Object.keys(touched).forEach(function (key) { writeColumn_(sheet, data, PARAGRAPHS_COL[key]); });
+  writeColumns_(sheet, data, Object.keys(touched).map(function (key) { return PARAGRAPHS_COL[key]; }));
   return { updated: updated };
 }
