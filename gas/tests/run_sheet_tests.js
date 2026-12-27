@@ -5671,6 +5671,37 @@ test('小説の分析の再開: 費用の上限で止まったら、予約しな
   assert.strictEqual(novelResumes(context).length, 0, lastAlert(context));
 });
 
+test('小説の分析の再開: 自動の続きの途中で費用の上限に達したら、次の予約をしない', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(novelResumes(context).length, 1, '前提: 時間切れで予約がある');
+  // 上限の判定を「次で超える」にする（見込みどおりなら始められ、途中で実績が増えた場面）
+  vm.runInContext(`__open = openCostMeter_; openCostMeter_ = function () {
+    var meter = __open.apply(null, arguments); meter.exceeds = function () { return true; }; return meter; };`, context);
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+  const calls = context.__calls.length;
+
+  vm.runInContext('resumeTextAnnotation()', context);
+
+  assert.strictEqual(context.__calls.length, calls, '上限なので送らない');
+  assert.strictEqual(novelResumes(context).length, 0, '予約を残さない');
+  assert.strictEqual(vm.runInContext('hasNovelResume_()', context), false);
+});
+
+test('小説の分析の再開: 自動の続きで API が失敗したら、予約を残さず、失敗をトリガーに返す', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+  context.UrlFetchApp.fetch = () => ({ getResponseCode: () => 503, getContentText: () => '{"detail":"down"}' });
+
+  assert.throws(() => vm.runInContext('resumeTextAnnotation()', context));
+
+  assert.strictEqual(novelResumes(context).length, 0, '失敗で送り続けない');
+  assert.strictEqual(vm.runInContext('currentNovelRun_()', context), null, '実行中の印も残さない');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
