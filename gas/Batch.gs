@@ -811,7 +811,8 @@ function showDetectionStatus() {
 
   var triggerCount = ScriptApp.getProjectTriggers().filter(function (trigger) {
     var name = trigger.getHandlerFunction();
-    return name === RESUME_TRIGGER_FUNCTION || name === ANNOTATE_RESUME_FUNCTION || name === NOVEL_RESUME_FUNCTION;
+    return name === RESUME_TRIGGER_FUNCTION || name === ANNOTATE_RESUME_FUNCTION ||
+      name === NOVEL_RESUME_FUNCTION || name === NOVEL_INGEST_RESUME_FUNCTION;
   }).length;
   lines.push(triggerCount > 0
     ? '自動再開が予約されています（PC を閉じていても進みます）'
@@ -839,7 +840,7 @@ function cancelAllProcesses() {
   var answer = ui.alert(
     '実行中の処理を中止',
     [detect ? 'コマ検出' : '', annotate ? 'AI分析' : '',
-      novel ? '小説の' + novel.label : (novelResume ? '小説の分析（自動の続き）' : '')]
+      novel ? '小説の' + novel.label : (novelResume ? '小説の自動の続き' : '')]
       .filter(Boolean).join(' と ') +
     ' を中止します。\n取り込み済みの結果は残ります。\n\n続けますか？',
     ui.ButtonSet.OK_CANCEL
@@ -848,7 +849,7 @@ function cancelAllProcesses() {
 
   clearDetectProgress();
   clearAnnotateProgress();
-  clearNovelResume_();
+  clearAllNovelResumes_();
   if (novel) requestNovelCancel_();
   ui.alert('中止しました', '取り込み済みの結果はそのまま残っています。' +
     (novel ? '\n小説の' + novel.label + 'は、送信中の 1 回が終わったところで止まります。' : ''), ui.ButtonSet.OK);

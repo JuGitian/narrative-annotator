@@ -5702,6 +5702,85 @@ test('小説の分析の再開: 自動の続きで API が失敗したら、予�
   assert.strictEqual(vm.runInContext('currentNovelRun_()', context), null, '実行中の印も残さない');
 });
 
+// ---- 小説の取り込みの自動の再開（12/27） ----
+
+const ingestResumes = (context) => context.__triggers.filter((t) => t.getHandlerFunction() === 'resumeNovelIngest');
+
+function resumeImagesContext(count) {
+  const context = novelContext({ files: range(1, count).map((n) => ({ id: 'img-' + n, name: 'p' + String(n).padStart(3, '0') + '.png', content: '' })) });
+  context.__ingestFor = (payload) => ({
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1, method: 'transcription',
+    chapters: [{ title: '', paragraphs: [{ paragraph_id: 'i-' + payload.drive_file_id, number: 1,
+      text: payload.filename + 'の本文。', kind: '地の文', rubies: [], break_before: false }] }]
+  });
+  return context;
+}
+
+const ingestedImages = (context) => context.__calls.filter((c) => c.url.endsWith('/novel/ingest')).map((c) => c.payload.drive_file_id);
+
+test('小説の取り込みの再開: 画像の取り込みが時間切れで止まったら、続きを自動で進める予約をし、画面にそう出す', () => {
+  const context = resumeImagesContext(30);
+  useFakeClock(context, 25);
+  context.__alertAnswers.push('OK');
+
+  vm.runInContext('ingestNovel()', context);
+
+  assert.match(lastAlert(context), /時間切れで一時停止/);
+  assert.match(lastAlert(context), /自動で/);
+  assert.strictEqual(ingestResumes(context).length, 1);
+  assert.ok(ingestedImages(context).length < 30, '前提: 途中で止まった');
+});
+
+test('小説の取り込みの再開: 予約から、画面を出さずに残りを取り込み、終わったら予約を残さない', () => {
+  const context = resumeImagesContext(30);
+  useFakeClock(context, 25);
+  context.__alertAnswers.push('OK');
+  vm.runInContext('ingestNovel()', context);
+  const alerts = context.__alerts.length;
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+
+  for (let i = 0; i < 20 && ingestResumes(context).length > 0; i++) vm.runInContext('resumeNovelIngest()', context);
+
+  assert.strictEqual(ingestResumes(context).length, 0, '終わったら予約は無い');
+  assert.strictEqual(context.__alerts.length, alerts, '画面は出さない');
+  const sent = ingestedImages(context);
+  assert.deepStrictEqual(sent, range(1, 30).map((n) => 'img-' + n), '1 枚ずつ、重なりも抜けも無い');
+  assert.strictEqual(context.__novelSheet().rows.length, 30, '段落の行ができた');
+  assert.ok(!context.__calls.some((c) => c.url.endsWith('/annotate-text')), '分析は自動では始めない（費用の確認が要る）');
+  assert.strictEqual(vm.runInContext("PropertiesService.getDocumentProperties().getProperty(NOVEL_INGEST_PROGRESS_KEY)", context), null);
+});
+
+test('小説の取り込みの再開: 「実行中の処理を中止」で、予約も消す', () => {
+  const context = resumeImagesContext(30);
+  useFakeClock(context, 25);
+  context.__alertAnswers.push('OK');
+  vm.runInContext('ingestNovel()', context);
+  context.__alertAnswers.push('OK');
+
+  vm.runInContext('cancelAllProcesses()', context);
+
+  assert.strictEqual(ingestResumes(context).length, 0);
+  const calls = context.__calls.length;
+  vm.runInContext('resumeNovelIngest()', context);
+  assert.strictEqual(context.__calls.length, calls, '消した後に予約が動いても送らない');
+});
+
+test('小説の取り込みの再開: 自動の続きの途中で費用の上限に達したら、次の予約をしない', () => {
+  const context = resumeImagesContext(30);
+  useFakeClock(context, 25);
+  context.__alertAnswers.push('OK');
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext(`__openT = openTranscriptionMeter_; openTranscriptionMeter_ = function () {
+    var meter = __openT.apply(null, arguments); meter.exceeds = function () { return true; }; return meter; };`, context);
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+  const calls = context.__calls.length;
+
+  vm.runInContext('resumeNovelIngest()', context);
+
+  assert.strictEqual(context.__calls.length, calls, '上限なので送らない');
+  assert.strictEqual(ingestResumes(context).length, 0, '予約を残さない');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
