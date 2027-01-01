@@ -46,13 +46,25 @@ function resetAllData() {
   var answer = ui.alert('データを全消去', message, ui.ButtonSet.OK_CANCEL);
   if (answer !== ui.Button.OK) return;
 
+  // 実行中の処理は、消した後に行を足したり値を書いたりする。画面の間に始まっていることもあるので、OK の後に確かめる
+  var running = currentNovelRun_();
+  if (running) {
+    ui.alert('処理の実行中なので、消しません',
+      novelRunName_(running) + 'が実行中です。「実行中の処理を中止」で止めてから、もう一度選んでください。',
+      ui.ButtonSet.OK);
+    return;
+  }
+  // 自動の再開を待っている処理は、行を消す前に止める
+  clearDetectProgress();
+  clearAnnotateProgress();
+  removeResumeTriggers_();
+  removeAnnotateTriggers_();
+
   // 古い話構成が残ると次の検出で誤った話タイトルが割り当たるため一緒に消す
   ['panels', 'pages', 'chapters'].forEach(function (kind) {
     eachWorkSheet_(kind, function (sheet) { deleteDataRows_(sheet); });
   });
   clearViewerCache();
-  clearDetectProgress();
-  clearAnnotateProgress();
 
   ui.alert(
     '消去しました',

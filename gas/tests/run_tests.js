@@ -3138,6 +3138,17 @@ test('列のまとめ書き: 隣り合う列を 1 つの範囲にまとめ、間
   assert.deepStrictEqual(norm(context.columnRuns([])), []);
 });
 
+test('AI と人の比較: シーンの区切りは読む順で数え、シートの並び（描き足したコマは末尾）によらない', () => {
+  const records = [cmpRec('a', 1), cmpRec('b', 2), cmpRec('c', 2)];
+  const a = cmpRow('a', 1, { 'ページ': 4, 'コマ': 1 });
+  const b = cmpRow('b', 1, { 'ページ': 4, 'コマ': 2 });  // 描き足したコマ（シートの末尾にある）
+  const c = cmpRow('c', 2, { 'ページ': 5, 'コマ': 1 });
+  const sorted = cmpRun(records, [a, b, c]).boundary;
+  const sheetOrder = cmpRun(records, [a, c, b]).boundary;
+  assert.deepStrictEqual(sheetOrder, sorted);
+  assert.deepStrictEqual(sorted, { precision: 0, recall: 0, f1: 0 });
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

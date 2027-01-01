@@ -548,6 +548,11 @@ function stepStructure_(progress) {
  */
 function completeStructurePhase_(progress, checkedChapters) {
   var chapters = checkedChapters;
+  // 読み取り（約 20 分。自動の再開をまたぐ）の途中に分析者が確認済にしていれば、その話構成を使う
+  // （読み直した結果で書き直すと、手直しと確認済が消える）
+  if (!chapters && hasCheckedChapters_(progress.work, progress.volume)) {
+    chapters = readChapters(progress.work, progress.volume);
+  }
   if (!chapters) {
     var pageInfos = readPageStructure_(progress.work, progress.volume);
     chapters = crossCheckWithToc(buildChapters(pageInfos), progress.tocTitles);

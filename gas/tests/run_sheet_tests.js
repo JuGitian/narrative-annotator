@@ -6440,6 +6440,55 @@ test('頒布用に初期化: works から登録の外れた作品の、配らな
   });
 });
 
+test('データを全消去: 処理の実行中は消さずに案内する', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const before = walk.sheetRows().length;
+  walk.run("beginNovelRun_('漫画の分析')");
+  walk.context.__alertAnswers.push('OK');
+
+  walk.run('resetAllData()');
+
+  assert.strictEqual(walk.sheetRows().length, before, '行を消していない');
+  assert.match(lastAlert(walk.context), /実行中/);
+});
+
+test('データを全消去: 自動の再開を待っている処理は、行を消す前に止める（消した後に行を足さない）', () => {
+  const walk = mangaTimedOutWalk();
+  walk.context.__alertAnswers.push('OK');
+
+  walk.run('resetAllData()');
+
+  assert.strictEqual(walk.triggers.length, 0, '自動の再開の予約が残った');
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null);
+  assert.ok(walk.rows().length === 0, 'コマの行が残った');
+});
+
+test('構造の読み取り: 読み取りの途中に分析者が確認済にした話構成は、完了のときに上書きしない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const C = walk.run('CHAPTERS_COL');
+  const chapterRows = () => walk.context.__sheets['chapters_' + WALK].rows
+    .filter((row) => String(row[C.VOLUME - 1]) === '1巻');
+  assert.ok(chapterRows().length > 0, '前提: 話構成がある');
+  let touched = false;
+  walk.before = (endpoint) => {
+    if (endpoint === '/extract-structure' && !touched) {
+      touched = true;
+      // 読み取りの途中で、分析者が 1 話目の題を直して確認済にした
+      chapterRows()[0][C.TITLE - 1] = '人が直した題';
+      chapterRows().forEach((row) => { row[C.CHECKED - 1] = true; });
+    }
+    return null;
+  };
+
+  walk.detect('1巻,' + PDF_1);  // 置き換えなし（置き換えは、確認済でない話構成を先に消す）
+
+  assert.ok(touched, '前提: 構造を読み直した');
+  assert.strictEqual(chapterRows()[0][C.TITLE - 1], '人が直した題');
+  assert.ok(chapterRows().every((row) => row[C.CHECKED - 1] === true), '確認済が外れた');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

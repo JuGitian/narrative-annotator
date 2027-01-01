@@ -80,7 +80,11 @@ function aiCompareUnits(kind, headers, rows) {
       id: id, volume: cell('巻数'), title: cell('タイトル'), scene: cell('シーン'),
       position: kind === 'panels'
         ? 'p.' + cell('ページ') + ' コマ' + cell('コマ')
-        : '段落 ' + cell('段落')
+        : '段落 ' + cell('段落'),
+      // 読む順（シーンの区切りを数える順）。描き足したコマはシートの末尾にあるので、シートの並びは使えない
+      readingOrder: kind === 'panels'
+        ? [cell('巻数'), cell('ページ'), cell('order') === '' ? cell('コマ') : cell('order')]
+        : [cell('巻数'), cell('タイトル'), cell('段落')]
     };
     spec.fields.forEach(function (item) { unit[item.field] = cell(item.header); });
     units.push(unit);
@@ -186,6 +190,7 @@ function aiCompareHeader(kind, field) {
  */
 function aiCompareBoundary_(pairs) {
   if (pairs.length === 0) return { precision: 0, recall: 0, f1: 0 };
+  pairs = aiCompareInReadingOrder_(pairs);
   // 直前の行と同じ話（章）で、シーンが変わった行を区切りとする。話の先頭は数えない
   var starts = function (side) {
     return pairs.map(function (pair, i) {
@@ -208,6 +213,27 @@ function aiCompareBoundary_(pairs) {
     // 2PR/(P+R) を件数だけで書いた形（丸めた値から計算しない）
     f1: aiCompareRate_(2 * hit, aiCount + humanCount)
   };
+}
+
+/**
+ * 組を読む順に並べる（同じ順なら元の並びのまま）。数の値は数として、ほかは文字として比べる。
+ * @private
+ */
+function aiCompareInReadingOrder_(pairs) {
+  var compare = function (a, b) {
+    var x = a.human.readingOrder || [];
+    var y = b.human.readingOrder || [];
+    for (var i = 0; i < Math.max(x.length, y.length); i++) {
+      var p = x[i] === undefined ? '' : x[i];
+      var q = y[i] === undefined ? '' : y[i];
+      var bothNumbers = p !== '' && q !== '' && !isNaN(Number(p)) && !isNaN(Number(q));
+      var order = bothNumbers ? Number(p) - Number(q) : String(p).localeCompare(String(q));
+      if (order !== 0) return order;
+    }
+    return a.index - b.index;
+  };
+  return pairs.map(function (pair, index) { return { ai: pair.ai, human: pair.human, index: index }; })
+    .sort(compare);
 }
 
 /** 値を比べる形の文字にする。集合は重なりを除いて並べ替える。 @private */
