@@ -2001,6 +2001,106 @@ test('小説の分析: 印を付けた後、始める前に失敗しても、実
   assert.strictEqual(vm.runInContext('currentNovelRun_()', context), null);
 });
 
+test('費用の記録: Drive に書けなくても、使った額を失わず、次の実行の上限の判定に入れる（JUL-659 の B12）', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext(`(function () {
+    var write = writeNovelJsonFile_;
+    writeNovelJsonFile_ = function (folder, name, doc) {
+      if (name === NOVEL_COST_NAME) throw new Error('書けません');
+      return write(folder, name, doc);
+    };
+  })();`, context);
+  vm.runInContext('runTextAnnotation()', context);
+  const record = vm.runInContext(`readNovelCost_(${JSON.stringify(NOVEL)})`, context);
+  assert.ok(record.total > 0, '使った額が残る: ' + JSON.stringify(record));
+});
+
+/** 費用の記録の Drive への書き込みを、fail() が真の間だけ失敗させる。 */
+function failCostWrites(context) {
+  vm.runInContext(`var __failCost = false; (function () {
+    var write = writeNovelJsonFile_;
+    writeNovelJsonFile_ = function (folder, name, doc) {
+      if (name === NOVEL_COST_NAME && __failCost) throw new Error('書けません');
+      return write(folder, name, doc);
+    };
+  })();`, context);
+}
+
+test('費用の記録: 保存の直前の読み直しに失敗しても、使った額を記録し、次の実行の上限の判定に入れる', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const work = JSON.stringify({ name: NOVEL, model: '' });
+  vm.runInContext(`var __meter = openCostMeter_(${work}, function () { return 60; }, 1);
+    __meter.add({}, null);
+    var __read = readNovelCost_; readNovelCost_ = function () { throw new Error('読めません'); };
+    try { __meter.save(false); } catch (e) {}
+    readNovelCost_ = __read;`, context);
+  assert.strictEqual(vm.runInContext(`readNovelCost_(${JSON.stringify(NOVEL)}).since`, context), 60);
+});
+
+test('費用の記録: 終わりの 0 に戻す書き込みが Drive に書けなくても、上限と比べる額は 0 に戻る（合計は減らさない）', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  failCostWrites(context);
+  const name = JSON.stringify(NOVEL);
+  vm.runInContext(`writeNovelCost_(${name}, { total: 80, since: 80, transcribeSince: 50 });
+    __failCost = true;
+    writeNovelCost_(${name}, { total: 80, since: 0, transcribeSince: 0 });`, context);
+  const record = vm.runInContext(`readNovelCost_(${name})`, context);
+  assert.strictEqual(record.since, 0);
+  assert.strictEqual(record.transcribeSince, 0);
+  assert.strictEqual(record.total, 80);
+  const work = JSON.stringify({ name: NOVEL, model: '' });
+  assert.strictEqual(vm.runInContext(`openCostMeter_(${work}, function () { return 30; }, 1).exceeds({})`, context), false,
+    '次の 30 円は上限の内');
+});
+
+test('費用の記録: Drive に書けた後に古い控えを消せなくても、新しいほうの記録を使う', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  failCostWrites(context);
+  const name = JSON.stringify(NOVEL);
+  vm.runInContext(`__failCost = true;
+    writeNovelCost_(${name}, { total: 80, since: 0 });
+    __failCost = false;
+    var __props = PropertiesService.getDocumentProperties(), __del = __props.deleteProperty;
+    __props.deleteProperty = function (key) { if (/^NOVEL_COST_FALLBACK/.test(key)) throw new Error('消せません'); return __del.call(__props, key); };
+    try { writeNovelCost_(${name}, { total: 140, since: 60 }); } catch (e) {}
+    __props.deleteProperty = __del;`, context);
+  const record = vm.runInContext(`readNovelCost_(${name})`, context);
+  assert.strictEqual(record.since, 60);
+  assert.strictEqual(record.total, 140);
+});
+
+test('費用の記録: Drive と控えの書いた時刻が同じなら、上限と比べる額は大きいほうを使う（安全側）', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  const name = JSON.stringify(NOVEL);
+  vm.runInContext(`writeNovelCost_(${name}, { total: 80, since: 0 })`, context);
+  const drive = Object.values(context.__files).find((f) => f.name === '分析の費用.json');
+  const at = JSON.parse(drive.content).savedAt;
+  vm.runInContext(`PropertiesService.getDocumentProperties().setProperty(novelCostFallbackKey_(${name}),
+    JSON.stringify({ total: 140, since: 60, transcribeSince: 20, savedAt: ${at} }))`, context);
+  const record = vm.runInContext(`readNovelCost_(${name})`, context);
+  assert.strictEqual(record.since, 60);
+  assert.strictEqual(record.transcribeSince, 20);
+  assert.strictEqual(record.total, 140);
+});
+
+test('費用の記録: Drive に書けずに止まっても、次の実行は控えの額で上限を判定する', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  failCostWrites(context);
+  const work = JSON.stringify({ name: NOVEL, model: '' });
+  const limit = vm.runInContext('readNovelCostLimit_()', context);
+  vm.runInContext(`__failCost = true;
+    var __m = openCostMeter_(${work}, function () { return ${limit} * 0.6; }, 1);
+    __m.add({}, null); __m.save(false);`, context);
+  assert.strictEqual(vm.runInContext(`openCostMeter_(${work}, function () { return ${limit} * 0.6; }, 1).exceeds({})`, context), true,
+    '控えの額を足すと上限を超える');
+});
+
 test('小説の分析: 章ごとに送り、シーン・分類・感情・話者が段落の行に入る', () => {
   const context = novelContext();
   vm.runInContext('ingestNovel()', context);
@@ -4974,7 +5074,9 @@ function mangaCostWalk(limit, yen) {
   return walk;
 }
 
-const mangaLedger = (walk) => JSON.parse(walk.context.__driveFiles['分析の費用.json']);
+/** 費用の記録のファイルの額（書いた時刻 savedAt は、読むときに新しいほうを選ぶためのもので、額ではないので除く）。 */
+const withoutSavedAt = (record) => { const copy = Object.assign({}, record); delete copy.savedAt; return copy; };
+const mangaLedger = (walk) => withoutSavedAt(JSON.parse(walk.context.__driveFiles['分析の費用.json']));
 
 /** works の「モデル」列を書き換える。 */
 function setWalkModel(walk, model) {
@@ -5137,7 +5239,7 @@ function downloadedRows(sheet) {
 
 /** 作品の費用の記録。 */
 const costLedger = (context) =>
-  JSON.parse(Object.values(context.__files).find((f) => f.name === '分析の費用.json').content);
+  withoutSavedAt(JSON.parse(Object.values(context.__files).find((f) => f.name === '分析の費用.json').content));
 
 /** 重なりが無いことを確かめる。 */
 function assertUnique(values, what) {

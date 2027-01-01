@@ -191,7 +191,15 @@ function openCostMeter_(work, estimateYen, startRatio, keys) {
     /** ended は、分析が終わったか上限で止まったとき（次は 0 円から数える）。 */
     save: function (ended) {
       if (actual === 0 && !ended) return;
-      var latest = readNovelCost_(work.name);
+      // 読み直せなくても、始めの記録と手元の積み上げから書く（使った額を失わない）
+      var latest;
+      try {
+        latest = readNovelCost_(work.name);
+      } catch (error) {
+        console.warn('費用の記録を読み直せませんでした（始めの記録から書きます）: ' + error.message);
+        latest = {};
+        Object.keys(record).forEach(function (name) { latest[name] = record[name]; });
+      }
       latest.total = saved.total;
       latest[key] = ended ? 0 : saved.since;
       if (ratioKey) latest[ratioKey] = Math.round(ratio() * 1000) / 1000;
@@ -227,20 +235,65 @@ function resetCostSince_(workName) {
   if (saved.since > 0) writeNovelCost_(workName, { total: saved.total, since: 0 });
 }
 
-/** 費用の記録を書く。書けなくても分析は止めない。 @private */
+/** この実行で最後に費用の記録を書いた時刻（writeNovelCost_）。 @private */
+var novelCostLastSavedAt_ = 0;
+
+/** Drive に書けなかった費用の記録の控え（文書のプロパティ）の名前。 @private */
+function novelCostFallbackKey_(workName) {
+  return 'NOVEL_COST_FALLBACK:' + workName;
+}
+
+/**
+ * 費用の記録を書く。
+ *
+ * Drive に書けなければ、文書のプロパティに控えを置く（読むときは、大きいほうを使う）。警告だけで進むと、
+ * 次の実行が使った額を少なく数え、上限を超えて送る。控えも書けなければ、投げて止める。
+ * Drive に書けたら、控えは消す。
+ * @private
+ */
 function writeNovelCost_(workName, record) {
+  var props = PropertiesService.getDocumentProperties();
+  // 書いた時刻を持たせる。控えを消せずに残っても、読むときに新しいほうを選べる。
+  // 同じ実行の中で同じミリ秒に 2 度書いても並ばないよう、前に書いた時刻より必ず大きくする
+  novelCostLastSavedAt_ = Math.max(Date.now(), novelCostLastSavedAt_ + 1);
+  record = Object.assign({}, record, { savedAt: novelCostLastSavedAt_ });
   try {
     writeNovelJsonFile_(DriveApp.getFolderById(ensureSourceFolder_(workName)), NOVEL_COST_NAME, record);
   } catch (error) {
-    console.warn('分析の費用を記録できませんでした: ' + error.message);
+    console.warn('分析の費用を Drive に記録できませんでした（控えを文書のプロパティに置きます）: ' + error.message);
+    props.setProperty(novelCostFallbackKey_(workName), JSON.stringify(record));
+    return;
   }
+  props.deleteProperty(novelCostFallbackKey_(workName));
 }
 
 /** その作品の費用の記録を読む。無ければ 0。 @private */
 function readNovelCost_(workName) {
   var files = DriveApp.getFolderById(ensureSourceFolder_(workName)).getFilesByName(NOVEL_COST_NAME);
-  if (!files.hasNext()) return { total: 0, since: 0 };
-  var saved = JSON.parse(files.next().getBlob().getDataAsString());
+  var drive = files.hasNext() ? JSON.parse(files.next().getBlob().getDataAsString()) : { total: 0, since: 0 };
+  // Drive に書けなかった控えがあれば、書いた時刻（savedAt）の新しいほうを使う（控えを消せずに残ることがある）。
+  // 上限と比べる額（0 に戻すことがある）は新しいほうの値、合計だけは大きいほうを使う（少なく数えない）
+  var fallback = PropertiesService.getDocumentProperties().getProperty(novelCostFallbackKey_(workName));
+  if (!fallback) return novelCostRecord_(drive);
+  var other = JSON.parse(fallback);
+  var otherAt = Number(other.savedAt) || 0;
+  var driveAt = Number(drive.savedAt) || 0;
+  var a = novelCostRecord_(drive);
+  var b = novelCostRecord_(other);
+  var record = otherAt > driveAt ? b : a;
+  if (otherAt === driveAt) {
+    // どちらが新しいか分からなければ、上限と比べる額も大きいほうを使う（安全側。多く数えて止まるほうにする）
+    ['since', 'transcribeSince'].forEach(function (key) {
+      if (a[key] === undefined && b[key] === undefined) return;
+      record[key] = Math.max(a[key] || 0, b[key] || 0);
+    });
+  }
+  record.total = Math.max(a.total, b.total);
+  return record;
+}
+
+/** 保存した費用の記録を、数の形にそろえる（書いた時刻は含めない。書くたびに付け直す）。 @private */
+function novelCostRecord_(saved) {
   var record = { total: Number(saved.total) || 0, since: Number(saved.since) || 0 };
   // 文字起こしの上限と比べる額（openTranscriptionMeter_）。文字起こしをした作品にだけある
   if (saved.transcribeSince !== undefined) record.transcribeSince = Number(saved.transcribeSince) || 0;
