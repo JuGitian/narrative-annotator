@@ -164,9 +164,22 @@ function revertManualBboxes() {
   var editedCount = 0;
   var manualCount = 0;
   var deletedCount = 0;
+  // 確認の画面を出した時点の人手追加のコマ。画面の間に足されたコマには触れない
+  var manualIds = {};
+  // 確認の時点の自動検出のコマの枠と論理削除。画面の間に変わっていたら、戻さずに止める
+  var autoSnapshot = {};
   data.forEach(function (row) {
+    var manual = String(row[PANELS_COL.BBOX_AI - 1] || '') === '';
+    if (manual) {
+      // 論理削除した人手のコマは、枠も印も残すので数えない
+      if (row[PANELS_COL.DELETED - 1] !== true) {
+        manualCount += 1;
+        manualIds[String(row[PANELS_COL.PANEL_ID - 1])] = true;
+      }
+      return;
+    }
+    autoSnapshot[String(row[PANELS_COL.PANEL_ID - 1])] = autoRevertKey_(row);
     if (String(row[PANELS_COL.BBOX_FINAL - 1] || '') !== '') editedCount += 1;
-    if (String(row[PANELS_COL.BBOX_AI - 1] || '') === '') manualCount += 1;
     if (row[PANELS_COL.DELETED - 1] === true) deletedCount += 1;
   });
 
@@ -181,22 +194,28 @@ function revertManualBboxes() {
     'カテゴリ・備考）は残ります。\n\n' +
     '・bbox の人手修正を破棄: ' + editedCount + ' 行\n' +
     '・論理削除を取り消し: ' + deletedCount + ' 行\n' +
-    '・人手追加のコマを削除: ' + manualCount + ' 行\n\n' +
+    '・人手追加のコマを論理削除: ' + manualCount + ' 行\n\n' +
     '続けますか？',
     ui.ButtonSet.OK_CANCEL
   );
   if (answer !== ui.Button.OK) return;
 
-  // 画面の間に行が変わっていることがあるので、ロックの中で読み直した位置で消す（別のコマの行を消さない）
+  // 画面の間に行が変わっていることがあるので、ロックの中で読み直し、panel_id で見分ける
   var removedRows = withNovelEditLock_(function () {
-    return revertManualBboxRows_(sheet);
+    return revertManualBboxRows_(sheet, manualIds, autoSnapshot);
   });
+  if (removedRows < 0) {
+    ui.alert('シートが変わりました',
+      '確認の画面を開いている間に、AI が検出したコマの枠か論理削除が変わりました。何も戻していません。\n' +
+      'もう一度「人手修正を破棄」を選んでください。', ui.ButtonSet.OK);
+    return;
+  }
 
   clearViewerCache();
   ui.alert(
     '破棄しました',
     'bbox の人手修正 ' + editedCount + ' 件を破棄し、' +
-    '人手追加のコマ ' + removedRows + ' 行を削除しました。',
+    '人手追加のコマ ' + removedRows + ' 行を論理削除しました（行は残しています）。',
     ui.ButtonSet.OK
   );
 }
@@ -247,27 +266,40 @@ function deleteRowsAt_(sheet, rowNumbers) {
 }
 
 /**
- * 人手追加のコマ（bbox_ai が空）の行を消し、残った行の bbox_final と論理削除を戻す。ロックの中で呼ぶ。
- * @return {number} 消した行の数
+ * 確認の時点の人手追加のコマ（manualIds）を論理削除にし、AI が検出したコマの bbox_final と論理削除を戻す。
+ * 行は物理削除しない（CLAUDE.md）。確認の後に足された人手のコマには触れない。ロックの中で呼ぶ。
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet コマのシート
+ * @param {Object<string, boolean>} manualIds 確認の時点の人手追加のコマの panel_id
+ * @param {Object<string, string>} autoSnapshot 確認の時点の自動検出のコマの枠と論理削除（autoRevertKey_）
+ * @return {number} 論理削除にした行の数。自動検出のコマが確認の時点から変わっていれば -1（何も書かない）
  * @private
  */
-function revertManualBboxRows_(sheet) {
+function revertManualBboxRows_(sheet, manualIds, autoSnapshot) {
   if (sheet.getLastRow() < 2) return 0;
   var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, PANELS_COLUMN_COUNT).getValues();
-  // 人手追加のコマ（bbox_ai が空）は行ごと消す。後ろから消して行ずれを避ける
+  // 確認の時点から自動検出のコマの枠か論理削除が変わっていれば、何も書かない（人が直した値を戻さない）
+  var changed = data.some(function (row) {
+    if (String(row[PANELS_COL.BBOX_AI - 1] || '') === '') return false;
+    var id = String(row[PANELS_COL.PANEL_ID - 1]);
+    return Object.prototype.hasOwnProperty.call(autoSnapshot, id) && autoSnapshot[id] !== autoRevertKey_(row);
+  });
+  if (changed) return -1;
   var removedRows = 0;
-  for (var i = data.length - 1; i >= 0; i--) {
-    if (String(data[i][PANELS_COL.BBOX_AI - 1] || '') === '') {
-      sheet.deleteRow(i + 2);
-      data.splice(i, 1);
+  data.forEach(function (row) {
+    var manual = String(row[PANELS_COL.BBOX_AI - 1] || '') === '';
+    if (!manual) {
+      // 確認の後に新しく検出されたコマ（確認の時点の記録に無い）は、人が直した値を含めてそのまま残す
+      if (!Object.prototype.hasOwnProperty.call(autoSnapshot, String(row[PANELS_COL.PANEL_ID - 1]))) return;
+      // AI が検出したコマは、bbox_final を空にし、論理削除を解除する
+      row[PANELS_COL.BBOX_FINAL - 1] = '';
+      row[PANELS_COL.DELETED - 1] = false;
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(manualIds, String(row[PANELS_COL.PANEL_ID - 1])) &&
+        row[PANELS_COL.DELETED - 1] !== true) {
+      row[PANELS_COL.DELETED - 1] = true;
       removedRows += 1;
     }
-  }
-
-  // 残った行の bbox_final を空にし、論理削除を解除する
-  data.forEach(function (row) {
-    row[PANELS_COL.BBOX_FINAL - 1] = '';
-    row[PANELS_COL.DELETED - 1] = false;
   });
   if (data.length > 0) {
     writeColumn_(sheet, data, PANELS_COL.BBOX_FINAL);
@@ -275,4 +307,9 @@ function revertManualBboxRows_(sheet) {
   }
 
   return removedRows;
+}
+
+/** 自動検出のコマの、破棄で戻す値（枠と論理削除）をつないだもの。確認の時点と比べる。 @private */
+function autoRevertKey_(row) {
+  return String(row[PANELS_COL.BBOX_FINAL - 1] || '') + '\u0000' + String(row[PANELS_COL.DELETED - 1] === true);
 }

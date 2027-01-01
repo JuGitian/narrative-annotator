@@ -6446,7 +6446,89 @@ test('人手修正を破棄: 確認の画面の間に行が消えても、読み
 
   vm.runInContext('revertManualBboxes()', context);
 
-  assert.deepStrictEqual(context.__sheet('panels').rows.map((r) => r[col.PANEL_ID - 1]), ['p006-a']);
+  // 行は物理削除せず、人手追加のコマだけを論理削除にする（CLAUDE.md の論理削除）
+  const rows = context.__sheet('panels').rows;
+  assert.deepStrictEqual(rows.map((r) => r[col.PANEL_ID - 1]), ['p005-manual', 'p006-a']);
+  assert.deepStrictEqual(rows.map((r) => r[col.DELETED - 1]), [true, false]);
+});
+
+test('人手修正を破棄: 確認の画面の後に足された人手のコマは、消さずにそのまま残す', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const manual = makePanelRow(context, 5, 2, 'p005-manual');
+  manual[col.BBOX_AI - 1] = '';
+  replaceRows(context.__sheet('panels'), [makePanelRow(context, 4, 1, 'p004-a'), manual]);
+  context.__alertAnswers.push(() => {
+    const added = makePanelRow(context, 6, 3, 'p006-late');  // 画面の間に、別の人が手でコマを足した
+    added[col.BBOX_AI - 1] = '';
+    added[col.NOTE - 1] = '人の備考';
+    context.__sheet('panels').rows.push(added);
+    return 'OK';
+  });
+
+  vm.runInContext('revertManualBboxes()', context);
+
+  const rows = context.__sheet('panels').rows;
+  const late = rows.find((r) => r[col.PANEL_ID - 1] === 'p006-late');
+  assert.ok(late, '後から足したコマの行は残る');
+  assert.notStrictEqual(late[col.DELETED - 1], true, '論理削除もしない');
+  assert.strictEqual(late[col.NOTE - 1], '人の備考');
+  assert.strictEqual(rows.find((r) => r[col.PANEL_ID - 1] === 'p005-manual')[col.DELETED - 1], true);
+});
+
+test('人手修正を破棄: 確認の間に自動検出のコマの枠や論理削除が変わったら、戻さずに止める', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const manual = makePanelRow(context, 5, 2, 'p005-manual');
+  manual[col.BBOX_AI - 1] = '';
+  replaceRows(context.__sheet('panels'), [makePanelRow(context, 4, 1, 'p004-a'), manual]);
+  context.__alertAnswers.push(() => {
+    const auto = context.__sheet('panels').rows[0];
+    auto[col.BBOX_FINAL - 1] = '[0.1,0.1,0.2,0.2]';  // 画面の間に、別の人が自動検出のコマの枠を直した
+    return 'OK';
+  });
+
+  vm.runInContext('revertManualBboxes()', context);
+
+  const rows = context.__sheet('panels').rows;
+  assert.strictEqual(rows[0][col.BBOX_FINAL - 1], '[0.1,0.1,0.2,0.2]', '直した枠を戻さない');
+  assert.notStrictEqual(rows[1][col.DELETED - 1], true, '何も書かない');
+  assert.match(lastAlert(context), /変わりました/);
+});
+
+test('人手修正を破棄: 確認の後に新しく検出された自動のコマの枠と論理削除は、戻さない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const manual = makePanelRow(context, 5, 2, 'p005-manual');
+  manual[col.BBOX_AI - 1] = '';
+  replaceRows(context.__sheet('panels'), [makePanelRow(context, 4, 1, 'p004-a'), manual]);
+  context.__alertAnswers.push(() => {
+    const fresh = makePanelRow(context, 6, 3, 'p006-new');  // 画面の間に検出され、人が枠を直して消した
+    fresh[col.BBOX_FINAL - 1] = '[0.5,0.5,0.1,0.1]';
+    fresh[col.DELETED - 1] = true;
+    context.__sheet('panels').rows.push(fresh);
+    return 'OK';
+  });
+
+  vm.runInContext('revertManualBboxes()', context);
+
+  const fresh = context.__sheet('panels').rows.find((r) => r[col.PANEL_ID - 1] === 'p006-new');
+  assert.strictEqual(fresh[col.BBOX_FINAL - 1], '[0.5,0.5,0.1,0.1]');
+  assert.strictEqual(fresh[col.DELETED - 1], true);
+});
+
+test('人手修正を破棄: 論理削除した人手のコマの枠と印は、次の件数に数えない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const manual = makePanelRow(context, 5, 2, 'p005-manual');
+  manual[col.BBOX_AI - 1] = '';
+  manual[col.BBOX_FINAL - 1] = '[0.3,0.3,0.2,0.2]';
+  manual[col.DELETED - 1] = true;
+  replaceRows(context.__sheet('panels'), [makePanelRow(context, 4, 1, 'p004-a'), manual]);
+
+  vm.runInContext('revertManualBboxes()', context);
+
+  assert.match(lastAlert(context), /人手修正はありません/);
 });
 
 test('検出のやり直し（置き換え）: AI分析の途中（自動の再開の待ちを含む）は、その巻の行を消さずに止める', () => {
