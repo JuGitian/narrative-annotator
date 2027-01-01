@@ -143,6 +143,12 @@ function planRestoreFromCopy_(copy) {
  * @private
  */
 function writeRestore_(sheet, writes) {
+  // 読んでから列まるごと書くまでの間に、ほかの書き込み（分析・保存）が割り込まないよう、同じロックの中で読んで書く
+  return withNovelEditLock_(function () { return writeRestoreUnlocked_(sheet, writes); });
+}
+
+/** writeRestore_ の本体（ロックの中で呼ぶ）。 @private */
+function writeRestoreUnlocked_(sheet, writes) {
   var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, PANELS_COLUMN_COUNT).getValues();
   var touched = {};
   var count = 0;

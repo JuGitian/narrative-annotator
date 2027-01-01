@@ -259,13 +259,29 @@ function isWorkSheetName_(kind, name) {
  * @private
  */
 function deleteAllWorkSheets_() {
+  var deleted = 0;
+  WORK_SHEET_KINDS.forEach(function (kind) { deleted += deleteWorkSheetsOfKind_(kind); });
+  return deleted;
+}
+
+/**
+ * その種類の作品シートを、works の登録の有無によらず消す（頒布用）。
+ * works の行を手で消すなどして登録が外れた作品のシートも、名前の接頭辞で見つけて消す。
+ * @param {string} kind シートの種類
+ * @return {number} 消したシートの数
+ * @private
+ */
+function deleteWorkSheetsOfKind_(kind) {
   var spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
   var deleted = 0;
-  WORK_SHEET_KINDS.forEach(function (kind) {
-    eachWorkSheet_(kind, function (sheet) {
-      spreadsheet.deleteSheet(sheet);
-      deleted += 1;
-    });
+  eachWorkSheet_(kind, function (sheet) {
+    spreadsheet.deleteSheet(sheet);
+    deleted += 1;
+  });
+  spreadsheet.getSheets().forEach(function (sheet) {
+    if (!isWorkSheetName_(kind, sheet.getName())) return;
+    spreadsheet.deleteSheet(sheet);
+    deleted += 1;
   });
   return deleted;
 }

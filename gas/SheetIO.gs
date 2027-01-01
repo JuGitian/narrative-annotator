@@ -615,6 +615,12 @@ function readViewerData_(work, volume, page) {
  * @return {{updated: number}} 更新したコマ数
  */
 function saveOrder(work, volume, page, orderByPanelId) {
+  // 読んでから列まるごと書くまでの間に、ほかの書き込み（分析・保存）が割り込まないよう、同じロックの中で読んで書く
+  return withNovelEditLock_(function () { return saveOrderUnlocked_(work, volume, page, orderByPanelId); });
+}
+
+/** saveOrder の本体（ロックの中で呼ぶ）。 @private */
+function saveOrderUnlocked_(work, volume, page, orderByPanelId) {
   var sheet = existingWorkSheet_('panels', work);
   if (!sheet || sheet.getLastRow() < 2) throw new Error('panels シートに行がありません');
 
@@ -718,6 +724,12 @@ function saveScenesUnlocked_(work, volume, page, sceneByPanelId) {
  * @return {{updated: number, added: number, removed: number}} 変更件数
  */
 function saveEdits(work, volume, page, edits) {
+  // 読んでから列まるごと書くまでの間に、ほかの書き込み（分析・保存）が割り込まないよう、同じロックの中で読んで書く
+  return withNovelEditLock_(function () { return saveEditsUnlocked_(work, volume, page, edits); });
+}
+
+/** saveEdits の本体（ロックの中で呼ぶ）。 @private */
+function saveEditsUnlocked_(work, volume, page, edits) {
   var sheet = existingWorkSheet_('panels', work);
   if (!sheet || sheet.getLastRow() < 2) throw new Error('panels シートに行がありません');
 

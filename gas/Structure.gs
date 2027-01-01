@@ -253,6 +253,15 @@ function readChapters(work, volume) {
  * @private
  */
 function applyChapterTitlesToPanels_(chapters, work, volume) {
+  // 題の書き込みと番号の振り直しを、同じロックの中で行う。付け替える前の題（previousTitles）は行の位置で
+  // 渡すので、間に行が変わるとずれる。振り直しだけが失敗すると、付け替える前の題も失う
+  return withNovelEditLock_(function () {
+    return applyChapterTitlesToPanelsUnlocked_(chapters, work, volume);
+  });
+}
+
+/** applyChapterTitlesToPanels_ の本体（ロックの中で呼ぶ）。 @private */
+function applyChapterTitlesToPanelsUnlocked_(chapters, work, volume) {
   var sheet = existingWorkSheet_('panels', work);
   if (!sheet || sheet.getLastRow() < 2) return { assigned: 0, unassigned: 0 };
 
@@ -279,7 +288,7 @@ function applyChapterTitlesToPanels_(chapters, work, volume) {
 
   writeColumn_(sheet, data, PANELS_COL.TITLE);
   clearViewerCache();
-  renumberScenes(work, previousTitles);
+  renumberScenesUnlocked_(work, previousTitles);
   return { assigned: assigned, unassigned: unassigned };
 }
 

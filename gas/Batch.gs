@@ -305,8 +305,15 @@ function startDetectionFromForm(form) {
   // 置き換えを選んだ場合は、その巻の既存行を先に消す。追記のままだと
   // 未取込ページだけが足され、やり直しても古い結果が残る
   if (form.replaceExisting) {
-    queue.forEach(function (item) {
-      removeVolumeRows_(item.work, item.volume);
+    // 分析は panel_id でコマを選んでいる。途中で行を消すと、残りのページを送れず、消えた巻を指し続ける
+    if (getAnnotateProgress() || currentNovelRun_()) {
+      throw new Error('AI分析の途中（自動の再開の待ちを含む）なので、その巻の行を消せません。' +
+        '分析が終わるか、「実行中の処理を中止」で止めてから、もう一度実行してください');
+    }
+    withNovelEditLock_(function () {
+      queue.forEach(function (item) {
+        removeVolumeRows_(item.work, item.volume);
+      });
     });
     clearViewerCache();
   }

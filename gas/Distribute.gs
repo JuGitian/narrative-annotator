@@ -96,11 +96,11 @@ function prepareForDistribution() {
     // 次に取り込むときに、使う人の Drive へ作り直される
     clearWorkFolderIds_();
     // 評価セットの正解は研究室の資産なので、データを渡す場合も配らない
-    eachWorkSheet_('_gold', function (sheet) { spreadsheet.deleteSheet(sheet); });
+    deleteWorkSheetsOfKind_('_gold');
     // AI と人の値の比較は研究室の分析の記録なので、データを渡す場合も配らない
-    eachWorkSheet_('_ai_compare', function (sheet) { spreadsheet.deleteSheet(sheet); });
+    deleteWorkSheetsOfKind_('_ai_compare');
     // 小説の段落のシートは本文の冒頭を含むので、データを渡す場合も配らない
-    eachWorkSheet_('paragraphs', function (sheet) { spreadsheet.deleteSheet(sheet); });
+    deleteWorkSheetsOfKind_('paragraphs');
   }
 
   var scriptProps = PropertiesService.getScriptProperties();

@@ -175,25 +175,10 @@ function revertManualBboxes() {
   );
   if (answer !== ui.Button.OK) return;
 
-  // 人手追加のコマ（bbox_ai が空）は行ごと消す。後ろから消して行ずれを避ける
-  var removedRows = 0;
-  for (var i = data.length - 1; i >= 0; i--) {
-    if (String(data[i][PANELS_COL.BBOX_AI - 1] || '') === '') {
-      sheet.deleteRow(i + 2);
-      data.splice(i, 1);
-      removedRows += 1;
-    }
-  }
-
-  // 残った行の bbox_final を空にし、論理削除を解除する
-  data.forEach(function (row) {
-    row[PANELS_COL.BBOX_FINAL - 1] = '';
-    row[PANELS_COL.DELETED - 1] = false;
+  // 画面の間に行が変わっていることがあるので、ロックの中で読み直した位置で消す（別のコマの行を消さない）
+  var removedRows = withNovelEditLock_(function () {
+    return revertManualBboxRows_(sheet);
   });
-  if (data.length > 0) {
-    writeColumn_(sheet, data, PANELS_COL.BBOX_FINAL);
-    writeColumn_(sheet, data, PANELS_COL.DELETED);
-  }
 
   clearViewerCache();
   ui.alert(
@@ -247,4 +232,35 @@ function deleteRowsAt_(sheet, rowNumbers) {
   for (var i = rowNumbers.length - 1; i >= 0; i--) {
     sheet.deleteRow(rowNumbers[i]);
   }
+}
+
+/**
+ * 人手追加のコマ（bbox_ai が空）の行を消し、残った行の bbox_final と論理削除を戻す。ロックの中で呼ぶ。
+ * @return {number} 消した行の数
+ * @private
+ */
+function revertManualBboxRows_(sheet) {
+  if (sheet.getLastRow() < 2) return 0;
+  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, PANELS_COLUMN_COUNT).getValues();
+  // 人手追加のコマ（bbox_ai が空）は行ごと消す。後ろから消して行ずれを避ける
+  var removedRows = 0;
+  for (var i = data.length - 1; i >= 0; i--) {
+    if (String(data[i][PANELS_COL.BBOX_AI - 1] || '') === '') {
+      sheet.deleteRow(i + 2);
+      data.splice(i, 1);
+      removedRows += 1;
+    }
+  }
+
+  // 残った行の bbox_final を空にし、論理削除を解除する
+  data.forEach(function (row) {
+    row[PANELS_COL.BBOX_FINAL - 1] = '';
+    row[PANELS_COL.DELETED - 1] = false;
+  });
+  if (data.length > 0) {
+    writeColumn_(sheet, data, PANELS_COL.BBOX_FINAL);
+    writeColumn_(sheet, data, PANELS_COL.DELETED);
+  }
+
+  return removedRows;
 }

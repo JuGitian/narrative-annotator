@@ -464,9 +464,20 @@ function stopAnnotationAtCostLimit_(progress, limit) {
  * @private
  */
 function finishAnnotation_(progress) {
+  // 振り直しを先にする。ロックを取れずに失敗しても、記録を残して再試行する（記録を消した後だと、振り直しが抜けたまま残る）
+  try {
+    renumberScenes(progress.work);
+  } catch (error) {
+    if (!isSameRun(getAnnotateProgress(), progress)) return;
+    progress.lastError = 'シーン番号の振り直し: ' + error.message;
+    saveAnnotateProgress_(progress);
+    scheduleAnnotateResume_(RETRY_BASE_SECONDS);
+    SpreadsheetApp.getActiveSpreadsheet().toast(
+      progress.lastError + '\n約1分後にもう一度試します', 'AI分析（仕上げの再試行待ち）', 30);
+    return;
+  }
   clearAnnotateProgress();
   removeAnnotateTriggers_();
-  renumberScenes(progress.work);
   var summary = progress.title + ' のアノテーション完了（' +
     progress.sceneCount + 'シーン）' + elapsedLabel_(progress.startedAt);
   SpreadsheetApp.getActiveSpreadsheet().toast(

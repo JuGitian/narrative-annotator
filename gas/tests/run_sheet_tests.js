@@ -6343,6 +6343,103 @@ test('漫画の書き込み: 分析の結果・シーンの割り当ての保存
   assert.strictEqual(writesWithoutLock, 0, 'コマのシートに、ロックなしで書いた回数');
 });
 
+// ---- 5 回目のレビューの指摘（1/1） ----
+
+test('シーン番号の振り直し: 分析の完了でロックを取れなくても、記録を残して再試行し、最後は振り直して終える', () => {
+  const walk = mangaCostWalk(null, 1);
+  walk.run(`var __renumber = renumberScenes; var __renumbered = 0;
+    renumberScenes = function (work, previous) {
+      __renumbered += 1;
+      if (__renumbered === 1) throw new Error('ほかの人が保存しています。少し待ってから、もう一度保存してください');
+      return __renumber(work, previous);
+    };`);
+
+  try { walk.analyze('第1話', ['OK']); } catch (error) { /* 前の版は例外で止まる */ }
+  walk.drain();
+
+  assert.strictEqual(walk.run('__renumbered'), 2, '振り直しをもう一度試した');
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null, '最後は終えた');
+});
+
+test('話の付け替え: 題の書き込みと番号の振り直しを、同じロックの中で行う（振り直しだけ失敗して、付け替える前の題を失わない）', () => {
+  const source = vm.runInContext("applyChapterTitlesToPanels_.toString() + (typeof applyChapterTitlesToPanelsUnlocked_ === 'function' ? applyChapterTitlesToPanelsUnlocked_.toString() : '')", defaultContext());
+  assert.match(source, /withNovelEditLock_/);
+  assert.match(source, /renumberScenesUnlocked_/);
+});
+
+test('列まるごと書く処理: コマの編集の保存・読み順の保存・シーン値の伝播・伝播の書き戻しも、同じロックの中で書く', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.analyze('第1話', ['OK']);
+  let held = 0;
+  let writesWithoutLock = 0;
+  walk.context.LockService = { getDocumentLock: () => ({
+    tryLock: () => { held += 1; return true; },
+    releaseLock: () => { held -= 1; }
+  }) };
+  const sheet = walk.context.__sheets['panels_' + WALK];
+  const original = sheet.getRange.bind(sheet);
+  sheet.getRange = (...args) => {
+    const range = original(...args);
+    const setValues = range.setValues && range.setValues.bind(range);
+    if (setValues) range.setValues = (values) => { if (held === 0) writesWithoutLock += 1; return setValues(values); };
+    return range;
+  };
+  const rows = walk.rows('1巻', '第1話');
+  const page = rows[0][walk.col.PAGE - 1];
+  const onPage = rows.filter((row) => row[walk.col.PAGE - 1] === page);
+
+  walk.edit(page, (edits) => { edits[0].bbox = [0.2, 0.2, 0.3, 0.3]; });
+  const order = Object.fromEntries(onPage.map((row, i) => [row[walk.col.PANEL_ID - 1], onPage.length - i]));
+  walk.run(`saveOrder('${WALK}', '1巻', ${page}, ${JSON.stringify(order)})`);
+  walk.run('propagateSceneValues()');
+
+  assert.strictEqual(writesWithoutLock, 0, 'コマのシートに、ロックなしで書いた回数');
+  const restore = walk.run('writeRestore_.toString() + (typeof writeRestoreUnlocked_ === "function" ? writeRestoreUnlocked_.toString() : "")');
+  assert.match(restore, /withNovelEditLock_/, '伝播の書き戻しもロックの中');
+});
+
+test('人手修正を破棄: 確認の画面の間に行が消えても、読み直した位置で消し、別のコマの行を消さない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const manual = makePanelRow(context, 5, 2, 'p005-manual');
+  manual[col.BBOX_AI - 1] = '';
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'), manual, makePanelRow(context, 6, 3, 'p006-a')
+  ]);
+  context.__alertAnswers.push(() => {
+    context.__sheet('panels').rows.splice(0, 1);  // 画面の間に、別の処理が 1 行目を消した
+    return 'OK';
+  });
+
+  vm.runInContext('revertManualBboxes()', context);
+
+  assert.deepStrictEqual(context.__sheet('panels').rows.map((r) => r[col.PANEL_ID - 1]), ['p006-a']);
+});
+
+test('検出のやり直し（置き換え）: AI分析の途中（自動の再開の待ちを含む）は、その巻の行を消さずに止める', () => {
+  const walk = mangaTimedOutWalk();
+  const before = walk.sheetRows().length;
+  assert.throws(() => walk.run(`startDetectionFromForm(${JSON.stringify({
+    work: WALK, volumes: '1巻,' + PDF_1, scanStructure: true, replaceExisting: true })})`), /分析の途中/);
+  assert.strictEqual(walk.sheetRows().length, before, '行を消していない');
+});
+
+test('頒布用に初期化: works から登録の外れた作品の、配らないシート（段落・正解・比較）も消す', () => {
+  ['YES', 'NO'].forEach((button) => {
+    const context = defaultContext();
+    vm.runInContext('removeResumeTriggers_ = function () {};', context);
+    ['paragraphs_消した作品', '_gold_消した作品', '_ai_compare_消した作品'].forEach((name) => {
+      context.SpreadsheetApp.getActiveSpreadsheet().insertSheet(name);
+    });
+    context.__alertAnswers.push(button);
+    vm.runInContext('prepareForDistribution()', context);
+    const left = context.SpreadsheetApp.getActiveSpreadsheet().getSheets().map((s) => s.getName())
+      .filter((name) => /消した作品/.test(name));
+    assert.deepStrictEqual(left, [], button + ' で残った: ' + left.join('、'));
+  });
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

@@ -200,45 +200,49 @@ function propagateSceneValues() {
     return;
   }
 
-  var lastRow = sheet.getLastRow();
-  var data = sheet.getRange(2, 1, lastRow - 1, width).getValues();
+  // 読んでから列まるごと書くまでの間に、ほかの書き込み（分析・保存）が割り込まないよう、同じロックの中で読んで書く
+  var result = withNovelEditLock_(function () {
+    var lastRow = sheet.getLastRow();
+    var data = sheet.getRange(2, 1, lastRow - 1, width).getValues();
 
-  var rows = data.map(function (row) {
-    return {
-      // シーン番号は話ごとに振り直すので、巻と話で見分ける
-      group: row[COL.VOLUME - 1] + '\t' + row[COL.TITLE - 1],
-      scene: row[COL.SCENE - 1],
-      deleted: String(row[COL.DELETED - 1]).toUpperCase() === 'TRUE',
-      subject: row[COL.SUBJECT - 1],
-      midCat: row[COL.MID_CAT - 1],
-      subCat: row[COL.SUB_CAT - 1],
-      object: row[COL.OBJECT - 1],
-      synopsis: row[COL.SYNOPSIS - 1],
-      sceneChars: row[COL.SCENE_CHARS - 1],
-      sceneEmotion: row[COL.SCENE_EMOTION - 1]
-    };
-  });
+    var rows = data.map(function (row) {
+      return {
+        // シーン番号は話ごとに振り直すので、巻と話で見分ける
+        group: row[COL.VOLUME - 1] + '\t' + row[COL.TITLE - 1],
+        scene: row[COL.SCENE - 1],
+        deleted: String(row[COL.DELETED - 1]).toUpperCase() === 'TRUE',
+        subject: row[COL.SUBJECT - 1],
+        midCat: row[COL.MID_CAT - 1],
+        subCat: row[COL.SUB_CAT - 1],
+        object: row[COL.OBJECT - 1],
+        synopsis: row[COL.SYNOPSIS - 1],
+        sceneChars: row[COL.SCENE_CHARS - 1],
+        sceneEmotion: row[COL.SCENE_EMOTION - 1]
+      };
+    });
 
-  var result = computeScenePropagation(rows);
+    var result = computeScenePropagation(rows);
 
-  // 主語〜目的語（F〜I列）は連続しているため一括で書き戻す
-  var output = result.values.map(function (value) {
-    return [value.subject, value.midCat, value.subCat, value.object];
-  });
-  sheet
-    .getRange(2, COL.SUBJECT, output.length, SCENE_CONTIGUOUS_FIELDS.length)
-    .setValues(output);
+    // 主語〜目的語（F〜I列）は連続しているため一括で書き戻す
+    var output = result.values.map(function (value) {
+      return [value.subject, value.midCat, value.subCat, value.object];
+    });
+    sheet
+      .getRange(2, COL.SUBJECT, output.length, SCENE_CONTIGUOUS_FIELDS.length)
+      .setValues(output);
 
-  // あらすじ（K列）・シーンの登場人物（L列）・シーンの感情（N列）は
-  // 備考（J列）を挟んで離れているので個別に書く
-  [
-    { column: COL.SYNOPSIS, field: 'synopsis' },
-    { column: COL.SCENE_CHARS, field: 'sceneChars' },
-    { column: COL.SCENE_EMOTION, field: 'sceneEmotion' }
-  ].forEach(function (target) {
-    sheet.getRange(2, target.column, output.length, 1).setValues(
-      result.values.map(function (value) { return [value[target.field]]; })
-    );
+    // あらすじ（K列）・シーンの登場人物（L列）・シーンの感情（N列）は
+    // 備考（J列）を挟んで離れているので個別に書く
+    [
+      { column: COL.SYNOPSIS, field: 'synopsis' },
+      { column: COL.SCENE_CHARS, field: 'sceneChars' },
+      { column: COL.SCENE_EMOTION, field: 'sceneEmotion' }
+    ].forEach(function (target) {
+      sheet.getRange(2, target.column, output.length, 1).setValues(
+        result.values.map(function (value) { return [value[target.field]]; })
+      );
+    });
+    return result;
   });
 
   var message = '伝播が完了しました。';
