@@ -1,0 +1,270 @@
+"""ページの画像から背景史を付ける PoC の純粋関数（JUL-667）。API は呼ばない。
+
+漫画の 1 話分のページ画像（コマに読み順の番号を焼き込んだもの）を順番に見せ、
+シーンの区切り・背景史の有無・4 要素の大小・根拠のページとコマ・確信度を出させる。
+語は既存の語彙だけを使い、語彙外の語は値に入れずに印にする（background_llm と同じ検査）。
+結果は人が確かめる表（未確認）にする。
+"""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+from api.annotator.background_llm import (
+    BACKGROUND_ELEMENT_KEYS,
+    _element_schema,
+    _example_text,
+    _review,
+    _vocabulary_text,
+)
+
+# 1 枚の画像の入力トークンの見込み（上に丸めた値。長辺 1400px のページで約 1,100〜1,300）
+IMAGE_TOKENS = 1300
+# 指示文・出力の形など、文字の見込みに足す分
+PROMPT_FIXED_TOKENS = 300
+
+PAGES_SYSTEM_PROMPT = """\
+あなたは物語構造分析の専門家です。日本の漫画の 1 話分のページを順番に読み、
+シーンに区切って、各シーンが登場人物の「背景史」に当たるかを判断します。
+
+【読み方】
+- 日本の漫画なので、コマは右上から左下へ読みます
+- 各ページのコマには、読み順の番号が赤字で振ってあります。根拠はこの番号で示してください
+
+【背景史とは】
+- 本編に出てくる人物が、本編より前に経験してきた出来事を、ここでは背景史と呼びます
+- シーンが、ある人物の過去の出来事を描いたり（回想・夢・語り）、思い出させたり、
+  その過去が今の言動に響いていることを示したりするとき、そのシーンはその人物の背景史に当たります
+- 多くのシーンは背景史に当たりません。絵やセリフに手がかりが無いときは、無理に付けないでください
+
+【出すもの】
+- シーンは、場所・時間・話題が変わる所で区切ります。scene_no は 1 から順に振り、
+  start_page と end_page はそのシーンの最初と最後のページ番号です。すべてのページをどこかのシーンに入れてください
+- summary は、そのシーンで起きることを 40 字以内で
+- 背景史に当たるなら has_background を true にし、links に人物ごとに 1 つずつ書きます
+  - subject は背景史の主体の人物（作中の呼び名。分からなければ「男性1」のように）
+  - chain_name は、その人物の過去の出来事の短い名前
+  - 4 要素の大・小カテゴリは、語彙の語を一字一句そのまま使い、小は選んだ大の下の語から選びます。
+    当てはまる語が無い要素は空の配列にします
+  - evidence は根拠のページ番号とコマ番号（1〜3 個）
+  - reason は判断の理由を 80 字以内で。confidence は確信度 0〜1（迷ったら低く。後で人が確かめます）
+- 当たらないなら has_background を false にし、links は空にします
+"""
+
+
+def build_pages_schema(vocab: dict) -> dict:
+    """出力の型。シーンごとに区切り・要約・背景史の有無と、人物ごとの候補。"""
+    elements = {
+        key: _element_schema(vocab["elements"].get(key) or {"majors": [], "minors": {}})
+        for key in BACKGROUND_ELEMENT_KEYS
+    }
+    evidence = {
+        "type": "object",
+        "properties": {"page": {"type": "integer"}, "panel": {"type": "integer"}},
+        "required": ["page", "panel"],
+    }
+    link = {
+        "type": "object",
+        "properties": {
+            "subject": {"type": "string"},
+            "chain_name": {"type": "string"},
+            **elements,
+            "evidence": {"type": "array", "items": evidence},
+            "reason": {"type": "string"},
+            "confidence": {"type": "number"},
+        },
+        "required": ["subject", "chain_name", *BACKGROUND_ELEMENT_KEYS, "evidence", "reason", "confidence"],
+    }
+    scene = {
+        "type": "object",
+        "properties": {
+            "scene_no": {"type": "integer"},
+            "start_page": {"type": "integer"},
+            "end_page": {"type": "integer"},
+            "summary": {"type": "string"},
+            "has_background": {"type": "boolean"},
+            "links": {"type": "array", "items": link},
+        },
+        "required": ["scene_no", "start_page", "end_page", "summary", "has_background", "links"],
+    }
+    return {"type": "object", "properties": {"scenes": {"type": "array", "items": scene}}, "required": ["scenes"]}
+
+
+def build_pages_prompt(work: str, vocab: dict, examples: Sequence[dict], pages: Sequence[dict],
+                       scenes: Sequence[dict] | None = None) -> str:
+    """画像の前に置く文。作品名・ページの並び・語彙・見本（ほかの作品の人の分類）。
+
+    Args:
+        work: 作品名。
+        vocab: 背景史の語彙（background_llm と同じ形）。
+        examples: 見本。background_llm の見本と同じ形（分類の付け方の見本で、このページとは別の作品）。
+        pages: ページの並び。{page: ページ番号, panels: コマの数}。画像はこの順に続く。
+        scenes: シーンの区切り（{scene_no, start_page, end_page}）。渡すと、区切りは変えずに番号ごとに判断させる。
+    """
+    lines = [
+        f"作品: {work}",
+        "これから次のページの画像を、この順に見せます:",
+        "、".join(f"{p['page']} ページ（コマ {p['panels']}）" for p in pages),
+        "",
+        "【背景史の語彙】",
+        _vocabulary_text(vocab),
+    ]
+    if scenes:
+        lines += ["", "【シーンの区切り】この区切りは変えずに、番号ごとに 1 つずつ答えてください"
+                  "（scene_no はこの番号、start_page と end_page はこの表のとおり）:"]
+        lines += [f"S{s['scene_no']}: {s['start_page']}〜{s['end_page']} ページ" for s in scenes]
+    if examples:
+        lines += ["", "【分類の付け方の見本（ほかの作品で人が付けたもの。この作品のページではありません）】"]
+        lines += [_example_text(example) for example in examples]
+    return "\n".join(lines)
+
+
+def estimate_pages_input_tokens(image_count: int, text: str) -> int:
+    """入力トークンの見込み（上に丸める）。画像は 1 枚 IMAGE_TOKENS、文字は UTF-8 のバイト数。"""
+    return image_count * IMAGE_TOKENS + len(text.encode("utf-8")) + PROMPT_FIXED_TOKENS
+
+
+def parse_pages_response(data: dict, vocab: dict, pages: Sequence[dict],
+                         given: Sequence[dict] | None = None) -> list[dict]:
+    """答えを検査して整える。
+
+    - 語彙外の語は値に入れず review に印を付ける
+    - 根拠は、見せたページと、そのページにあるコマの番号だけを残す
+    - 背景史が有りでも候補が 1 つも無ければ、無しとして扱う
+
+    - 区切り（given）を渡したときは、そのページを使い、無い番号の答えは捨て、答えの無いシーンは無しで埋める
+
+    Raises:
+        ValueError: シーンのページが見せた範囲の外のとき。
+    """
+    panels = {int(p["page"]): int(p["panels"]) for p in pages}
+    first, last = min(panels), max(panels)
+    given_pages = {int(s["scene_no"]): (int(s["start_page"]), int(s["end_page"])) for s in given or []}
+    scenes: list[dict] = []
+    for raw in data.get("scenes", []):
+        if given is not None:
+            number = int(raw["scene_no"])
+            if number not in given_pages or any(s["scene_no"] == number for s in scenes):
+                continue
+            raw = {**raw, "start_page": given_pages[number][0], "end_page": given_pages[number][1]}
+        start, end = int(raw["start_page"]), int(raw["end_page"])
+        if not (first <= start <= end <= last):
+            raise ValueError(f"シーン {raw.get('scene_no')} のページが見せた範囲の外です: {start}〜{end}")
+        links = []
+        for raw_link in raw.get("links", []) if raw.get("has_background") else []:
+            link: dict = {"subject": str(raw_link.get("subject", "")).strip(),
+                          "chain_name": str(raw_link.get("chain_name", "")).strip()}
+            review: list[dict] = []
+            for key in BACKGROUND_ELEMENT_KEYS:
+                chosen = raw_link.get(key) or {}
+                majors, minors, marks = _review(vocab, key, list(chosen.get("majors", [])),
+                                                list(chosen.get("minors", [])))
+                link[key] = {"majors": majors, "minors": minors}
+                review += marks
+            link["evidence"] = [
+                {"page": int(e["page"]), "panel": int(e["panel"])}
+                for e in raw_link.get("evidence", [])
+                if int(e["page"]) in panels and 1 <= int(e["panel"]) <= panels[int(e["page"])]
+            ]
+            link["reason"] = str(raw_link.get("reason", "")).strip()
+            link["confidence"] = min(1.0, max(0.0, float(raw_link.get("confidence", 0))))
+            link["review"] = review
+            links.append(link)
+        scenes.append({
+            "scene_no": int(raw["scene_no"]), "start_page": start, "end_page": end,
+            "summary": str(raw.get("summary", "")).strip(), "has_background": bool(links), "links": links,
+        })
+    if given is not None:
+        answered = {s["scene_no"] for s in scenes}
+        scenes += [{"scene_no": number, "start_page": start, "end_page": end, "summary": "",
+                    "has_background": False, "links": []}
+                   for number, (start, end) in given_pages.items() if number not in answered]
+        scenes.sort(key=lambda s: s["scene_no"])
+    return scenes
+
+
+REVIEW_HEADERS = [
+    "シーン", "開始ページ", "終了ページ", "要約", "背景史", "主体", "連鎖名",
+    "物語内容大", "物語内容小", "描写手法大", "描写手法小", "機能大", "機能小", "受容過程大", "受容過程小",
+    "根拠", "確信度", "理由", "語彙外", "人の判定", "人の備考", "確認済", "作品",
+]
+_ELEMENT_COLUMNS = {"content": "物語内容", "method": "描写手法", "function": "機能", "acceptance": "受容過程"}
+
+
+def review_rows(work: str, scenes: Sequence[dict], panel_ids: dict[tuple[int, int], str]) -> list[list]:
+    """人が確かめる表の行。背景史の無いシーンも 1 行にする（見落としを付けられるように）。
+
+    人の判定（正しい・違う・見落とし）と人の備考は空。確認済は FALSE。
+
+    Args:
+        work: 作品名。
+        scenes: parse_pages_response の結果。
+        panel_ids: (ページ, コマの読み順) → panel_id。根拠にコマの ID を添える。
+    """
+    rows: list[list] = []
+    for scene in scenes:
+        base = {"シーン": scene["scene_no"], "開始ページ": scene["start_page"], "終了ページ": scene["end_page"],
+                "要約": scene["summary"], "人の判定": "", "人の備考": "", "確認済": False, "作品": work}
+        if not scene["links"]:
+            rows.append([{**base, "背景史": "無し"}.get(h, "") for h in REVIEW_HEADERS])
+            continue
+        for link in scene["links"]:
+            values = {**base, "背景史": "有り", "主体": link["subject"], "連鎖名": link["chain_name"],
+                      "根拠": ", ".join(
+                          f"{e['page']}-{e['panel']}" + (f"（{panel_ids[(e['page'], e['panel'])]}）"
+                                                         if (e["page"], e["panel"]) in panel_ids else "")
+                          for e in link["evidence"]),
+                      "確信度": link["confidence"], "理由": link["reason"],
+                      "語彙外": ", ".join(m["word"] for m in link["review"])}
+            for key, label in _ELEMENT_COLUMNS.items():
+                values[label + "大"] = ",".join(link[key]["majors"])
+                values[label + "小"] = ",".join(link[key]["minors"])
+            rows.append([values.get(h, "") for h in REVIEW_HEADERS])
+    return rows
+
+
+def _box(text: str) -> list[float] | None:
+    """「x,y,w,h」（正規化 0〜1）を数の並びにする。読めなければ None。"""
+    try:
+        values = [float(v) for v in str(text).split(",")]
+    except ValueError:
+        return None
+    return values if len(values) == 4 else None
+
+
+def pages_from_panels(rows: Sequence[dict], first: int, last: int) -> tuple[list[dict], dict[tuple[int, int], str]]:
+    """コマのシートの行から、ページごとのコマの枠（読み順）と panel_id の対応を作る。
+
+    枠は人が直した bbox_final を先に使い、無ければ bbox_ai。論理削除の行は除く。
+    コマの番号は、ページの中で読み順に 1 から振り直す（画像に焼き込む番号と同じ）。
+
+    Args:
+        rows: 見出しの名前をキーにしたコマの行（ページ・order・panel_id・bbox_ai・bbox_final・deleted）。
+        first: 最初のページ番号。
+        last: 最後のページ番号（含む）。
+
+    Returns:
+        (ページの並び {page, panels, boxes}, (ページ, 番号) → panel_id)。
+    """
+    by_page: dict[int, list[tuple[float, list[float], str]]] = {}
+    for row in rows:
+        if str(row.get("deleted", "")).upper() == "TRUE":
+            continue
+        try:
+            page = int(str(row.get("ページ", "")).strip())
+        except ValueError:
+            continue
+        if not first <= page <= last:
+            continue
+        box = _box(row.get("bbox_final", "")) or _box(row.get("bbox_ai", ""))
+        if box is None:
+            continue
+        by_page.setdefault(page, []).append((float(row.get("order") or 0), box, str(row.get("panel_id", ""))))
+    pages: list[dict] = []
+    ids: dict[tuple[int, int], str] = {}
+    for page in range(first, last + 1):
+        panels = sorted(by_page.get(page, []), key=lambda item: item[0])
+        for number, (_, _, panel_id) in enumerate(panels, start=1):
+            ids[(page, number)] = panel_id
+        pages.append({"page": page, "panels": len(panels), "boxes": [box for _, box, _ in panels]})
+    return pages, ids

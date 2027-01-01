@@ -1,0 +1,143 @@
+"""ページの画像から背景史を付ける PoC の純粋関数の試験（JUL-667）。語はすべて架空。"""
+
+import pytest
+
+from api.annotator.background_pages import (
+    REVIEW_HEADERS,
+    build_pages_prompt,
+    build_pages_schema,
+    estimate_pages_input_tokens,
+    parse_pages_response,
+    review_rows,
+)
+
+VOCAB = {"elements": {
+    "content": {"majors": ["甲の出来事"], "minors": {"甲の出来事": ["甲の一"]}},
+    "method": {"majors": ["回想"], "minors": {"回想": ["夢"]}},
+    "function": {"majors": ["動機"], "minors": {"動機": []}},
+    "acceptance": {"majors": ["共感"], "minors": {"共感": []}},
+}}
+PAGES = [{"page": 4, "panels": 2}, {"page": 5, "panels": 3}]
+
+
+def _elements(content=(), method=(), minors=()):
+    return {"content": {"majors": list(content), "minors": list(minors)}, "method": {"majors": list(method), "minors": []},
+            "function": {"majors": [], "minors": []}, "acceptance": {"majors": [], "minors": []}}
+
+
+def test_schema_requires_scene_range_background_flag_and_evidence() -> None:
+    schema = build_pages_schema(VOCAB)
+    scene = schema["properties"]["scenes"]["items"]
+    assert {"scene_no", "start_page", "end_page", "summary", "has_background", "links"} <= set(scene["required"])
+    link = scene["properties"]["links"]["items"]
+    assert {"subject", "chain_name", "content", "method", "function", "acceptance", "evidence", "reason",
+            "confidence"} <= set(link["required"])
+    assert link["properties"]["content"]["properties"]["majors"]["items"]["enum"] == ["甲の出来事"]
+    evidence = link["properties"]["evidence"]["items"]
+    assert set(evidence["required"]) == {"page", "panel"}
+
+
+def test_prompt_lists_pages_vocabulary_and_examples_without_other_text() -> None:
+    examples = [{"scene": {"no": 1, "subject": "乙", "mid": "導入", "sub": "日常の描写"}, "none": True, "links": []}]
+    prompt = build_pages_prompt("作品A", VOCAB, examples, PAGES)
+    assert "作品A" in prompt
+    assert "4 ページ（コマ 2）" in prompt and "5 ページ（コマ 3）" in prompt
+    assert "甲の出来事" in prompt and "回想" in prompt
+    assert "背景史に当たらない" in prompt, "見本を載せる"
+
+
+def test_estimate_counts_images_and_text() -> None:
+    small = estimate_pages_input_tokens(2, "あ" * 10)
+    large = estimate_pages_input_tokens(4, "あ" * 10)
+    assert large - small == 2 * 1300, "1 枚あたり 1300 トークンとして数える（上に丸めた見込み）"
+    assert estimate_pages_input_tokens(0, "あ" * 100) >= 300, "文字はバイト数で多めに数える"
+
+
+def test_parse_keeps_vocab_words_marks_others_and_drops_evidence_outside_pages() -> None:
+    data = {"scenes": [
+        {"scene_no": 1, "start_page": 4, "end_page": 4, "summary": "要約", "has_background": False, "links": []},
+        {"scene_no": 2, "start_page": 5, "end_page": 5, "summary": "要約二", "has_background": True, "links": [
+            {"subject": "甲", "chain_name": "甲の過去", "reason": "理由", "confidence": 1.7,
+             "evidence": [{"page": 5, "panel": 2}, {"page": 99, "panel": 1}, {"page": 5, "panel": 9}],
+             **_elements(content=["甲の出来事", "知らない語"], minors=["甲の一"], method=["回想"])}]},
+    ]}
+    scenes = parse_pages_response(data, VOCAB, PAGES)
+    assert scenes[0]["has_background"] is False and scenes[0]["links"] == []
+    link = scenes[1]["links"][0]
+    assert link["content"] == {"majors": ["甲の出来事"], "minors": ["甲の一"]}
+    assert link["method"]["majors"] == ["回想"]
+    assert [m["word"] for m in link["review"]] == ["知らない語"]
+    assert link["evidence"] == [{"page": 5, "panel": 2}], "範囲の外のページ・無いコマは捨てる"
+    assert link["confidence"] == 1.0, "0〜1 に収める"
+
+
+def test_parse_treats_background_without_links_as_none() -> None:
+    data = {"scenes": [{"scene_no": 1, "start_page": 4, "end_page": 5, "summary": "", "has_background": True,
+                        "links": []}]}
+    assert parse_pages_response(data, VOCAB, PAGES)[0]["has_background"] is False
+
+
+def test_parse_rejects_scene_pages_outside_range() -> None:
+    data = {"scenes": [{"scene_no": 1, "start_page": 3, "end_page": 4, "summary": "", "has_background": False,
+                        "links": []}]}
+    with pytest.raises(ValueError, match="ページ"):
+        parse_pages_response(data, VOCAB, PAGES)
+
+
+def test_review_rows_are_unconfirmed_with_blank_human_columns_and_panel_ids() -> None:
+    data = {"scenes": [
+        {"scene_no": 1, "start_page": 4, "end_page": 4, "summary": "要約", "has_background": False, "links": []},
+        {"scene_no": 2, "start_page": 5, "end_page": 5, "summary": "要約二", "has_background": True, "links": [
+            {"subject": "甲", "chain_name": "甲の過去", "reason": "理由", "confidence": 0.6,
+             "evidence": [{"page": 5, "panel": 2}], **_elements(content=["甲の出来事"], method=["回想"])}]},
+    ]}
+    scenes = parse_pages_response(data, VOCAB, PAGES)
+    rows = review_rows("作品A", scenes, {(5, 2): "p005-abcd"})
+    table = [dict(zip(REVIEW_HEADERS, row)) for row in rows]
+    assert len(table) == 2, "背景史の無いシーンも 1 行（見落としを付けられるように）"
+    assert table[0]["背景史"] == "無し" and table[0]["人の判定"] == ""
+    assert table[1]["背景史"] == "有り" and table[1]["主体"] == "甲"
+    assert table[1]["物語内容大"] == "甲の出来事" and table[1]["描写手法大"] == "回想"
+    assert table[1]["根拠"] == "5-2（p005-abcd）"
+    assert all(row["確認済"] is False for row in table)
+    assert all(row["作品"] == "作品A" for row in table)
+    assert {"人の判定", "人の備考"} <= set(REVIEW_HEADERS)
+
+
+def test_pages_from_panels_uses_final_box_skips_deleted_and_orders_by_reading_order() -> None:
+    from api.annotator.background_pages import pages_from_panels
+
+    rows = [
+        {"ページ": "5", "order": "2", "panel_id": "p5b", "bbox_ai": "0.5,0,0.5,1", "bbox_final": "", "deleted": "FALSE"},
+        {"ページ": "5", "order": "1", "panel_id": "p5a", "bbox_ai": "0,0,0.5,1", "bbox_final": "0,0,0.4,1", "deleted": "FALSE"},
+        {"ページ": "5", "order": "3", "panel_id": "p5x", "bbox_ai": "0,0,1,1", "bbox_final": "", "deleted": "TRUE"},
+        {"ページ": "4", "order": "1", "panel_id": "p4a", "bbox_ai": "0,0,1,1", "bbox_final": "", "deleted": "FALSE"},
+        {"ページ": "9", "order": "1", "panel_id": "p9a", "bbox_ai": "0,0,1,1", "bbox_final": "", "deleted": "FALSE"},
+    ]
+    pages, ids = pages_from_panels(rows, 4, 6)
+    assert [p["page"] for p in pages] == [4, 5, 6], "範囲のページはコマが無くても並べる"
+    assert pages[1]["panels"] == 2 and pages[2]["panels"] == 0
+    assert pages[1]["boxes"] == [[0.0, 0.0, 0.4, 1.0], [0.5, 0.0, 0.5, 1.0]], "人が直した枠を使い、読み順に並べる"
+    assert ids == {(4, 1): "p4a", (5, 1): "p5a", (5, 2): "p5b"}
+
+
+GIVEN = [{"scene_no": 1, "start_page": 4, "end_page": 4}, {"scene_no": 2, "start_page": 5, "end_page": 5}]
+
+
+def test_prompt_lists_given_scenes_when_scene_division_is_given() -> None:
+    prompt = build_pages_prompt("作品A", VOCAB, [], PAGES, scenes=GIVEN)
+    assert "S1: 4〜4 ページ" in prompt and "S2: 5〜5 ページ" in prompt
+    assert "区切りは変えず" in prompt
+
+
+def test_parse_with_given_scenes_uses_given_pages_and_fills_missing_scenes_as_none() -> None:
+    data = {"scenes": [{"scene_no": 2, "start_page": 4, "end_page": 5, "summary": "要約", "has_background": True,
+                        "links": [{"subject": "甲", "chain_name": "過去", "reason": "", "confidence": 0.5,
+                                   "evidence": [{"page": 5, "panel": 1}], **_elements(content=["甲の出来事"])}]},
+                       {"scene_no": 7, "start_page": 5, "end_page": 5, "summary": "", "has_background": False,
+                        "links": []}]}
+    scenes = parse_pages_response(data, VOCAB, PAGES, given=GIVEN)
+    assert [(s["scene_no"], s["start_page"], s["end_page"]) for s in scenes] == [(1, 4, 4), (2, 5, 5)], \
+        "渡した区切りのページを使い、無い番号は捨て、答えの無いシーンは無しで埋める"
+    assert scenes[0]["has_background"] is False and scenes[0]["summary"] == ""
+    assert scenes[1]["has_background"] is True
