@@ -102,6 +102,8 @@ function ingestNovel() {
     clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, work.name);
     return;
   }
+  // 破棄しようとした間に取り込みが始まった。動いている処理の予約には触れない
+  if (progress && progress.busy) return;
   if (!progress) {
     var choices = novelIngestChoices(listFolderFiles_(folder));
     if (choices.length === 0) {
@@ -327,7 +329,8 @@ function checkNovelReingest_(folder, sheet, volume, doc) {
 
 /**
  * 取り込みの途中の記録があれば、続けるかを尋ねる。
- * @return {?Object} 続ける記録。無い・破棄したなら null。キャンセルなら {cancelled: true}
+ * @return {?Object} 続ける記録。無い・破棄したなら null。キャンセルなら {cancelled: true}。
+ *   破棄の間に取り込みが動いていたなら {busy: true}（何も消さない）
  * @private
  */
 function resumableNovelIngest_(ui, folder, workName) {
@@ -351,11 +354,28 @@ function resumableNovelIngest_(ui, folder, workName) {
     '行が重なるのを防ぐため、同じものをもう一度は取り込めません）。', ui.ButtonSet.YES_NO_CANCEL);
   if (answer === ui.Button.YES) return progress;
   if (answer === ui.Button.NO) {
-    clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, workName);
-    delete doc.ingest;
-    saveNovelJson_(folder, progress.volume, doc);
-    clearNovelIngestProgress_();
-    return null;
+    // 確認の画面の間に自動の再開が進み、本文を保存していることがある。画面を出す前に読んだ本文で
+    // 上書きすると、進んだ分の段落が本文から消える（シートの行だけが残る）。ロックの中で読み直してから外す。
+    // 自動の取り込みは本文の保存でロックを取らないので、動いている間は破棄しない（書き戻しが競り合う）
+    var discarded = withNovelEditLock_(function () {
+      if (currentNovelRun_()) return false;
+      // 進み具合の記録は 1 件だけ。画面の間に別の作品・巻の記録に替わっていれば、その記録と予約は消さない
+      // （予約は作品ごとなので、同じ作品の別の巻の続きの予約も残す）
+      var now = PropertiesService.getDocumentProperties().getProperty(NOVEL_INGEST_PROGRESS_KEY);
+      var current = now ? JSON.parse(now) : null;
+      var same = !current || (current.work === workName && current.volume === progress.volume);
+      if (same) clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, workName);
+      var latest = readNovelJson_(folder, progress.volume);
+      delete latest.ingest;
+      saveNovelJson_(folder, progress.volume, latest);
+      if (current && same) clearNovelIngestProgress_();
+      return true;
+    });
+    if (discarded) return null;
+    ui.alert('取り込みが動いています',
+      '確認の画面を開いている間に、取り込みの続きが始まりました。破棄していません。\n' +
+      '終わるのを待つか、「実行中の処理を中止」で止めてから、もう一度選んでください。', ui.ButtonSet.OK);
+    return { busy: true };
   }
   // キャンセル: 記録は残したまま、何もしない
   return { cancelled: true };
@@ -1071,8 +1091,8 @@ function appendParagraphRows_(sheet, rows) {
   }
   if (start < 2) start = 2;
   sheet.getRange(start, 1, rows.length, PARAGRAPHS_HEADERS.length).setValues(rows);
-  sheet.getRange(start, PARAGRAPHS_COL.FLASHBACK, rows.length, 1).insertCheckboxes();
-  sheet.getRange(start, PARAGRAPHS_COL.CHECKED, rows.length, 1).insertCheckboxes();
+  insertCheckboxesKeepingValues_(sheet.getRange(start, PARAGRAPHS_COL.FLASHBACK, rows.length, 1));
+  insertCheckboxesKeepingValues_(sheet.getRange(start, PARAGRAPHS_COL.CHECKED, rows.length, 1));
 }
 
 /**

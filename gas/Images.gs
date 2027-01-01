@@ -12,12 +12,13 @@
  * 作品が未登録だったりフォルダを開けなかったりしても、整理全体は
  * 止めない（画像は無かったものとして扱う）。
  *
+ * @param {string=} workName 作品名（省略すると作業対象の作品）
  * @return {{files: Array<Object>, trashIds: string[]}} 全ファイルと捨てる分
  * @private
  */
-function surveyDuplicateImages_() {
+function surveyDuplicateImages_(workName) {
   var empty = { files: [], trashIds: [] };
-  var work = getActiveWork();
+  var work = workName || getActiveWork();
   if (!work) return empty;
 
   try {

@@ -85,9 +85,7 @@ function writeDetectionResult(result, work, volume, title, isSpread) {
       .setValues(panelRows);
     // 追記した行にだけチェックボックスを付ける（全行に入れると
     // getLastRow が膨らみ、次の追記が空行の下から始まる）
-    panelsSheet
-      .getRange(firstRow, PANELS_COL.CHECKED, panelRows.length, 1)
-      .insertCheckboxes();
+    insertCheckboxesKeepingValues_(panelsSheet.getRange(firstRow, PANELS_COL.CHECKED, panelRows.length, 1));
   }
   upsertPageRows_(pagesSheet, work, volume, pageRows);
 
@@ -876,4 +874,17 @@ function getPageImage(work, volume, page) {
   } catch (error) {
     return null;
   }
+}
+
+/**
+ * 範囲にチェックボックスを付ける。今の値（true・false）は変えない。
+ *
+ * insertCheckboxes は、付けたセルの値を false にする（Google の仕様）。値を書いた後に付けると、
+ * 確認済・回想の true が消える。付けてから書き戻す 2 段階にすると、間で失敗したときに false が残るので、
+ * 値には触れず、チェックボックスの入力規則だけを付ける（空のセルは、チェックの無い状態に見える）。
+ * @param {GoogleAppsScript.Spreadsheet.Range} range 範囲
+ * @private
+ */
+function insertCheckboxesKeepingValues_(range) {
+  range.setDataValidation(SpreadsheetApp.newDataValidation().requireCheckbox().build());
 }

@@ -89,7 +89,13 @@ function makeSheet(name, width, rows) {
         setFontWeight() { return this; },
         // 題を文字として書く指定（「1-2」が日付に変わるのを防ぐ）。指定した範囲を記録する
         setNumberFormat(format) { (sheet.formats = sheet.formats || []).push({ row, col, numRows, format }); return this; },
-        insertCheckboxes() { return this; },
+        // Google の仕様どおり、チェックボックスを付けたセルの値は false になる
+        // （https://developers.google.com/apps-script/reference/spreadsheet/range#insertCheckboxes()）
+        insertCheckboxes() {
+          if (row < 2) return this;
+          this.setValues(Array.from({ length: numRows || 1 }, () => new Array(numCols || 1).fill(false)));
+          return this;
+        },
         // 入力規則（選択肢）を記録する。正解の入力シートの選択肢を確かめる
         setDataValidation(rule) { (sheet.validations = sheet.validations || []).push({ col, rule }); return this; },
         getA1Notation() {
@@ -247,6 +253,7 @@ function makeContext(shape) {
         const rule = { values: null };
         const builder = {
           requireValueInList: (values) => { rule.values = Array.from(values); return builder; },
+          requireCheckbox: () => { rule.checkbox = true; return builder; },
           setAllowInvalid: () => builder,
           build: () => rule
         };
@@ -718,6 +725,75 @@ function makePanelRow(context, page, koma, panelId) {
   row[col.WORK - 1] = WORK;
   return row;
 }
+
+// ---- JUL-659 の B3: 確認の間の作品の切り替え・処理の開始・ロック ----
+
+const tidyDuplicateContext = () => {
+  const context = defaultContext();
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'), makePanelRow(context, 5, 2, 'p005-a'), makePanelRow(context, 4, 3, 'p004-dup')]);
+  return context;
+};
+const tidyIds = (context) => context.__sheet('panels').rows.map((r) => r[vm.runInContext('PANELS_COL', context).PANEL_ID - 1]);
+
+test('整える: 確認の間に作業対象の作品が切り替わったら、整えずに止める', () => {
+  const context = tidyDuplicateContext();
+  context.__alertAnswers.push(() => {
+    vm.runInContext("getActiveWork = function () { return '別の作品'; };", context);
+    return 'OK';
+  });
+  vm.runInContext('tidyData()', context);
+  assert.deepStrictEqual(tidyIds(context), ['p004-a', 'p005-a', 'p004-dup']);
+  assert.match(lastAlert(context), /作品/);
+});
+
+test('整える: 確認の間に AI分析などが始まったら、整えずに止める', () => {
+  const context = tidyDuplicateContext();
+  context.__alertAnswers.push(() => {
+    vm.runInContext('currentNovelRun_ = function () { return { work: "x" }; };', context);
+    return 'OK';
+  });
+  vm.runInContext('tidyData()', context);
+  assert.deepStrictEqual(tidyIds(context), ['p004-a', 'p005-a', 'p004-dup']);
+  assert.match(lastAlert(context), /途中/);
+});
+
+test('整える: 読み直しから書き戻しまでを、保存と同じロックの中で行う', () => {
+  const context = tidyDuplicateContext();
+  context.__alertAnswers.push('OK');
+  vm.runInContext(`__inLock = false; __surveyOutside = 0; __origLock = withNovelEditLock_;
+    withNovelEditLock_ = function (fn) { __inLock = true; try { return fn(); } finally { __inLock = false; } };
+    __origApply = applyTidy_;
+    applyTidy_ = function (plan) { if (!__inLock) __surveyOutside += 1; return __origApply(plan); };`, context);
+  vm.runInContext('tidyData()', context);
+  assert.strictEqual(vm.runInContext('__surveyOutside', context), 0);
+  assert.deepStrictEqual(tidyIds(context), ['p004-a', 'p005-a']);
+});
+
+test('整える: 確認済のコマは、整えた後も確認済のまま（チェックボックスを付け直しても値を消さない）', () => {
+  const context = tidyDuplicateContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  context.__sheet('panels').rows[0][col.CHECKED - 1] = true;
+  context.__alertAnswers.push('OK');
+  vm.runInContext('tidyData()', context);
+  const kept = context.__sheet('panels').rows.find((r) => r[col.PANEL_ID - 1] === 'p004-a');
+  assert.strictEqual(kept[col.CHECKED - 1], true);
+});
+
+test('チェックボックスを付ける: 値を変えずに入力規則だけを付ける（途中で失敗しても値を消さない）', () => {
+  const context = defaultContext();
+  const cells = [[true], [false], ['']];
+  const range = {
+    getValues: () => cells.map((r) => r.slice()),
+    insertCheckboxes: () => { cells.forEach((r) => { r[0] = false; }); return range; },
+    setValues: () => { throw new Error('書けません'); },
+    setDataValidation: (rule) => { range.rule = rule; return range; }
+  };
+  context.__range = range;
+  try { vm.runInContext('insertCheckboxesKeepingValues_(__range)', context); } catch (e) { /* 失敗しても値は残る */ }
+  assert.deepStrictEqual(cells, [[true], [false], ['']], '値を変えない');
+  assert.ok(range.rule && range.rule.checkbox, 'チェックボックスの入力規則を付ける');
+});
 
 test('整える: 二重に取り込まれたまとまりを消し、最初の分を残す', () => {
   const context = defaultContext();
@@ -6639,6 +6715,90 @@ test('小説の自動の続き: 別の作品を手で始めて予約を消して
 
   assert.strictEqual(novelResumes(context).length, 1, '予約が残る');
   assert.deepStrictEqual(Array.from(vm.runInContext('novelResumeQueue_(NOVEL_RESUME_KEY)', context)), [NOVEL]);
+});
+
+test('小説の取り込みの続き: 確認の間に自動の再開が進んでも、「いいえ」で古い本文に戻さない（JUL-659 の B2）', () => {
+  const context = defaultContext();
+  const files = {};
+  const folder = {
+    getFilesByName: (name) => {
+      let done = !(name in files);
+      return { hasNext: () => !done, next: () => { done = true; return {
+        getBlob: () => ({ getDataAsString: () => files[name] }), setContent: (c) => { files[name] = c; } }; } };
+    },
+    createFile: (name, content) => { files[name] = content; }
+  };
+  const units = [1, 2, 3, 4, 5].map((n) => ({ drive_file_id: 'f', filename: 'a.pdf', page_range: [n, n] }));
+  files['第1巻.paragraphs.json'] = JSON.stringify({ chapters: [{ paragraphs: ['一', '二'] }], ingest: { units, done: 2 } });
+  vm.runInContext('PropertiesService.getDocumentProperties().setProperty(NOVEL_INGEST_PROGRESS_KEY, ' +
+    JSON.stringify(JSON.stringify({ work: WORK, kind: 'pdf', volume: '第1巻', units, next: 2 })) + ')', context);
+  const ui = {
+    Button: { YES: 'YES', NO: 'NO', CANCEL: 'CANCEL' }, ButtonSet: { YES_NO_CANCEL: 'YNC' },
+    alert: () => {
+      // 確認の画面の間に、自動の再開が 4 回目まで進めて本文を保存した
+      files['第1巻.paragraphs.json'] = JSON.stringify({ chapters: [{ paragraphs: ['一', '二', '三', '四'] }], ingest: { units, done: 4 } });
+      return 'NO';
+    }
+  };
+  context.__ui = ui; context.__folder = folder;
+
+  vm.runInContext('resumableNovelIngest_(__ui, __folder, ' + JSON.stringify(WORK) + ')', context);
+
+  const saved = JSON.parse(files['第1巻.paragraphs.json']);
+  assert.deepStrictEqual(saved.chapters[0].paragraphs, ['一', '二', '三', '四'], '進んだ分の本文を消さない');
+  assert.ok(!saved.ingest, '続きの記録は外す');
+});
+
+/** 取り込みの続きの確認を、偽のフォルダと画面で試す。onAlert は確認の画面の間に起きることを書く。 */
+function ingestDiscardCase(onAlert) {
+  const context = defaultContext();
+  const files = {};
+  const folder = {
+    getFilesByName: (name) => {
+      let done = !(name in files);
+      return { hasNext: () => !done, next: () => { done = true; return {
+        getBlob: () => ({ getDataAsString: () => files[name] }), setContent: (c) => { files[name] = c; } }; } };
+    },
+    createFile: (name, content) => { files[name] = content; }
+  };
+  const units = [1, 2, 3, 4, 5].map((n) => ({ drive_file_id: 'f', filename: 'a.pdf', page_range: [n, n] }));
+  files['第1巻.paragraphs.json'] = JSON.stringify({ chapters: [{ paragraphs: ['一', '二'] }], ingest: { units, done: 2 } });
+  const setProgress = (value) => vm.runInContext('PropertiesService.getDocumentProperties().setProperty(NOVEL_INGEST_PROGRESS_KEY, ' +
+    JSON.stringify(JSON.stringify(value)) + ')', context);
+  setProgress({ work: WORK, kind: 'pdf', volume: '第1巻', units, next: 2 });
+  context.__ui = { Button: { YES: 'YES', NO: 'NO', CANCEL: 'CANCEL' }, ButtonSet: { YES_NO_CANCEL: 'YNC', OK: 'OK' },
+    alert: (title) => { if (title === '取り込みの続きがあります') { onAlert({ context, files, setProgress }); return 'NO'; } return 'OK'; } };
+  context.__folder = folder;
+  vm.runInContext('SpreadsheetApp.getUi = function () { return __ui; };', context);
+  const result = vm.runInContext('resumableNovelIngest_(__ui, __folder, ' + JSON.stringify(WORK) + ')', context);
+  const progress = vm.runInContext('PropertiesService.getDocumentProperties().getProperty(NOVEL_INGEST_PROGRESS_KEY)', context);
+  return { result, files, progress: progress ? JSON.parse(progress) : null, context };
+}
+
+test('小説の取り込みの続き: 確認の間に自動の取り込みが動いていれば、「いいえ」でも破棄しない（JUL-659 の B2）', () => {
+  const out = ingestDiscardCase(({ context }) => {
+    vm.runInContext("PropertiesService.getDocumentProperties().setProperty(NOVEL_RUN_KEY, JSON.stringify({ label: '取り込み', startedAt: Date.now() }))", context);
+  });
+  assert.ok(JSON.parse(out.files['第1巻.paragraphs.json']).ingest, '続きの記録を残す');
+  assert.ok(out.progress, '進み具合の記録を残す');
+  assert.ok(vm.runInContext('currentNovelRun_()', out.context), '動いている処理の印を消さない');
+});
+
+test('小説の取り込みの続き: 確認の間に進み具合の記録が別の作品に替わっていれば、その記録は消さない', () => {
+  const out = ingestDiscardCase(({ setProgress }) => {
+    setProgress({ work: '別の作品', kind: 'pdf', volume: '第3巻', units: [], next: 1 });
+  });
+  assert.strictEqual(out.progress && out.progress.work, '別の作品');
+  assert.ok(!JSON.parse(out.files['第1巻.paragraphs.json']).ingest, '自分の巻の続きの記録は外す');
+});
+
+test('小説の取り込みの続き: 確認の間に同じ作品の別の巻の続きが待ちになっていれば、その予約は消さない', () => {
+  const out = ingestDiscardCase(({ context, setProgress }) => {
+    setProgress({ work: WORK, kind: 'pdf', volume: '第2巻', units: [], next: 1 });
+    vm.runInContext('scheduleNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, ' + JSON.stringify(WORK) + ')', context);
+  });
+  assert.strictEqual(out.progress && out.progress.volume, '第2巻');
+  assert.ok(vm.runInContext('novelResumeQueue_(NOVEL_INGEST_RESUME_KEY)', out.context).indexOf(WORK) >= 0, '第2巻の予約を残す');
 });
 
 test('小説の自動の続き: 取り込みの続きも作品ごとに覚え、1 つを消しても、ほかの作品の予約は残す', () => {

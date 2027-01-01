@@ -178,7 +178,7 @@ function writeChapters(chapters, work, volume) {
   if (rows.length === 0) return;
 
   sheet.getRange(2, 1, rows.length, CHAPTERS_HEADERS.length).setValues(rows);
-  sheet.getRange(2, CHAPTERS_COL.CHECKED, rows.length, 1).insertCheckboxes();
+  insertCheckboxesKeepingValues_(sheet.getRange(2, CHAPTERS_COL.CHECKED, rows.length, 1));
 }
 
 /**

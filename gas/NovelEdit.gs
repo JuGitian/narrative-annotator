@@ -151,7 +151,7 @@ function writeNovelRowChanges_(sheet, before, plan) {
     sheet.insertRowsAfter(rowNumber - 1, 1);
     sheet.getRange(rowNumber, 1, 1, PARAGRAPHS_HEADERS.length).setValues([insert.row]);
     [PARAGRAPHS_COL.FLASHBACK, PARAGRAPHS_COL.CHECKED].forEach(function (column) {
-      sheet.getRange(rowNumber, column, 1, 1).insertCheckboxes();
+      insertCheckboxesKeepingValues_(sheet.getRange(rowNumber, column, 1, 1));
     });
   });
 }

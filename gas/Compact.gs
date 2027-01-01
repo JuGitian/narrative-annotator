@@ -26,9 +26,8 @@ function rewritePanelRows_(sheet, ordered) {
     sheet
       .getRange(2, 1, ordered.length, PANELS_COLUMN_COUNT)
       .setValues(ordered.map(function (row) { return row.values; }));
-    sheet
-      .getRange(2, PANELS_COL.CHECKED, ordered.length, 1)
-      .insertCheckboxes();
+    // 付けると値が false になるので、書いた値（確認済）を保って付ける
+    insertCheckboxesKeepingValues_(sheet.getRange(2, PANELS_COL.CHECKED, ordered.length, 1));
   }
 
   // 余った行を削除する。1行も残らない状態は作れないので、最後の1行は

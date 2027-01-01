@@ -170,7 +170,7 @@ function setupPanelsSheet_(sheet) {
   var checkboxColumn = PANELS_HEADERS.indexOf('確認済') + 1;
   var dataRowCount = Math.max(sheet.getLastRow() - 1, 0);
   if (dataRowCount > 0) {
-    sheet.getRange(2, checkboxColumn, dataRowCount, 1).insertCheckboxes();
+    insertCheckboxesKeepingValues_(sheet.getRange(2, checkboxColumn, dataRowCount, 1));
   }
 
   // ヘッダ行と巻数・タイトル列を固定し、スクロールしても文脈を保つ

@@ -174,5 +174,5 @@ function applyGoldInputRules_(sheet, start, count) {
         .setAllowInvalid(false).build()
     );
   }
-  sheet.getRange(start, column('確認済'), count, 1).insertCheckboxes();
+  insertCheckboxesKeepingValues_(sheet.getRange(start, column('確認済'), count, 1));
 }

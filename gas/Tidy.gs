@@ -29,13 +29,13 @@ function tidyData() {
     return;
   }
   // 途中の処理は、行の位置で書く（コマ検出は末尾に足す）。整えると、その値が戻ったり行が消えたりする
-  if (getDetectProgress() || getAnnotateProgress() || currentNovelRun_()) {
-    ui.alert('処理の途中なので、整えません',
-      'コマ検出か AI分析が途中です（自動の再開の待ちを含む）。終わってから選ぶか、' +
-      '「実行中の処理を中止」で止めてから選んでください。', ui.ButtonSet.OK);
+  if (tidyBlockedByRun_()) {
+    alertTidyBlockedByRun_(ui);
     return;
   }
-  var plan = surveyTidy_();
+  // 確認の間に作業対象が切り替わっても、始めた作品のシートだけを整える
+  var workName = getActiveWork();
+  var plan = surveyTidy_(workName);
   if (!plan) {
     ui.alert('シートがありません。先に「初期セットアップ」を実行してください');
     return;
@@ -59,15 +59,31 @@ function tidyData() {
   );
   if (answer !== ui.Button.OK) return;
 
-  // 画面を開いている間に書かれた値を戻さないよう、読み直した行で整える
-  var fresh = surveyTidy_();
-  if (!fresh || describeTidyPlan(fresh).join('\n') !== lines.join('\n')) {
+  if (getActiveWork() !== workName) {
+    ui.alert('作業対象の作品が変わりました',
+      '確認の画面を開いている間に、作業対象の作品が「' + workName + '」から変わりました。整えていません。\n' +
+      '整える作品を選び直してから、もう一度「データを整える」を選んでください。', ui.ButtonSet.OK);
+    return;
+  }
+  // 画面を開いている間に書かれた値を戻さないよう、ロックの中で読み直した行で整える。
+  // 読み直しから書き戻しまでの間に、ビューワーの保存などが割り込まないようにする
+  var outcome = withNovelEditLock_(function () {
+    if (tidyBlockedByRun_()) return { blocked: true };
+    var fresh = surveyTidy_(workName);
+    if (!fresh || describeTidyPlan(fresh).join('\n') !== lines.join('\n')) return { changed: true };
+    return { done: applyTidy_(fresh) };
+  });
+  if (outcome.blocked) {
+    alertTidyBlockedByRun_(ui);
+    return;
+  }
+  if (outcome.changed) {
     ui.alert('シートが変わりました',
       '画面を開いている間に、コマのシートが変わりました。もう一度「データを整える」を選んでください。',
       ui.ButtonSet.OK);
     return;
   }
-  var done = applyTidy_(fresh);
+  var done = outcome.done;
   clearViewerCache();
   SpreadsheetApp.getActiveSpreadsheet().toast(
     'panels ' + done.panels + '行に整理 / pages ' + done.pagesRemoved + '行を削除' +
@@ -86,10 +102,9 @@ function tidyData() {
  * @return {?Object} 調査結果。シートが無ければ null
  * @private
  */
-function surveyTidy_() {
-  var spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  var panelsSheet = panelsSheetFor_(null);
-  var pagesSheet = pagesSheetFor_(null);
+function surveyTidy_(workName) {
+  var panelsSheet = panelsSheetFor_(workName);
+  var pagesSheet = pagesSheetFor_(workName);
   if (!panelsSheet || !pagesSheet) return null;
 
   var duplicatePanels = findDuplicateRows_(
@@ -117,7 +132,7 @@ function surveyTidy_() {
 
   var ordered = compactPanelRows(remaining);
   var komaNumbers = assignKomaNumbers(ordered);
-  var images = surveyDuplicateImages_();
+  var images = surveyDuplicateImages_(workName);
 
   return {
     panelsSheet: panelsSheet,
@@ -196,4 +211,16 @@ function readPanelRows_(sheet) {
  */
 function panelIdSequence_(rows) {
   return rows.map(function (row) { return row.panelId; }).join(',');
+}
+
+/** コマ検出・AI分析・小説の処理の途中（自動の再開の待ちを含む）か。 @private */
+function tidyBlockedByRun_() {
+  return Boolean(getDetectProgress() || getAnnotateProgress() || currentNovelRun_());
+}
+
+/** 処理の途中なので整えないことを知らせる。 @private */
+function alertTidyBlockedByRun_(ui) {
+  ui.alert('処理の途中なので、整えません',
+    'コマ検出か AI分析が途中です（自動の再開の待ちを含む）。終わってから選ぶか、' +
+    '「実行中の処理を中止」で止めてから選んでください。', ui.ButtonSet.OK);
 }
