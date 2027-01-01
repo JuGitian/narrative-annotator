@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs',
+  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'Background.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -6551,6 +6551,184 @@ test('背景史の語彙: 初期セットアップで語彙のシートを見出
   vm.runInContext('setupSheets()', context);
 
   assert.deepStrictEqual(sheet.rows[0].slice(0, 3), ['物語内容', '架空の大', '架空の小']);
+});
+
+// ---- 背景史の分析のシート（JUL-650 の②） ----
+
+const BG_KINDS = ['_bg_links', '_bg_chains', '_bg_stories', '_bg_scenes'];
+
+test('背景史のシート: 作品ごとに 4 種類を、見出しつきで作る（作品・確認済・deleted・ID の列がある）', () => {
+  const context = defaultContext();
+  BG_KINDS.forEach((kind) => {
+    vm.runInContext('backgroundSheetFor_(' + JSON.stringify(kind) + ', ' + JSON.stringify(WORK) + ')', context);
+    const sheet = context.__sheets[kind + '_' + WORK];
+    assert.ok(sheet, kind + ' のシートがある');
+    // 偽のシートは新しいシートの幅の分だけ空の欄を持つので、右の空を除いて比べる
+    const headers = Array.from(sheet.rows[-1]).filter((h) => h !== '');
+    ['作品', 'deleted'].forEach((name) => assert.ok(headers.includes(name), kind + ' に ' + name));
+    assert.deepStrictEqual(headers, Array.from(vm.runInContext('BACKGROUND_SHEET_HEADERS[' + JSON.stringify(kind) + ']', context)));
+  });
+  ['_bg_links', '_bg_stories', '_bg_scenes'].forEach((kind) => {
+    const headers = vm.runInContext('BACKGROUND_SHEET_HEADERS[' + JSON.stringify(kind) + ']', context);
+    assert.ok(headers.includes('確認済'), kind + ' に確認済');
+  });
+  assert.throws(() => vm.runInContext("backgroundSheetFor_('panels', " + JSON.stringify(WORK) + ')', context), /背景史/);
+});
+
+test('背景史のシート: 2 度目は作り直さず、同じシートを返す（入れた行は残る）', () => {
+  const context = defaultContext();
+  vm.runInContext("backgroundSheetFor_('_bg_chains', " + JSON.stringify(WORK) + ')', context);
+  context.__sheets['_bg_chains_' + WORK].rows[0] = ['c1', '甲', '架空の連鎖', '', '', 'FALSE', WORK];
+  vm.runInContext("backgroundSheetFor_('_bg_chains', " + JSON.stringify(WORK) + ')', context);
+  assert.strictEqual(context.__sheets['_bg_chains_' + WORK].rows[0][0], 'c1');
+});
+
+test('頒布用に初期化: データを渡すときも、背景史の分析のシートは配らない（語彙のシートは残す）', () => {
+  const context = defaultContext();
+  vm.runInContext('setupSheets()', context);
+  BG_KINDS.forEach((kind) => vm.runInContext('backgroundSheetFor_(' + JSON.stringify(kind) + ', ' + JSON.stringify(WORK) + ')', context));
+  vm.runInContext('removeResumeTriggers_ = function () {};', context);
+  context.__alertAnswers.push('YES');
+
+  vm.runInContext('prepareForDistribution()', context);
+
+  BG_KINDS.forEach((kind) => assert.ok(!context.__sheets[kind + '_' + WORK], kind + ' は消える'));
+  assert.ok(context.__sheets._background_categories, '語彙のシートは残る');
+});
+
+// ---- 背景史の従来データの取り込み（JUL-650 の③）。値はすべて架空 ----
+
+const tsv = (rows) => rows.map((row) => row.join('\t')).join('\n') + '\n';
+const BG_SOURCE_LINK_HEADERS = ['作品', '連鎖ID', '背景史主体', '連鎖名', 'シーン', '背景史ID', '関連描写ID', '追加ID',
+  '中カテゴリ', '小カテゴリ', '物語内容大', '物語内容小', '描写手法大', '描写手法小', '機能大', '機能小', '受容大', '受容小', '描写の文章'];
+const bgSourceLink = (work, chain, scene) => [work, chain, '甲', '架空の連鎖', scene, '', '', '', '導入', '日常',
+  '甲の出来事', '甲の一', '', '', '', '', '', '', ''];
+
+/** マイドライブ直下に「背景史_従来データ」フォルダと、正規化済みの TSV 4 つを置く。控えの作成も記録する。 */
+function backgroundImportContext(works) {
+  const context = defaultContext();
+  const files = {
+    '背景史連鎖.tsv': tsv([BG_SOURCE_LINK_HEADERS, ...works.flatMap((w) => [bgSourceLink(w, 'c1', 3), bgSourceLink(w, 'c1', 3), bgSourceLink(w, 'c1', 4)])]),
+    '連鎖一覧.tsv': tsv([['作品', '連鎖ID', '背景史主体', '連鎖名', '類型', 'シーン数'], ...works.map((w) => [w, 'c1', '甲', '架空の連鎖', '解消', 3])]),
+    '背景史物語.tsv': tsv([['作品', '登場人物', '背景史シーン', '文章', '出典', '主語', '中カテゴリ', '小カテゴリ', '目的語', 'シーンの登場人物', '備考', '第二分析の値'],
+      ...works.map((w) => [w, '甲', 1, '架空の文章', '1:第1話:3', '甲', '導入', '日常', '', '甲', '', ''])]),
+    '本編シーン.tsv': tsv([['作品', '巻数', 'タイトル', 'シーン', '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考', '全編シーン'],
+      ...works.flatMap((w) => [[w, 1, '第1話', 1, '甲', '導入', '日常', '', '', 1], [w, 1, '第1話', 2, '甲', '導入', '日常', '', '', 2]])])
+  };
+  const folder = {
+    getFilesByName: (name) => {
+      let done = !(name in files);
+      return { hasNext: () => !done, next: () => { done = true; return { getBlob: () => ({ getDataAsString: () => files[name] }) }; } };
+    }
+  };
+  context.__bgFiles = files;
+  const copies = [];
+  context.__copies = copies;
+  const drive = context.DriveApp;
+  context.DriveApp = Object.assign({}, drive, {
+    getRootFolder: () => ({
+      getFoldersByName: (name) => {
+        let done = name !== '背景史_従来データ' || context.__noBgFolder;
+        return { hasNext: () => !done, next: () => { done = true; return folder; } };
+      }
+    }),
+    getFileById: (id) => ({ makeCopy: (name) => { copies.push(name); return { getUrl: () => 'https://example/copy' }; } })
+  });
+  return context;
+}
+
+const bgSheetRows = (context, kind, work) => {
+  const sheet = context.__sheets[kind + '_' + work];
+  return sheet ? sheet.rows.filter((row) => row && row.some((v) => v !== '' && v !== undefined)) : [];
+};
+
+test('背景史の取り込み: 登録済みの作品に 4 種類を取り込み、控えを先に取り、件数の照合を見せる', () => {
+  const context = backgroundImportContext([WORK]);
+  context.__alertAnswers.push('OK');
+
+  vm.runInContext('importLegacyBackground()', context);
+
+  assert.strictEqual(context.__copies.length, 1, '書く前に控えを取る');
+  assert.strictEqual(bgSheetRows(context, '_bg_links', WORK).length, 3);
+  assert.strictEqual(bgSheetRows(context, '_bg_chains', WORK).length, 1);
+  assert.strictEqual(bgSheetRows(context, '_bg_stories', WORK).length, 1);
+  assert.strictEqual(bgSheetRows(context, '_bg_scenes', WORK).length, 2);
+  assert.match(lastAlert(context), /件数はすべて一致/);
+});
+
+test('背景史の取り込み: 2 度流しても行は増えない', () => {
+  const context = backgroundImportContext([WORK]);
+  context.__alertAnswers.push('OK', 'OK');
+
+  vm.runInContext('importLegacyBackground()', context);
+  vm.runInContext('importLegacyBackground()', context);
+
+  assert.strictEqual(bgSheetRows(context, '_bg_links', WORK).length, 3);
+  assert.strictEqual(bgSheetRows(context, '_bg_scenes', WORK).length, 2);
+  assert.match(lastAlert(context), /件数はすべて一致/);
+});
+
+test('背景史の取り込み: 取り消しなら、控えも取らず何も書かない', () => {
+  const context = backgroundImportContext([WORK]);
+  context.__alertAnswers.push('CANCEL');
+
+  vm.runInContext('importLegacyBackground()', context);
+
+  assert.strictEqual(context.__copies.length, 0);
+  assert.strictEqual(bgSheetRows(context, '_bg_links', WORK).length, 0);
+});
+
+test('背景史の取り込み: 未登録の作品は名前を示して聞き、「いいえ」ならその作品を飛ばす（黙って登録しない）', () => {
+  const context = backgroundImportContext([WORK, '未登録の作品']);
+  context.__alertAnswers.push('NO');
+
+  vm.runInContext('importLegacyBackground()', context);
+
+  assert.match(context.__alerts[0], /未登録の作品/);
+  assert.strictEqual(bgSheetRows(context, '_bg_links', WORK).length, 3);
+  assert.ok(!context.__sheets['_bg_links_未登録の作品'], '未登録の作品のシートは作らない');
+  assert.strictEqual(vm.runInContext("findWork_('未登録の作品')", context), null);
+});
+
+test('背景史の取り込み: 「はい」なら未登録の作品を登録してから取り込み、作業対象の作品は変えない', () => {
+  const context = backgroundImportContext([WORK, '未登録の作品']);
+  const registered = [];
+  vm.runInContext(`registerWork_ = function (name, kind) {
+    __registered.push(name);
+    var sheet = ensureWorksSheet_();
+    var values = new Array(WORKS_HEADERS.length).fill('');
+    values[WORKS_COL.NAME - 1] = name; values[WORKS_COL.SUFFIX - 1] = name;
+    sheet.getRange(firstEmptyWorkRow_(sheet), 1, 1, WORKS_HEADERS.length).setValues([values]);
+    setActiveWork(name); resetWorkSuffixCache_();
+  };`, Object.assign(context, { __registered: registered }));
+  const active = vm.runInContext('getActiveWork()', context);
+  context.__alertAnswers.push('YES');
+
+  vm.runInContext('importLegacyBackground()', context);
+
+  assert.deepStrictEqual(registered, ['未登録の作品']);
+  assert.strictEqual(bgSheetRows(context, '_bg_links', '未登録の作品').length, 3);
+  assert.strictEqual(vm.runInContext('getActiveWork()', context), active, '作業対象の作品は戻す');
+});
+
+test('背景史の取り込み: フォルダか TSV が無ければ、置き場所と名前を示して止める（控えも取らない）', () => {
+  const context = backgroundImportContext([WORK]);
+  context.__noBgFolder = true;
+  vm.runInContext('importLegacyBackground()', context);
+  assert.match(lastAlert(context), /背景史_従来データ/);
+
+  const other = backgroundImportContext([WORK]);
+  delete other.__bgFiles['本編シーン.tsv'];
+  vm.runInContext('importLegacyBackground()', other);
+  assert.match(lastAlert(other), /本編シーン\.tsv/);
+  assert.strictEqual(other.__copies.length, 0);
+});
+
+test('背景史の取り込み: メニューの「背景史」にある', () => {
+  const context = defaultContext();
+  topMenuItems(context);
+  const menu = context.__allMenus.find((m) => m.title === '背景史');
+  assert.ok(menu && menu.items.some((item) => item.handler === 'importLegacyBackground'));
 });
 
 let failed = 0;

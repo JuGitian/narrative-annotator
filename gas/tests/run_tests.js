@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -3224,6 +3224,74 @@ test('背景史の検査: 語彙に無い大・小と、選んだ大の下に無
     { majors: ['誤字の大'], minors: ['無い小'], misplaced: ['乙の一'] });
   // 要素をまたいだ語も語彙外（物語内容の欄に描写手法の語）
   assert.deepStrictEqual(norm(context.backgroundOutOfVocabulary(vocab, 'content', '丙の手法', '')).majors, ['丙の手法']);
+});
+
+// ---- 背景史の従来データの取り込み（BackgroundImportLogic.gs、JUL-650 の③）。値はすべて架空 ----
+
+test('背景史の取り込み: TSV を読む（CRLF・引用符で囲んだ改行とタブ・二重の引用符・末尾の空行）', () => {
+  const text = '作品\t文章\r\n架空\t"一行目\n二行目\tタブ"\r\n架空\t"引用符 ""あり"""\n\n';
+  assert.deepStrictEqual(norm(context.parseBackgroundTsv(text)),
+    [['作品', '文章'], ['架空', '一行目\n二行目\tタブ'], ['架空', '引用符 "あり"']]);
+});
+
+const BG_LINK_SOURCE = ['作品', '連鎖ID', '背景史主体', '連鎖名', 'シーン', '背景史ID', '関連描写ID', '追加ID',
+  '中カテゴリ', '小カテゴリ', '物語内容大', '物語内容小', '描写手法大', '描写手法小', '機能大', '機能小', '受容大', '受容小', '描写の文章'];
+const bgLink = (work, chain, scene, extra) => {
+  const row = Object.assign({ '作品': work, '連鎖ID': chain, '背景史主体': '甲', '連鎖名': '架空の連鎖', 'シーン': scene,
+    '中カテゴリ': '導入', '小カテゴリ': '日常' }, extra);
+  return BG_LINK_SOURCE.map((h) => (row[h] === undefined ? '' : row[h]));
+};
+
+test('背景史の取り込み: 作品ごとにシートの列の並びに直し、確認済にし、重なる行は出てくる順の番号で見分ける鍵を付ける', () => {
+  const plan = norm(context.backgroundImportRows('_bg_links', BG_LINK_SOURCE, [
+    bgLink('甲作', 'c1', 3), bgLink('甲作', 'c1', 3), bgLink('甲作', 'c1', 4), bgLink('乙作', 'c1', 3)]));
+  const headers = norm(context.BACKGROUND_SHEET_HEADERS._bg_links);
+  const col = (name) => headers.indexOf(name);
+  assert.deepStrictEqual(Object.keys(plan.byWork), ['甲作', '乙作']);
+  const rows = plan.byWork['甲作'];
+  assert.strictEqual(rows.length, 3, '全列が同じ行も残す（件数を合わせる）');
+  assert.deepStrictEqual(rows.map((r) => r[col('link_id')]), ['甲作|c1|3#1', '甲作|c1|3#2', '甲作|c1|4#1']);
+  assert.ok(rows.every((r) => r[col('確認済')] === true && r[col('deleted')] === false && r[col('作品')] === '甲作'));
+  assert.strictEqual(rows[0][col('シーン')], 3);
+  assert.strictEqual(rows[0][col('備考')], '', 'ツールは備考に書かない');
+});
+
+test('背景史の取り込み: 連鎖の一覧は（作品・連鎖ID）で、本編シーンは（作品・全編シーン）で見分ける', () => {
+  const chains = norm(context.backgroundImportRows('_bg_chains', ['作品', '連鎖ID', '背景史主体', '連鎖名', '類型', 'シーン数'],
+    [['甲作', 'c1', '甲', '架空', '解消,回復', 2]]));
+  const chainHeaders = norm(context.BACKGROUND_SHEET_HEADERS._bg_chains);
+  assert.strictEqual(chains.byWork['甲作'][0][chainHeaders.indexOf('類型')], '解消,回復');
+  assert.deepStrictEqual(chains.ids['甲作'], ['甲作|c1']);
+  const scenes = norm(context.backgroundImportRows('_bg_scenes', ['作品', '巻数', 'タイトル', 'シーン', '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考', '全編シーン'],
+    [['甲作', 1, '第1話', 1, '甲', '導入', '日常', '', '元の備考', 1]]));
+  const sceneHeaders = norm(context.BACKGROUND_SHEET_HEADERS._bg_scenes);
+  assert.strictEqual(scenes.byWork['甲作'][0][sceneHeaders.indexOf('scene_id')], '甲作|1');
+  assert.strictEqual(scenes.byWork['甲作'][0][sceneHeaders.indexOf('備考')], '元の備考', '元のデータの備考は移す');
+});
+
+test('背景史の取り込み: 元の列が足りなければ止め、作品の空の行は理由つきで返す', () => {
+  assert.throws(() => context.backgroundImportRows('_bg_links', ['作品', '連鎖ID'], []), /シーン/);
+  const plan = norm(context.backgroundImportRows('_bg_links', BG_LINK_SOURCE, [bgLink('', 'c1', 3)]));
+  assert.deepStrictEqual(plan.byWork, {});
+  assert.deepStrictEqual(plan.errors.map((e) => e.row), [2]);
+});
+
+test('背景史の取り込み: 何度流しても重ならない（シートにある鍵の行は足さない。消した行も足し直さない）', () => {
+  const plan = context.backgroundImportRows('_bg_links', BG_LINK_SOURCE, [bgLink('甲作', 'c1', 3), bgLink('甲作', 'c1', 4)]);
+  const headers = norm(context.BACKGROUND_SHEET_HEADERS._bg_links);
+  const existing = [plan.byWork['甲作'][0].slice()];
+  existing[0][headers.indexOf('deleted')] = true;
+  const add = norm(context.backgroundRowsToAppend('_bg_links', plan.byWork['甲作'], existing));
+  assert.deepStrictEqual(add.map((r) => r[headers.indexOf('link_id')]), ['甲作|c1|4#1']);
+});
+
+test('背景史の取り込み: 作品ごとの件数を、元のデータとシートで照合する（消した行は数えない）', () => {
+  const result = norm(context.backgroundCountCheck({ '甲作': 3, '乙作': 1 }, { '甲作': 3, '乙作': 0, '丙作': 2 }));
+  assert.deepStrictEqual(result, {
+    ok: false,
+    rows: [{ work: '甲作', source: 3, sheet: 3, ok: true }, { work: '乙作', source: 1, sheet: 0, ok: false },
+      { work: '丙作', source: 0, sheet: 2, ok: false }]
+  });
 });
 
 let failed = 0;

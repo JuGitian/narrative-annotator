@@ -31,6 +31,10 @@ function onOpen() {
     .addItem('段落のビューワーを開く', 'openNovelViewer')
     .addItem('AI と人の値を比べる', 'compareAiWithSheet');
 
+  // 背景史分析（JUL-650）。画面・検査・書き出しは、この下に足していく
+  var background = ui.createMenu('背景史')
+    .addItem('従来データを取り込む', 'importLegacyBackground');
+
   var admin = ui.createMenu('管理')
     .addItem('初期セットアップ', 'setupSheets')
     .addItem('人手修正を破棄（AI検出値に戻す）', 'revertManualBboxes')
@@ -55,6 +59,7 @@ function onOpen() {
     .addItem('AIで物語構造を分析', 'runAnnotation')
     .addItem('ページ画像を取り込む', 'importPageImages')
     .addSubMenu(novel)
+    .addSubMenu(background)
     .addItem('実行中の処理を中止', 'cancelAllProcesses')
     .addSeparator()
     .addItem('処理の状況を確認', 'showDetectionStatus')

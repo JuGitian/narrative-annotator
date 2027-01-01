@@ -19,8 +19,9 @@
 // _gold は評価セットの正解の入力シート（GoldSheet.gs）。作品を消す・頒布用に初期化する
 // ときに一緒に消えるよう、作品ごとのシートとして扱う。_ai_compare は AI と人の値の
 // 比較で直された所の一覧（AiCompare.gs）で、同じ理由でここに入れる
+// 背景史の分析のシート（BackgroundLogic.gs の BACKGROUND_SHEET_KINDS）も作品ごと
 var WORK_SHEET_KINDS = ['panels', 'pages', 'chapters', '_characters', '_gold', 'paragraphs',
-  '_ai_compare'];
+  '_ai_compare', '_bg_links', '_bg_chains', '_bg_stories', '_bg_scenes'];
 
 var CHARACTERS_HEADERS = ['名前', '別名', '特徴', '初出ページ'];
 
@@ -172,6 +173,13 @@ function initializeWorkSheet_(kind, sheet) {
     writeHeaders_(sheet, AI_COMPARE_HEADERS);
     ensureDataRows_(sheet, 1);
     sheet.setFrozenRows(1);
+  } else if (BACKGROUND_SHEET_HEADERS[kind]) {
+    writeHeaders_(sheet, BACKGROUND_SHEET_HEADERS[kind]);
+    ensureDataRows_(sheet, 1);
+    sheet.setFrozenRows(1);
+    // 行の鍵は取り込みと書き出しの突き合わせ用。分析者は触らないので隠す
+    var idColumn = BACKGROUND_SHEET_HEADERS[kind].filter(function (h) { return /_id$/.test(h); })[0];
+    if (idColumn) sheet.hideColumns(BACKGROUND_SHEET_HEADERS[kind].indexOf(idColumn) + 1);
   } else if (kind === 'paragraphs') {
     writeHeaders_(sheet, PARAGRAPHS_HEADERS);
     ensureDataRows_(sheet, 1);
@@ -192,6 +200,17 @@ function chaptersSheetFor_(work) { return workSheetFor_('chapters', work); }
 
 /** 登場人物のシートを返す。 */
 function charactersSheetFor_(work) { return workSheetFor_('_characters', work); }
+
+/**
+ * 背景史の分析のシートを返す（無ければ見出しつきで作る）。
+ * @param {string} kind BACKGROUND_SHEET_KINDS のどれか
+ * @param {string} work 作品名
+ * @return {GoogleAppsScript.Spreadsheet.Sheet} シート
+ */
+function backgroundSheetFor_(kind, work) {
+  if (BACKGROUND_SHEET_KINDS.indexOf(kind) < 0) throw new Error('背景史のシートの種類ではありません: ' + kind);
+  return workSheetFor_(kind, work);
+}
 
 /** 小説の段落のシートを返す。 */
 function paragraphsSheetFor_(work) {

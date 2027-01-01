@@ -101,6 +101,8 @@ function prepareForDistribution() {
     deleteWorkSheetsOfKind_('_ai_compare');
     // 小説の段落のシートは本文の冒頭を含むので、データを渡す場合も配らない
     deleteWorkSheetsOfKind_('paragraphs');
+    // 背景史の分析は研究室の分析データなので、データを渡す場合も配らない（語彙のシートは配る）
+    BACKGROUND_SHEET_KINDS.forEach(function (kind) { deleteWorkSheetsOfKind_(kind); });
   }
 
   var scriptProps = PropertiesService.getScriptProperties();
