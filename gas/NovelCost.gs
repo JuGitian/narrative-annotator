@@ -176,6 +176,10 @@ function openCostMeter_(work, estimateYen, startRatio, keys) {
       var usd = result && result.usage ? Number(result.usage.cost_usd) : 0;
       var expected = estimate(chunk);
       var yen = usd > 0 ? usd * NOVEL_YEN_PER_USD : expected;
+      // 一部の呼び出しで使用量が取れなければ、その割合だけ見込みで補う（少なく数えないため）
+      var calls = usd > 0 ? Number(result.usage.calls) || 0 : 0;
+      var missing = usd > 0 ? Number(result.usage.missing_calls) || 0 : 0;
+      if (calls > 0 && missing > 0) yen += expected * Math.min(1, missing / calls);
       // 作品のモデルが空なら、API が実際に使ったモデルで見積もり直す
       if (result && novelModelPrice(result.model, day)) model = result.model;
       actual += yen;

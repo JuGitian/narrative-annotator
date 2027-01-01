@@ -40,6 +40,25 @@ class TestCollectUsage:
             "thinking_tokens": 400_000, "cost_usd": 2.8,
         }
 
+    def test_counts_the_calls_without_usage(self) -> None:
+        """使用量の無い応答があれば、その数と全体の回数を返す（呼び出し側が見込みで補う）。"""
+        with collect_usage() as usage:
+            log_usage("gemini-3.5-flash-lite", "x", _response(1_000_000, 0))
+            log_usage("gemini-3.5-flash-lite", "x", SimpleNamespace(usage_metadata=None, text=""))
+
+        total = usage.total()
+        assert total is not None
+        assert total["cost_usd"] == 0.3
+        assert total["calls"] == 2
+        assert total["missing_calls"] == 1
+
+    def test_is_none_when_no_call_had_usage(self) -> None:
+        """1 件も使用量が無ければ None のまま（呼び出し側は全部を見込みで数える）。"""
+        with collect_usage() as usage:
+            log_usage("gemini-3.5-flash-lite", "x", SimpleNamespace(usage_metadata=None, text=""))
+
+        assert usage.total() is None
+
     def test_is_none_when_nothing_was_recorded(self) -> None:
         with collect_usage() as usage:
             pass

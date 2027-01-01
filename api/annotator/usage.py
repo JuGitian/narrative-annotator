@@ -45,13 +45,22 @@ class UsageCollector:
 
     def __init__(self) -> None:
         self.records: list[dict] = []
+        # 応答に使用量が無かった呼び出しの数（費用はかかったが、額が分からない）
+        self.missing = 0
 
     def total(self) -> dict | None:
-        """使用量の合計。1件も無ければ None（使用量が分からない）。"""
+        """使用量の合計。1件も無ければ None（使用量が分からない）。
+
+        使用量の無い呼び出しが混ざっていれば、calls（全体の回数）と missing_calls を足す。
+        呼び出し側（GAS の費用の記録）は、その割合だけ見込みで補う。
+        """
         if not self.records:
             return None
-        total = {key: sum(record[key] for record in self.records) for key in _TOKEN_KEYS}
+        total: dict = {key: sum(record[key] for record in self.records) for key in _TOKEN_KEYS}
         total["cost_usd"] = round(sum(record["cost_usd"] for record in self.records), 6)
+        if self.missing:
+            total["calls"] = len(self.records) + self.missing
+            total["missing_calls"] = self.missing
         return total
 
 
@@ -86,6 +95,9 @@ def log_usage(model_id: str, endpoint: str, response: object) -> dict:
     """
     usage = getattr(response, "usage_metadata", None)
     if usage is None:
+        collector = _collector.get()
+        if collector is not None:
+            collector.missing += 1
         return {}
 
     input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)

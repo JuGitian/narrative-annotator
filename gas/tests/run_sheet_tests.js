@@ -6115,6 +6115,20 @@ test('分析と保存: 分析の実行中は、シーン番号の直しを保存
   assert.notStrictEqual(novelRow(context, id)[col.SCENE - 1], 99);
 });
 
+test('費用の記録: 一部の呼び出しで使用量が取れなければ、その割合だけ見込みで足す', () => {
+  // 画像 1 枚の見込み 0.28 円（5 ページで 1.4 円）。2 回のうち 1 回だけ使用量があり 0.16 円（0.001 ドル）
+  const context = novelContext({ files: [{ id: 'img-1', name: 'p001.png', content: '' }] });
+  context.__ingestFor = (payload) => ({
+    title: payload.filename, author: '', colophon: '', paragraph_count: 1, method: 'transcription',
+    usage: { cost_usd: 0.001, calls: 2, missing_calls: 1 },
+    chapters: [{ title: '', paragraphs: [{ paragraph_id: 'm-' + payload.drive_file_id, number: 1, text: 'x', kind: '地の文', rubies: [], break_before: false }] }]
+  });
+  vm.runInContext('ingestNovel()', context);
+  const record = JSON.parse(Object.values(context.__files).find((f) => f.name === '分析の費用.json').content);
+  // 0.16 円 ＋ 見込み 0.28 円の半分 0.14 円 = 0.30 円
+  assert.ok(Math.abs(record.total - 0.30) < 1e-6, JSON.stringify(record));
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
