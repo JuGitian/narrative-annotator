@@ -6,6 +6,7 @@ from api.annotator.background_pages import (
     REVIEW_HEADERS,
     build_pages_prompt,
     build_pages_schema,
+    carry_over,
     estimate_pages_input_tokens,
     parse_pages_response,
     review_rows,
@@ -141,3 +142,27 @@ def test_parse_with_given_scenes_uses_given_pages_and_fills_missing_scenes_as_no
         "渡した区切りのページを使い、無い番号は捨て、答えの無いシーンは無しで埋める"
     assert scenes[0]["has_background"] is False and scenes[0]["summary"] == ""
     assert scenes[1]["has_background"] is True
+
+
+PREV_SCENES = [
+    {"scene_no": 1, "start_page": 4, "end_page": 4, "summary": "甲が旅に出る。", "has_background": False, "links": []},
+    {"scene_no": 2, "start_page": 5, "end_page": 5, "summary": "甲が昔を思い出す。", "has_background": True,
+     "links": [{"subject": "甲", "chain_name": "故郷の火事"}, {"subject": "甲", "chain_name": "故郷の火事"}]},
+    {"scene_no": 3, "start_page": 6, "end_page": 6, "summary": "", "has_background": False, "links": []},
+]
+
+
+def test_carry_over_keeps_summaries_and_unique_chains_of_the_previous_episode() -> None:
+    carried = carry_over("第 1 話", PREV_SCENES)
+    assert carried == {"episode": "第 1 話", "summaries": ["甲が旅に出る。", "甲が昔を思い出す。"],
+                       "chains": [{"subject": "甲", "chain_name": "故郷の火事"}]}
+
+
+def test_prompt_lists_previous_episodes_and_asks_to_reuse_chain_names() -> None:
+    prompt = build_pages_prompt("作品A", VOCAB, [], PAGES, previous=[carry_over("第 1 話", PREV_SCENES)])
+    assert "【これまでの話】" in prompt and "第 1 話: 甲が旅に出る。／甲が昔を思い出す。" in prompt
+    assert "甲: 故郷の火事" in prompt and "同じ連鎖名" in prompt
+
+
+def test_prompt_without_previous_has_no_previous_section() -> None:
+    assert "【これまでの話】" not in build_pages_prompt("作品A", VOCAB, [], PAGES)

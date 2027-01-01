@@ -91,7 +91,7 @@ def build_pages_schema(vocab: dict) -> dict:
 
 
 def build_pages_prompt(work: str, vocab: dict, examples: Sequence[dict], pages: Sequence[dict],
-                       scenes: Sequence[dict] | None = None) -> str:
+                       scenes: Sequence[dict] | None = None, previous: Sequence[dict] | None = None) -> str:
     """画像の前に置く文。作品名・ページの並び・語彙・見本（ほかの作品の人の分類）。
 
     Args:
@@ -100,6 +100,7 @@ def build_pages_prompt(work: str, vocab: dict, examples: Sequence[dict], pages: 
         examples: 見本。background_llm の見本と同じ形（分類の付け方の見本で、このページとは別の作品）。
         pages: ページの並び。{page: ページ番号, panels: コマの数}。画像はこの順に続く。
         scenes: シーンの区切り（{scene_no, start_page, end_page}）。渡すと、区切りは変えずに番号ごとに判断させる。
+        previous: 前の話の引き継ぎ（carry_over の戻り値の並び）。何話にもまたがる連鎖を同じ名前でつなぐため。
     """
     lines = [
         f"作品: {work}",
@@ -109,6 +110,12 @@ def build_pages_prompt(work: str, vocab: dict, examples: Sequence[dict], pages: 
         "【背景史の語彙】",
         _vocabulary_text(vocab),
     ]
+    if previous:
+        lines += ["", "【これまでの話】（画像は見せません。要約と、すでに見つかった背景史の連鎖です）"]
+        lines += [f"{p['episode']}: " + "／".join(p["summaries"]) for p in previous]
+        chains = list(dict.fromkeys(f"{c['subject']}: {c['chain_name']}" for p in previous for c in p["chains"]))
+        if chains:
+            lines += ["これまでの連鎖（同じ過去の出来事なら、同じ連鎖名を使ってください）:"] + chains
     if scenes:
         lines += ["", "【シーンの区切り】この区切りは変えずに、番号ごとに 1 つずつ答えてください"
                   "（scene_no はこの番号、start_page と end_page はこの表のとおり）:"]
@@ -117,6 +124,25 @@ def build_pages_prompt(work: str, vocab: dict, examples: Sequence[dict], pages: 
         lines += ["", "【分類の付け方の見本（ほかの作品で人が付けたもの。この作品のページではありません）】"]
         lines += [_example_text(example) for example in examples]
     return "\n".join(lines)
+
+
+def carry_over(episode: str, scenes: Sequence[dict]) -> dict:
+    """前の話の答えから、次の話へ渡すもの（要約と、主体ごとの連鎖名）を作る。
+
+    Args:
+        episode: 話の名前（例: 「第 1 話」）。
+        scenes: parse_pages_response の戻り値。
+
+    Returns:
+        {episode, summaries: 空でない要約の並び, chains: 重なりを除いた {subject, chain_name} の並び}
+    """
+    chains: list[dict] = []
+    for scene in scenes:
+        for link in scene["links"]:
+            chain = {"subject": link["subject"], "chain_name": link["chain_name"]}
+            if chain not in chains:
+                chains.append(chain)
+    return {"episode": episode, "summaries": [s["summary"] for s in scenes if s["summary"]], "chains": chains}
 
 
 def estimate_pages_input_tokens(image_count: int, text: str) -> int:

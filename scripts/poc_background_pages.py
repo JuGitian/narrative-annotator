@@ -25,7 +25,7 @@ from PIL import ImageDraw, ImageFont
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from api.annotator.background_pages import (  # noqa: E402
-    PAGES_SYSTEM_PROMPT, REVIEW_HEADERS, build_pages_prompt, build_pages_schema,
+    PAGES_SYSTEM_PROMPT, REVIEW_HEADERS, build_pages_prompt, build_pages_schema, carry_over,
     estimate_pages_input_tokens, pages_from_panels, parse_pages_response, review_rows,
 )
 from api.annotator.vertex import create_client, estimate_cost_usd  # noqa: E402
@@ -62,6 +62,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--panels", type=Path, required=True, help="コマの行の JSON（見出しの名前をキー）")
     parser.add_argument("--vocab", type=Path, required=True, help="背景史の語彙の JSON")
     parser.add_argument("--examples", type=Path, help="見本の JSON（ほかの作品の人の分類）")
+    parser.add_argument("--previous", type=Path, nargs="*", default=[],
+                        help="前の話の carry.json（この道具が --out に書くもの）。古い話から順に")
+    parser.add_argument("--episode", default="", help="この話の名前（carry.json に書く。例: 第 2 話）")
     parser.add_argument("--scenes", type=Path, help="シーンの区切りの JSON（{scene_no, start_page, end_page} の並び）")
     parser.add_argument("--out", type=Path, required=True, help="結果を書くフォルダ（リポジトリの外）")
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -79,7 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     examples = json.loads(args.examples.read_text(encoding="utf-8")) if args.examples else []
     pages, panel_ids = pages_from_panels(json.loads(args.panels.read_text(encoding="utf-8")), first, last)
     given = json.loads(args.scenes.read_text(encoding="utf-8")) if args.scenes else None
-    prompt = build_pages_prompt(args.work, vocab, examples, pages, scenes=given)
+    previous = [json.loads(path.read_text(encoding="utf-8")) for path in args.previous]
+    prompt = build_pages_prompt(args.work, vocab, examples, pages, scenes=given, previous=previous)
     schema = build_pages_schema(vocab)
 
     input_tokens = estimate_pages_input_tokens(len(pages), PAGES_SYSTEM_PROMPT + prompt + json.dumps(schema))
@@ -124,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "raw.json").write_text(response.text or "", encoding="utf-8")
     scenes = parse_pages_response(json.loads(response.text), vocab, pages, given=given)
+    (args.out / "carry.json").write_text(
+        json.dumps(carry_over(args.episode or f"{args.pages} ページ", scenes), ensure_ascii=False), encoding="utf-8")
     rows = review_rows(args.work, scenes, panel_ids)
     (args.out / "review.json").write_text(json.dumps({"headers": REVIEW_HEADERS, "rows": rows}, ensure_ascii=False),
                                           encoding="utf-8")
