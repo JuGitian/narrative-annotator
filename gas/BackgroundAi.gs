@@ -419,3 +419,164 @@ function backgroundAiResultText_(result) {
     (result.stopped ? result.stopped + '\n続きは、もう一度選ぶと、記録の無いシーンから当てます。\n' : '') +
     '下書きは、背景史を付ける画面で確かめて、確認済にしてください。';
 }
+
+// ---- 精度を測る（開発と精度の確認の枠を使う） ----
+
+// 結果の記録（文書のプロパティ。backgroundEvalReportText に渡す形の JSON）
+var BACKGROUND_AI_EVAL_KEY = 'BACKGROUND_AI_EVAL';
+// 答え合わせの作品ごとに当てるシーンの数（費用の枠に収めるため、等間隔に抜き出す）
+var BACKGROUND_AI_EVAL_SCENES = 60;
+// 見本に使う作品の数と、見本の数
+var BACKGROUND_AI_EVAL_EXAMPLE_WORKS = 1;
+var BACKGROUND_AI_EVAL_EXAMPLES = { linked: 3, none: 3 };
+
+var BACKGROUND_AI_EVAL_TITLE = '背景史の AI の精度を測る';
+
+/**
+ * メニュー: 背景史のある作品を、見本の作品と答え合わせの作品に分け、答え合わせの作品のシーンを AI に当てさせて、
+ * 人の行と比べる。シートは変えない（下書きも記録も書かない）。使った額は、開発と精度の確認の額として数える。
+ */
+function measureBackgroundAiAccuracy() {
+  if (stopIfNotMigrated_()) return;
+  var ui = SpreadsheetApp.getUi();
+  var works = readWorks().filter(function (work) { return backgroundAiHasHumanRows_(work.name); });
+  if (works.length < 2) {
+    ui.alert(BACKGROUND_AI_EVAL_TITLE, '背景史の行のある作品が 2 つ以上要ります（見本と答え合わせを、作品の単位で分けるため）。',
+      ui.ButtonSet.OK);
+    return;
+  }
+  var split = backgroundEvalSplit(works.map(function (work) { return work.name; }), BACKGROUND_AI_EVAL_EXAMPLE_WORKS);
+  var byName = {};
+  works.forEach(function (work) { byName[work.name] = work; });
+  var prepared = prepareBackgroundEval_(split, byName);
+  var day = novelCostDay_();
+  var limits = readBackgroundAiLimits_();
+  var ledger = backgroundCostLedger(readBackgroundAiLedger_(), day);
+  var estimate = prepared.batches.reduce(function (sum, batch) { return sum + batch.estimate; }, 0);
+  var allows = backgroundCostAllows(ledger, limits, { yen: estimate, calls: prepared.batches.length, evaluation: true });
+  if (!allows.ok) {
+    ui.alert(BACKGROUND_AI_EVAL_TITLE, '始めませんでした（AI は呼んでいません）。\n' + allows.reasons.join('\n'), ui.ButtonSet.OK);
+    return;
+  }
+  var answer = ui.alert(BACKGROUND_AI_EVAL_TITLE,
+    '見本: ' + split.examples.join('、') + ' ／ 答え合わせ: ' + split.tests.join('、') + '\n' +
+    prepared.targetCount + ' シーンを当てます（AI の呼び出し ' + prepared.batches.length + ' 回）。シートは変えません。\n' +
+    '見込み: 約 ' + bgCostYen_(estimate) + ' 円（開発と精度の確認の合計 ' + bgCostYen_(ledger.evalYen) + ' 円 / 上限 ' +
+    limits.evalTotal + ' 円）。始めますか？', ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return;
+
+  var predicted = {};
+  var spent = 0;
+  var stopped = '';
+  for (var i = 0; i < prepared.batches.length; i++) {
+    var batch = prepared.batches[i];
+    var now = novelCostDay_();
+    // 回ごとに上限を確かめ直して枠を押さえる（実績が見込みを超えていれば、ここで止まる）
+    var reserved = reserveBackgroundAiCost_(batch.estimate, limits, true, now, spent, batch.estimateFor);
+    if (!reserved.ok) {
+      stopped = reserved.reasons.join('\n');
+      break;
+    }
+    var response = callNovelApi_('/annotate-background', batch.payload);
+    var yen = backgroundAiActualYen(response && response.usage, response && response.model, reserved.day, batch.estimate);
+    settleBackgroundAiCost_(yen - batch.estimate, true, reserved.day);
+    spent += yen;
+    if (!response || !Array.isArray(response.scenes)) {
+      throw new Error('背景史の AI の答えが読めませんでした（使った額は記録しました）');
+    }
+    var wanted = {};
+    batch.targets.forEach(function (no) { wanted[no] = true; });
+    response.scenes.forEach(function (scene) {
+      if (!scene || !wanted[Number(scene.no)]) return;
+      predicted[bgEvalKey_(batch.work, scene.no)] = { none: scene.none, links: scene.links || [] };
+    });
+  }
+
+  var report = {
+    examples: split.examples, tests: split.tests, hasSummary: prepared.hasSummary, spent: spent,
+    a: backgroundEvalScore(prepared.truth, predicted, prepared.keys, 'A'),
+    story: backgroundEvalScore(prepared.truth, predicted, prepared.storyKeys, 'A'),
+    b: backgroundEvalScore(prepared.truth, predicted, prepared.keys, 'B')
+  };
+  var baselines = backgroundEvalBaselines(prepared.exampleTruth, prepared.keys);
+  report.allNone = backgroundEvalScore(prepared.truth, baselines.allNone, prepared.keys, 'A');
+  report.mostFrequent = backgroundEvalScore(prepared.truth, baselines.mostFrequent, prepared.keys, 'A');
+  report.measuredAt = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm');
+  PropertiesService.getDocumentProperties().setProperty(BACKGROUND_AI_EVAL_KEY, JSON.stringify(report));
+  ui.alert(BACKGROUND_AI_EVAL_TITLE, backgroundEvalReportText(report) +
+    (stopped ? '\n\n途中で止めました（そこまでの答えで数えています）。\n' + stopped : ''), ui.ButtonSet.OK);
+}
+
+/** 作品とシーンの番号をつないだ鍵（作品をまたいで数えるため）。 @private */
+function bgEvalKey_(work, no) {
+  return work + '\u0000' + no;
+}
+
+/** 人の行（AI の確認していない下書きを除く）。 @private */
+function backgroundAiHumanRows_(links) {
+  return links.filter(function (row) {
+    return !bgAiDeleted_(row) &&
+      (String(row.link_id || '').indexOf(BACKGROUND_AI_ID_PREFIX) !== 0 || bgAiConfirmed_(row));
+  });
+}
+
+/** 本編シーンと人の行のある作品か（シートは作らない）。 @private */
+function backgroundAiHasHumanRows_(workName) {
+  if (!existingWorkSheet_('_bg_scenes', workName)) return false;
+  var objects = readBackgroundObjects_(workName);
+  return backgroundAiScenes(objects._bg_scenes).length > 0 && backgroundAiHumanRows_(objects._bg_links).length > 0;
+}
+
+/**
+ * 精度を測る送る内容と、答え（人の行）を作る。鍵は bgEvalKey_ の形。
+ * @private
+ */
+function prepareBackgroundEval_(split, byName) {
+  var vocab = readBackgroundVocabularySheet_();
+  var exampleTruth = {};
+  var examples = [];
+  split.examples.forEach(function (name) {
+    var objects = readBackgroundObjects_(name);
+    var truth = backgroundAiTruth(backgroundAiHumanRows_(objects._bg_links));
+    examples = examples.concat(backgroundAiExamples(backgroundAiScenes(objects._bg_scenes), truth, BACKGROUND_AI_EVAL_EXAMPLES));
+    Object.keys(truth).forEach(function (no) { exampleTruth[bgEvalKey_(name, no)] = truth[no]; });
+  });
+  var day = novelCostDay_();
+  var prepared = { batches: [], truth: {}, keys: [], storyKeys: [], exampleTruth: exampleTruth, targetCount: 0, hasSummary: false };
+  split.tests.forEach(function (name) {
+    var work = byName[name];
+    var objects = readBackgroundObjects_(name);
+    var scenes = backgroundAiScenes(objects._bg_scenes);
+    var truth = backgroundAiTruth(backgroundAiHumanRows_(objects._bg_links));
+    var stories = backgroundAiStories(objects._bg_stories);
+    var targets = backgroundEvalSample(scenes.map(function (scene) { return scene.no; }), BACKGROUND_AI_EVAL_SCENES);
+    var inStory = {};
+    backgroundEvalStoryScenes(scenes, stories).forEach(function (no) { inStory[no] = true; });
+    targets.forEach(function (no) {
+      var key = bgEvalKey_(name, no);
+      prepared.keys.push(key);
+      if (inStory[no]) prepared.storyKeys.push(key);
+      if (bgHas_(truth, String(no))) prepared.truth[key] = truth[String(no)];
+    });
+    prepared.targetCount += targets.length;
+    if (scenes.some(function (scene) { return scene.summary !== ''; })) prepared.hasSummary = true;
+    backgroundAiBatches(scenes, targets, { size: BACKGROUND_AI_BATCH_SIZE, context: BACKGROUND_AI_CONTEXT_SCENES })
+      .forEach(function (batch) {
+        var payload = {
+          work: name, vocab: { elements: vocab.elements }, scenes: batch.scenes, stories: stories,
+          // 答え合わせでは人の行のあるシーンも当てるので、当てるシーンの行からしか分からない連鎖は渡さない
+          chains: backgroundAiChains(objects._bg_chains, objects._bg_links, batch.targets),
+          examples: examples, model: backgroundAiModel_(work),
+          max_output_tokens: backgroundAiMaxOutputTokens(batch.targets.length, backgroundAiModel_(work))
+        };
+        payload.max_input_tokens = backgroundAiMaxInputTokens(JSON.stringify(payload), JSON.stringify(payload.vocab));
+        var estimateFor = function (when) {
+          return backgroundAiEstimateYen(payload.max_input_tokens, batch.targets.length, payload.model, when);
+        };
+        prepared.batches.push({
+          work: name, payload: payload, targets: batch.targets, estimate: estimateFor(day), estimateFor: estimateFor
+        });
+      });
+  });
+  return prepared;
+}

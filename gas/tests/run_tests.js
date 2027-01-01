@@ -4007,6 +4007,39 @@ test('背景史の書き出し: 確定していない AI の下書きは既定�
   assert.deepStrictEqual(withDrafts.doc.chains[0].scenes.map((s) => s.no).sort(), [1, 2], '選べば下書きも出す（並びは行の順）');
 });
 
+
+// ---- 背景史の AI 下書きの精度の実行（JUL-650） ----
+test('背景史の AI の精度: 当てるシーンは、等間隔に決まった数だけ選ぶ（少なければ全部）', () => {
+  assert.deepStrictEqual(norm(context.backgroundEvalSample([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 4)), [1, 4, 6, 9]);
+  assert.deepStrictEqual(norm(context.backgroundEvalSample([3, 1, 2], 5)), [1, 2, 3]);
+  assert.deepStrictEqual(norm(context.backgroundEvalSample([1, 2], 0)), []);
+});
+
+test('背景史の AI の精度: 報告は A を件数つきで出し、基準線と並べる。B だけを出さない', () => {
+  const score = (accuracy, rate, answered) => ({ scenes: 10, answered, detect: { tp: 1, fp: 1, fn: 1, tn: 7, accuracy, precision: 0.5, recall: 0.5 },
+    elements: { content: { major: { compared: 2, exact: 1, rate }, minor: { compared: 2, exact: 0, rate: 0 } },
+      method: { major: { compared: 0, exact: 0, rate: 0 }, minor: { compared: 0, exact: 0, rate: 0 } },
+      function: { major: { compared: 0, exact: 0, rate: 0 }, minor: { compared: 0, exact: 0, rate: 0 } },
+      acceptance: { major: { compared: 0, exact: 0, rate: 0 }, minor: { compared: 0, exact: 0, rate: 0 } } } });
+  const text = context.backgroundEvalReportText({
+    examples: ['甲'], tests: ['乙'], hasSummary: false, spent: 3.2,
+    a: score(0.8, 0.5, 10), story: score(0.6, 0.5, 5), b: Object.assign(score(0, 1, 10), { detect: undefined }),
+    allNone: score(0.7, 0, 10), mostFrequent: score(0.2, 0.5, 10)
+  });
+  assert.match(text, /A（無しの見分けを含む）/);
+  assert.match(text, /当たる・当たらないの一致 80%（10 シーン）/);
+  assert.match(text, /すべて無し 70%/);
+  assert.match(text, /最も多い語だけ 20%/);
+  assert.match(text, /物語内容 大 50%（2 件）/);
+  assert.match(text, /物語の文章がある人物のシーン: 当たる・当たらないの一致 60%（5 シーン）/);
+  assert.match(text, /B（4 要素だけ）/);
+  assert.ok(text.indexOf('A（') < text.indexOf('B（'), 'B は A の後');
+  assert.match(text, /あらすじの無い作品なので、精度は下がります/);
+  assert.match(text, /見本: 甲 ／ 答え合わせ: 乙/);
+  assert.match(text, /3.2 円/);
+  assert.ok(!/描写手法 大/.test(text), '比べた件数の無い要素は出さない');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

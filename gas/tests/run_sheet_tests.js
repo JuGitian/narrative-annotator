@@ -7906,6 +7906,100 @@ test('背景史の AI 下書き: メニューの「背景史」にあり、頒�
   assert.ok(!context.__sheets['_bg_ai_' + WORK]);
 });
 
+// ---- 背景史の AI の精度を測る（JUL-650）。AI は偽物で、語はすべて架空 ----
+
+const BG_EVAL_OTHER = 'あの架空の作品';
+function backgroundEvalContext() {
+  const context = backgroundAiContext();
+  vm.runInContext(`ensureWorkFolders_ = function () { return { sourceFolderId: 's', pagesFolderId: 'p' }; };
+    registerWork_(${JSON.stringify(BG_EVAL_OTHER)}, ''); resetWorkSuffixCache_();`, context);
+  const putFor = (work, kind, values) => {
+    vm.runInContext('backgroundSheetFor_(' + JSON.stringify(kind) + ', ' + JSON.stringify(work) + ')', context);
+    const sheet = vm.runInContext('existingWorkSheet_(' + JSON.stringify(kind) + ', ' + JSON.stringify(work) + ')', context);
+    const headers = vm.runInContext('BACKGROUND_SHEET_HEADERS[' + JSON.stringify(kind) + ']', context);
+    sheet.rows.splice(0, Infinity, ...values.map((v) => headers.map((h) => (v[h] === undefined ? '' : v[h]))));
+  };
+  putFor(BG_EVAL_OTHER, '_bg_scenes', [1, 2, 3, 4].map((no) => ({ '全編シーン': no, '主語': '乙', '中カテゴリ': '導入',
+    '小カテゴリ': '日常の描写', scene_id: 'X' + no, deleted: false, '作品': BG_EVAL_OTHER })));
+  putFor(BG_EVAL_OTHER, '_bg_chains', [{ '連鎖ID': 'x1', '背景史主体': '乙', deleted: false, '作品': BG_EVAL_OTHER }]);
+  putFor(BG_EVAL_OTHER, '_bg_links', [{ link_id: 'XL1', '連鎖ID': 'x1', '背景史主体': '乙', 'シーン': 2, '物語内容大': '甲の出来事',
+    '物語内容小': '甲の一', '確認済': true, deleted: false, '作品': BG_EVAL_OTHER }]);
+  context.__putFor = putFor;
+  return context;
+}
+const bgEvalSaved = (context) => JSON.parse(vm.runInContext('PropertiesService.getDocumentProperties().getProperty(BACKGROUND_AI_EVAL_KEY) || "null"', context));
+
+test('背景史の AI の精度: 見本の作品と答え合わせの作品を分けて AI を呼び、シートは変えず、結果を残す', () => {
+  const context = backgroundEvalContext();
+  const before = JSON.stringify([context.__sheets['_bg_links_' + WORK].rows, context.__sheets['_bg_links_' + BG_EVAL_OTHER].rows]);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('measureBackgroundAiAccuracy()', context);
+
+  // 名前の順で先の作品（あの架空の作品）が見本、もう 1 つが答え合わせ
+  assert.ok(context.__bgCalls.length >= 1);
+  context.__bgCalls.forEach((call) => {
+    assert.strictEqual(call.body.work, WORK, '当てるのは答え合わせの作品だけ');
+    assert.strictEqual(call.body.model, 'gemini-3.5-flash-lite', '見込みに使ったモデルを送る');
+    assert.strictEqual(call.body.max_output_tokens, call.body.scenes.filter((s) => s.target).length * 300, '出力の上限を送る');
+    assert.ok(call.body.max_input_tokens >= Buffer.byteLength(JSON.stringify(call.body), 'utf8') - 30, '入力の上限を送る');
+    assert.ok(call.body.examples.every((e) => e.links.every((l) => l.chain === 'x1')), '見本は見本の作品の行だけ');
+  });
+  const targets = context.__bgCalls.flatMap((call) => call.body.scenes.filter((s) => s.target).map((s) => s.no));
+  assert.deepStrictEqual(targets, [1, 2, 3], '答え合わせでは、人の行のあるシーンも当てる');
+  assert.ok(context.__bgCalls.every((call) => !call.body.chains.some((c) => c.id === 'c1')), '当てるシーンにしか無い連鎖は渡さない');
+  assert.strictEqual(JSON.stringify([context.__sheets['_bg_links_' + WORK].rows, context.__sheets['_bg_links_' + BG_EVAL_OTHER].rows]), before);
+  assert.ok(!context.__sheets['_bg_ai_' + WORK], '精度を測るときは記録も書かない');
+
+  const ledger = bgAiLedger(context);
+  assert.ok(ledger.evalYen > 0 && ledger.evalYen === ledger.monthYen, '開発と精度の確認の額として数える');
+  const saved = bgEvalSaved(context);
+  assert.deepStrictEqual([saved.examples, saved.tests], [[BG_EVAL_OTHER], [WORK]]);
+  assert.strictEqual(saved.a.answered, 3);
+  assert.match(lastAlert(context), /A（無しの見分けを含む）/);
+});
+
+test('背景史の AI の精度: 実績が見込みを超えたら、次の回の前に上限を確かめ直して止め、そこまでの答えで報告する', () => {
+  const context = backgroundEvalContext();
+  vm.runInContext('BACKGROUND_AI_BATCH_SIZE = 1;', context);
+  const fetch = context.UrlFetchApp.fetch;
+  context.UrlFetchApp.fetch = (url, params) => {
+    const reply = JSON.parse(fetch(url, params).getContentText());
+    reply.usage = { cost_usd: 1 };  // 160 円。開発と精度の確認の上限（100 円）を 1 回で超える
+    return { getResponseCode: () => 200, getContentText: () => JSON.stringify(reply) };
+  };
+  context.__alertAnswers.push('YES');
+  vm.runInContext('measureBackgroundAiAccuracy()', context);
+  assert.strictEqual(context.__bgCalls.length, 1, '2 回目は呼ばない');
+  assert.match(lastAlert(context), /開発と精度の確認/);
+  assert.strictEqual(bgEvalSaved(context).a.answered, 1, 'そこまでの答えで数える');
+});
+
+test('背景史の AI の精度: 背景史のある作品が 2 つ無ければ、測らずに理由を示す', () => {
+  const context = backgroundAiContext();
+  vm.runInContext('measureBackgroundAiAccuracy()', context);
+  assert.strictEqual(context.__bgCalls.length, 0);
+  assert.match(lastAlert(context), /2 つ/);
+});
+
+test('背景史の AI の精度: 開発と精度の確認の合計の上限を超えるなら、聞かずに止める', () => {
+  const context = backgroundEvalContext();
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('BACKGROUND_AI_LIMIT_EVAL_TOTAL', '0')", context);
+  vm.runInContext('measureBackgroundAiAccuracy()', context);
+  assert.strictEqual(context.__bgCalls.length, 0);
+  assert.strictEqual(context.__alerts.length, 1);
+  assert.match(context.__alerts[0], /開発と精度の確認/);
+});
+
+test('背景史の AI の精度: 「いいえ」なら AI を呼ばない。メニューの「背景史」にある', () => {
+  const context = backgroundEvalContext();
+  context.__alertAnswers.push('NO');
+  vm.runInContext('measureBackgroundAiAccuracy()', context);
+  assert.strictEqual(context.__bgCalls.length, 0);
+  assert.strictEqual(bgAiLedger(context), null);
+  topMenuItems(context);
+  assert.ok(context.__allMenus.find((m) => m.title === '背景史').items.some((i) => i.handler === 'measureBackgroundAiAccuracy'));
+});
+
 // ---- 背景史を付ける画面（JUL-650 の⑤）。語はすべて架空 ----
 
 function backgroundEditorContext() {

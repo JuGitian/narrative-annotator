@@ -138,3 +138,65 @@ function backgroundEvalStoryScenes(scenes, stories) {
     });
   }).map(function (scene) { return scene.no; });
 }
+
+/**
+ * 当てるシーンを、番号の順に等間隔で count 個選ぶ（少なければ全部）。費用の枠に収めるため。
+ * @param {Array<number>} nos シーンの番号
+ * @param {number} count 選ぶ数
+ * @return {Array<number>} 選んだ番号（番号の順）
+ */
+function backgroundEvalSample(nos, count) {
+  var sorted = nos.slice().sort(function (a, b) { return a - b; });
+  if (sorted.length <= count) return sorted;
+  var picked = [];
+  for (var i = 0; i < count; i++) picked.push(sorted[Math.floor(i * sorted.length / count + 0.5)]);
+  return picked;
+}
+
+/** 割合を % の文字にする。 @private */
+function bgEvalPercent_(rate) {
+  return Math.round(rate * 100) + '%';
+}
+
+/** 要素ごとの大・小の一致（比べた件数のある物だけ）。 @private */
+function bgEvalElementLines_(score) {
+  var labels = { content: '物語内容', method: '描写手法', 'function': '機能', acceptance: '受容過程' };
+  var lines = [];
+  BACKGROUND_EVAL_ELEMENTS.forEach(function (key) {
+    [['major', '大'], ['minor', '小']].forEach(function (side) {
+      var bucket = score.elements[key][side[0]];
+      if (bucket.compared === 0) return;
+      lines.push('  ' + labels[key] + ' ' + side[1] + ' ' + bgEvalPercent_(bucket.rate) + '（' + bucket.compared + ' 件）');
+    });
+  });
+  return lines;
+}
+
+/**
+ * 精度の報告の文。A（無しの見分けを含む）を先に件数つきで出し、基準線と並べる。B は A の後に添える。
+ * @param {{examples: Array<string>, tests: Array<string>, hasSummary: boolean, spent: number, a: Object,
+ *     story: Object, b: Object, allNone: Object, mostFrequent: Object}} report backgroundEvalScore の結果など
+ * @return {string} 報告
+ */
+function backgroundEvalReportText(report) {
+  var detect = function (score) {
+    return '当たる・当たらないの一致 ' + bgEvalPercent_(score.detect.accuracy) + '（' + score.answered + ' シーン）';
+  };
+  var lines = ['見本: ' + report.examples.join('、') + ' ／ 答え合わせ: ' + report.tests.join('、'), ''];
+  lines.push('A（無しの見分けを含む）');
+  lines.push('  ' + detect(report.a) + '・適合率 ' + bgEvalPercent_(report.a.detect.precision) +
+    '・再現率 ' + bgEvalPercent_(report.a.detect.recall));
+  lines.push('  基準線: すべて無し ' + bgEvalPercent_(report.allNone.detect.accuracy) +
+    ' ／ 最も多い語だけ ' + bgEvalPercent_(report.mostFrequent.detect.accuracy));
+  lines = lines.concat(bgEvalElementLines_(report.a));
+  var frequent = bgEvalElementLines_(report.mostFrequent);
+  if (frequent.length > 0) lines.push('  基準線（最も多い語だけ）の要素:', frequent.map(function (l) { return '  ' + l; }).join('\n'));
+  lines.push('  物語の文章がある人物のシーン: ' + detect(report.story));
+  lines.push('');
+  lines.push('B（4 要素だけ）: 人が当たると決めたシーンのうち、AI も当たると答えたもの');
+  lines = lines.concat(bgEvalElementLines_(report.b));
+  lines.push('');
+  if (!report.hasSummary) lines.push('あらすじの無い作品なので、精度は下がります。');
+  lines.push('使った額: 約 ' + bgCostYen_(report.spent) + ' 円');
+  return lines.join('\n');
+}
