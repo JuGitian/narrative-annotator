@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -3161,6 +3161,69 @@ test('AI と人の比較: 登録日（日付だけ）から、どの時間帯で
   assert.strictEqual(context.aiCompareSince('2026-12-24'), '2026-12-23T10:00:00.000Z');
   assert.strictEqual(context.aiCompareSince(''), '');
   assert.strictEqual(context.aiCompareSince('よく分からない'), '');
+});
+
+// ---- 背景史の語彙（BackgroundLogic.gs、JUL-650）。語はすべて架空 ----
+
+const BG_HEADERS = ['要素', '大カテゴリ', '小カテゴリ', '説明', '典型例', '境界例'];
+const BG_ROWS = [
+  ['物語内容', '甲の出来事', '', '甲の説明', '甲の典型', '甲と乙の境'],
+  ['物語内容', '甲の出来事', '甲の一', '', '', ''],
+  ['物語内容', '甲の出来事', '甲の二', '甲の二の説明', '', ''],
+  ['物語内容', '乙の出来事', '乙の一', '', '', ''],
+  ['描写手法', '丙の手法', '丙の一', '', '', ''],
+  ['機能', '丁の働き', '', '', '', ''],
+  ['受容過程', '戊の受け止め', '戊の一', '', '', ''],
+  ['', '', '', '', '', '']
+];
+
+test('背景史の語彙: 要素ごとに、大の並び・大ごとの小・説明を読む（空の行は飛ばす）', () => {
+  const vocab = norm(context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS));
+  assert.deepStrictEqual(vocab.errors, []);
+  assert.deepStrictEqual(vocab.elements.content.majors, ['甲の出来事', '乙の出来事']);
+  assert.deepStrictEqual(vocab.elements.content.minors['甲の出来事'], ['甲の一', '甲の二']);
+  assert.deepStrictEqual(vocab.elements.content.notes['甲の出来事'],
+    { description: '甲の説明', typical: '甲の典型', boundary: '甲と乙の境' });
+  assert.strictEqual(vocab.elements.content.minorNotes['甲の二'].description, '甲の二の説明');
+  assert.deepStrictEqual(vocab.elements.function.majors, ['丁の働き']);
+  assert.deepStrictEqual(vocab.elements.function.minors['丁の働き'], []);
+  assert.deepStrictEqual(Object.keys(vocab.elements), ['content', 'method', 'function', 'acceptance']);
+});
+
+test('背景史の語彙: 見出しの名前で列を探す（並びが違っても読む）。要素の名前が違う行・大の無い行・重なりは理由つきで返す', () => {
+  const headers = ['大カテゴリ', '要素', '小カテゴリ'];
+  const vocab = norm(context.readBackgroundVocabulary(headers, [
+    ['甲', '物語内容', '甲の一'], ['甲', '物語内容', '甲の一'], ['乙', '知らない要素', ''], ['', '機能', '丁の一']]));
+  assert.deepStrictEqual(vocab.elements.content.minors['甲'], ['甲の一']);
+  assert.deepStrictEqual(vocab.errors.map((e) => e.row), [3, 4, 5]);
+  assert.match(vocab.errors[0].reason, /重なり/);
+  assert.match(vocab.errors[1].reason, /要素/);
+  assert.match(vocab.errors[2].reason, /大カテゴリ/);
+  assert.throws(() => context.readBackgroundVocabulary(['要素', '小カテゴリ'], []), /大カテゴリ/);
+});
+
+test('背景史の語彙: 大を選ぶと、その下の小だけを候補にする（複数の大なら、大の並びの順につなぐ）', () => {
+  const vocab = context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS);
+  assert.deepStrictEqual(norm(context.backgroundMinorChoices(vocab, 'content', ['乙の出来事', '甲の出来事'])),
+    ['甲の一', '甲の二', '乙の一']);
+  assert.deepStrictEqual(norm(context.backgroundMinorChoices(vocab, 'content', [])), []);
+  assert.deepStrictEqual(norm(context.backgroundMinorChoices(vocab, 'content', ['無い大'])), []);
+});
+
+test('背景史の語彙: 値を「,」「、」で分け、前後の空白と重なりを除く', () => {
+  assert.deepStrictEqual(norm(context.splitBackgroundList(' 甲 ,乙、甲,, ')), ['甲', '乙']);
+  assert.deepStrictEqual(norm(context.splitBackgroundList('')), []);
+  assert.deepStrictEqual(norm(context.splitBackgroundList(null)), []);
+});
+
+test('背景史の検査: 語彙に無い大・小と、選んだ大の下に無い小を見つける', () => {
+  const vocab = context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS);
+  assert.deepStrictEqual(norm(context.backgroundOutOfVocabulary(vocab, 'content', '甲の出来事', '甲の一,甲の二')),
+    { majors: [], minors: [], misplaced: [] });
+  assert.deepStrictEqual(norm(context.backgroundOutOfVocabulary(vocab, 'content', '甲の出来事,誤字の大', '乙の一,無い小')),
+    { majors: ['誤字の大'], minors: ['無い小'], misplaced: ['乙の一'] });
+  // 要素をまたいだ語も語彙外（物語内容の欄に描写手法の語）
+  assert.deepStrictEqual(norm(context.backgroundOutOfVocabulary(vocab, 'content', '丙の手法', '')).majors, ['丙の手法']);
 });
 
 let failed = 0;

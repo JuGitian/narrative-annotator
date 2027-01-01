@@ -127,7 +127,7 @@ function setupSheets() {
       : '分析対象がまだ登録されていません。\n' +
         'メニュー「分析対象 → 追加」で登録すると、その作品の\n' +
         'panels / pages / chapters / _characters シートが作られます。\n') +
-    '共通のシートは works / _categories / _category_notes / _emotions / _meta です。\n' +
+    '共通のシートは works / _categories / _category_notes / _emotions / _background_categories / _meta です。\n' +
     (report ? '\n■ 移行\n' + report + '\n' : '') +
     '\n■ 確認\n' + describeMigrationCheck_() + '\n' +
     (backup ? '\n■ 移行前の控え\n「' + backup.name + '」を作りました（同じフォルダ）。\n' + backup.url + '\n' : '') +
@@ -353,6 +353,14 @@ function setupCategoriesSheets_(spreadsheet) {
     writeHeaders_(emotions, ['代表語彙', '類義語彙（「,」区切り）']);
     ensureDataRows_(emotions, 1);
     emotions.setFrozenRows(1);
+  }
+
+  // 背景史の語彙（JUL-650）。語は研究室の資産なので、定義表から分析者が入れる
+  var background = getOrCreateSheet_(spreadsheet, BACKGROUND_CATEGORIES_SHEET_NAME);
+  if (background.getLastRow() === 0) {
+    writeHeaders_(background, BACKGROUND_CATEGORY_HEADERS);
+    ensureDataRows_(background, 1);
+    background.setFrozenRows(1);
   }
 
 }

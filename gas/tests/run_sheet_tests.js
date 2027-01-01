@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs',
+  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -6538,6 +6538,19 @@ test('小説の自動の続き: 取り込みの続きも作品ごとに覚え、
   // 前の版が残した、作品名だけの記録も読める
   vm.runInContext("PropertiesService.getDocumentProperties().setProperty(NOVEL_RESUME_KEY, '丙')", context);
   assert.deepStrictEqual(Array.from(vm.runInContext('novelResumeQueue_(NOVEL_RESUME_KEY)', context)), ['丙']);
+});
+
+test('背景史の語彙: 初期セットアップで語彙のシートを見出しつきで作り、入れた語は何度流しても残す', () => {
+  const context = defaultContext();
+  vm.runInContext('setupSheets()', context);
+  const sheet = context.__sheets._background_categories;
+  assert.ok(sheet, '語彙のシートがある');
+  // 偽のシートは見出しの行を常にあるものとして数えるので、見出しの中身はここでは見ない（_emotions と同じ作り）
+  sheet.rows[0] = ['物語内容', '架空の大', '架空の小', '', '', ''];
+
+  vm.runInContext('setupSheets()', context);
+
+  assert.deepStrictEqual(sheet.rows[0].slice(0, 3), ['物語内容', '架空の大', '架空の小']);
 });
 
 let failed = 0;

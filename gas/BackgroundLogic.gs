@@ -1,0 +1,148 @@
+/**
+ * 背景史の語彙と検査の純粋関数（JUL-650）。SpreadsheetApp に触れない。
+ *
+ * 語彙（_background_categories）は作品をまたいで 1 つ。1 行 =（要素・大・小・説明・典型例・境界例）。
+ * 小が空の行は、大そのものの説明の行。語の中身は研究室の資産なのでリポジトリに入れない。
+ */
+
+var BACKGROUND_CATEGORIES_SHEET_NAME = '_background_categories';
+var BACKGROUND_CATEGORY_HEADERS = ['要素', '大カテゴリ', '小カテゴリ', '説明', '典型例', '境界例'];
+
+// 4 要素。key は BHG への書き出しの名前（categories.content など）と同じ
+var BACKGROUND_ELEMENTS = [
+  { key: 'content', label: '物語内容' },
+  { key: 'method', label: '描写手法' },
+  { key: 'function', label: '機能' },
+  { key: 'acceptance', label: '受容過程' }
+];
+
+/**
+ * 語彙のシートの行を読む。
+ *
+ * @param {Array<string>} headers 見出し（名前で列を探す）
+ * @param {Array<Array<*>>} rows データ行
+ * @return {{elements: Object<string, {majors: Array<string>, minors: Object<string, Array<string>>,
+ *     notes: Object<string, Object>, minorNotes: Object<string, Object>}>,
+ *     errors: Array<{row: number, reason: string}>}} 要素ごとの語彙と、読めなかった行（row はシートの行番号）
+ * @throws {Error} 要素か大カテゴリの列が無いとき
+ */
+function readBackgroundVocabulary(headers, rows) {
+  var index = {};
+  BACKGROUND_CATEGORY_HEADERS.forEach(function (header) { index[header] = headers.indexOf(header); });
+  ['要素', '大カテゴリ'].forEach(function (header) {
+    if (index[header] < 0) throw new Error('背景史の語彙に「' + header + '」の列がありません');
+  });
+  var cell = function (row, header) {
+    return index[header] < 0 ? '' : String(row[index[header]] === undefined || row[index[header]] === null
+      ? '' : row[index[header]]).trim();
+  };
+  var byLabel = {};
+  var elements = {};
+  BACKGROUND_ELEMENTS.forEach(function (element) {
+    byLabel[element.label] = element.key;
+    elements[element.key] = { majors: [], minors: {}, notes: {}, minorNotes: {} };
+  });
+
+  var errors = [];
+  var seen = {};
+  rows.forEach(function (row, i) {
+    var sheetRow = i + 2;
+    var label = cell(row, '要素');
+    var major = cell(row, '大カテゴリ');
+    var minor = cell(row, '小カテゴリ');
+    if (label === '' && major === '' && minor === '') return;
+    var key = byLabel[label];
+    if (!key) {
+      errors.push({ row: sheetRow, reason: '要素は ' + BACKGROUND_ELEMENTS.map(function (e) {
+        return e.label; }).join('・') + ' のどれかにしてください: ' + label });
+      return;
+    }
+    if (major === '') {
+      errors.push({ row: sheetRow, reason: '大カテゴリが空です' });
+      return;
+    }
+    var id = key + '\u0000' + major + '\u0000' + minor;
+    if (seen[id]) {
+      errors.push({ row: sheetRow, reason: '前の行と重なりがあります（' + seen[id] + ' 行目）' });
+      return;
+    }
+    seen[id] = sheetRow;
+
+    var vocab = elements[key];
+    if (!vocab.minors[major]) {
+      vocab.majors.push(major);
+      vocab.minors[major] = [];
+    }
+    var note = {
+      description: cell(row, '説明'), typical: cell(row, '典型例'), boundary: cell(row, '境界例')
+    };
+    if (minor === '') {
+      vocab.notes[major] = note;
+    } else {
+      vocab.minors[major].push(minor);
+      vocab.minorNotes[minor] = note;
+    }
+  });
+  return { elements: elements, errors: errors };
+}
+
+/**
+ * 選んだ大の下の小を、大の並び（語彙の順）でつないで返す。
+ * @param {Object} vocab readBackgroundVocabulary の結果
+ * @param {string} key 要素（content など）
+ * @param {Array<string>} majors 選んだ大
+ * @return {Array<string>} 小の候補
+ */
+function backgroundMinorChoices(vocab, key, majors) {
+  var element = vocab.elements[key];
+  if (!element) return [];
+  var chosen = {};
+  majors.forEach(function (major) { chosen[major] = true; });
+  var result = [];
+  element.majors.forEach(function (major) {
+    if (chosen[major]) result = result.concat(element.minors[major]);
+  });
+  return result;
+}
+
+/**
+ * 「,」か「、」で区切った値を分ける（前後の空白と重なりを除く）。
+ * @param {*} text セルの値
+ * @return {Array<string>} 値の並び
+ */
+function splitBackgroundList(text) {
+  var seen = {};
+  return String(text === undefined || text === null ? '' : text).split(/[,、]/)
+    .map(function (part) { return part.trim(); })
+    .filter(function (part) {
+      if (part === '' || seen[part]) return false;
+      seen[part] = true;
+      return true;
+    });
+}
+
+/**
+ * 1 つの要素の大・小の値を、語彙と突き合わせる。
+ * @param {Object} vocab readBackgroundVocabulary の結果
+ * @param {string} key 要素（content など）
+ * @param {*} majorsText 大の値（「,」区切り）
+ * @param {*} minorsText 小の値（「,」区切り）
+ * @return {{majors: Array<string>, minors: Array<string>, misplaced: Array<string>}}
+ *     語彙に無い大、語彙（この要素）に無い小、選んだ大の下に無い小
+ */
+function backgroundOutOfVocabulary(vocab, key, majorsText, minorsText) {
+  var element = vocab.elements[key];
+  var majors = splitBackgroundList(majorsText);
+  var minors = splitBackgroundList(minorsText);
+  var known = {};
+  element.majors.forEach(function (major) {
+    element.minors[major].forEach(function (minor) { known[minor] = true; });
+  });
+  var allowed = {};
+  backgroundMinorChoices(vocab, key, majors).forEach(function (minor) { allowed[minor] = true; });
+  return {
+    majors: majors.filter(function (major) { return !element.minors[major]; }),
+    minors: minors.filter(function (minor) { return !known[minor]; }),
+    misplaced: minors.filter(function (minor) { return known[minor] && !allowed[minor]; })
+  };
+}
