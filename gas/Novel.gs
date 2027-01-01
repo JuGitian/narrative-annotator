@@ -1107,7 +1107,11 @@ function writeTextAnnotationColumns_(sheet, rows, before) {
     });
     return out;
   });
-  writeColumns_(sheet, merged, columns);
+  // writeColumns_ は列の順に並べ直して書くので、シーンの列は分けて、ほかを書き終えてから単独で書く。
+  // 途中で失敗したときに、シーンだけが入って主語・カテゴリが空のまま分析済みと見なされないように
+  var scene = PARAGRAPHS_COL.SCENE;
+  writeColumns_(sheet, merged, columns.filter(function (column) { return column !== scene; }));
+  writeColumns_(sheet, merged, [scene]);
 }
 
 /** 分析が書く列（シーンは最後。途中で止まったときに、ほかの列が空のまま分析済みと見なさないため）。 */

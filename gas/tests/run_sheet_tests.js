@@ -6407,6 +6407,30 @@ test('列まるごと書く処理: コマの編集の保存・読み順の保存
   assert.match(restore, /withNovelEditLock_/, '伝播の書き戻しもロックの中');
 });
 
+test('小説の分析の書き込み: シーンの列は、ほかの列を書き終えてから、単独で最後に書く（JUL-659 の B1）', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PARAGRAPHS_COL', context);
+  const width = vm.runInContext('PARAGRAPHS_HEADERS.length', context);
+  const row = new Array(width).fill('');
+  row[col.PARAGRAPH_ID - 1] = 'pa';
+  const mine = row.slice();
+  mine[col.SUBJECT - 1] = '甲'; mine[col.SCENE - 1] = 1;
+  const writes = [];
+  const sheet = {
+    getLastRow: () => 2,
+    getRange: (r, c, n, m) => ({
+      getValues: () => [row.slice(c - 1, c - 1 + m)],
+      setValues: () => { writes.push({ start: c, count: m }); }
+    })
+  };
+  context.__sheetStub = sheet; context.__rows = [mine];
+  vm.runInContext('writeTextAnnotationColumns_(__sheetStub, __rows, null)', context);
+
+  const last = writes[writes.length - 1];
+  assert.deepStrictEqual(last, { start: col.SCENE, count: 1 }, 'シーンだけを最後に書く');
+  assert.ok(writes.slice(0, -1).every((w) => col.SCENE < w.start || col.SCENE >= w.start + w.count), 'ほかの書き込みにシーンを含めない');
+});
+
 test('人手修正を破棄: 確認の画面の間に行が消えても、読み直した位置で消し、別のコマの行を消さない', () => {
   const context = defaultContext();
   const col = vm.runInContext('PANELS_COL', context);
