@@ -3915,7 +3915,8 @@ test('背景史の AI の精度: 合計の数を作品に分ける（余りは�
 
 test('背景史の AI の状況: 記録も精度も無ければ、まだ無いと書く', () => {
   const lines = Array.from(context.backgroundAiStatusLines(null, context.backgroundCostLimits({}), null, '2027-01-05'));
-  assert.deepStrictEqual(lines, ['AI の費用: まだ使っていません（上限: 1 回 100 円・月 300 円・1 日 500 回）', 'AI の精度: まだ測っていません']);
+  assert.deepStrictEqual(lines, ['AI の費用: まだ使っていません（上限: 1 回 100 円・月 300 円・1 日 500 回）', 'AI の精度: まだ測っていません',
+    'AI の下書きは精度が低いため、必ず人が確かめてください（確かめて保存するまで確認済にならず、書き出しにも出ません）']);
 });
 
 test('背景史の AI の状況: 今月の額・今日の回数・開発と確認の額を上限と並べ、A を件数つきで出す', () => {
@@ -3928,8 +3929,27 @@ test('背景史の AI の状況: 今月の額・今日の回数・開発と確�
   const lines = Array.from(context.backgroundAiStatusLines(ledger, context.backgroundCostLimits({}), report, '2027-01-05'));
   assert.deepStrictEqual(lines, [
     'AI の費用: 今月 12.3 / 300 円・今日 7 / 500 回・開発と確認 3.2 / 100 円',
-    'AI の精度（A・無しの見分けを含む）: 一致 80%（60 シーン）・適合率 50%・再現率 25% ／ 基準線: すべて無し 70%・最も多い語だけ 65%（2027-01-04 10:00）'
+    'AI の精度（A・無しの見分けを含む）: 一致 80%（60 シーン）・適合率 50%・再現率 25% ／ 基準線: すべて無し 70%・最も多い語だけ 65%（2027-01-04 10:00）',
+    'AI の下書きは精度が低いため、必ず人が確かめてください（確かめて保存するまで確認済にならず、書き出しにも出ません）'
   ]);
+});
+
+test('背景史の AI の状況: 目安（一致が「すべて無し」を上回り、適合率 60% 以上・再現率 50% 以上）に届けば、注意の行を出さない', () => {
+  const base = { measuredAt: 'x', allNone: { detect: { accuracy: 0.7 } }, mostFrequent: { detect: { accuracy: 0.2 } } };
+  const at = (accuracy, precision, recall) => Object.assign({ a: { answered: 60, detect: { accuracy, precision, recall } } }, base);
+  const lines = (report) => Array.from(context.backgroundAiStatusLines(null, context.backgroundCostLimits({}), report, '2027-01-05'));
+  assert.strictEqual(lines(at(0.75, 0.6, 0.5)).length, 2);
+  assert.strictEqual(lines(at(0.7, 0.9, 0.9)).length, 3, '一致が「すべて無し」と同じなら届かない');
+  assert.strictEqual(lines(at(0.9, 0.59, 0.9)).length, 3);
+  assert.strictEqual(lines(at(0.9, 0.9, 0.49)).length, 3);
+});
+
+test('背景史の画面: AI の下書き（link_id の頭が ai: で、確認済でない行）を見分ける', () => {
+  assert.strictEqual(context.bgEditIsAiDraft({ link_id: 'ai:2:c1', '確認済': 'FALSE' }), true);
+  assert.strictEqual(context.bgEditIsAiDraft({ link_id: 'ai:2:c1', '確認済': 'false' }), true);
+  assert.strictEqual(context.bgEditIsAiDraft({ link_id: 'ai:2:c1', '確認済': 'TRUE' }), false, '人が確かめた行');
+  assert.strictEqual(context.bgEditIsAiDraft({ link_id: 'L1', '確認済': 'FALSE' }), false);
+  assert.strictEqual(context.bgEditIsAiDraft(undefined), false, '画面で足した新しい行');
 });
 
 test('背景史の AI の状況: 月や日が替わっていれば、今月・今日は 0 から数える', () => {

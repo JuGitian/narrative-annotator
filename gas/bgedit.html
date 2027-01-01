@@ -73,6 +73,16 @@ function bgEditToggleMinor(state, key, minor) {
   return next;
 }
 
+/**
+ * AI の下書き（link_id の頭が ai: で、確認済でない行）か。画面では値は文字で届く。
+ * @param {Object=} link 画面に渡した背景史の行（新しい行は undefined）
+ * @return {boolean}
+ */
+function bgEditIsAiDraft(link) {
+  if (!link) return false;
+  return String(link.link_id || '').indexOf('ai:') === 0 && String(link['確認済']).toUpperCase() !== 'TRUE';
+}
+
 /** シートの行（見出しの名前をキーにした形）の値を、画面の状態にする。 */
 function bgEditElementsFromLink(link) {
   var state = bgEditEmptyElements();

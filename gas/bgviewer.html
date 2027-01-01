@@ -15,6 +15,7 @@
   .link { border: 1px solid #ddd; border-radius: 4px; padding: 6px; margin: 6px 0; cursor: pointer; }
   .link.active { border-color: #1565c0; background: #f5f9ff; }
   .link.changed { border-left: 4px solid #ef6c00; }
+  .link.ai-draft { border-style: dashed; color: #5d4037; }
   .element { margin: 8px 0; }
   .element h4 { margin: 4px 0; }
   .chips span { display: inline-block; border: 1px solid #aaa; border-radius: 10px; padding: 1px 8px; margin: 2px; cursor: pointer; }
@@ -133,7 +134,11 @@ function renderLinks() {
     var chain = allChains().filter(function (c) { return c.id === draft.chainId; })[0];
     var summary = (chain ? chain.subject + ' ／ ' + chain.name : draft.chainId) + ' ： ' +
       BG_EDIT_ELEMENT_KEYS.map(function (k) { return draft.elements[k].majors.join('・') || '－'; }).join(' | ');
-    var card = el('div', summary, 'link' + (key === selected ? ' active' : '') + (drafts[key] ? ' changed' : ''));
+    var link = data.links.filter(function (l) { return l.link_id === key; })[0];
+    // 触っていない AI の下書きには印を付ける（直して保存すると確認済になる）
+    var aiDraft = bgEditIsAiDraft(link) && !drafts[key];
+    var card = el('div', (aiDraft ? '【AI の下書き・未確認】 ' : '') + summary,
+      'link' + (key === selected ? ' active' : '') + (drafts[key] ? ' changed' : '') + (aiDraft ? ' ai-draft' : ''));
     card.onclick = function () { selected = key; render(); };
     box.appendChild(card);
   });

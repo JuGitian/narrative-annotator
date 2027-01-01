@@ -222,6 +222,24 @@ function backgroundEvalReportText(report) {
  * @param {string} day 今日（YYYY-MM-DD）
  * @return {Array<string>} 費用の行と精度の行
  */
+// 下書きとして勧められる目安（全体 PMO、2027-01-02）。一致が「すべて無し」の基準線を上回り、適合率・再現率が次の値以上
+var BACKGROUND_AI_TARGET_PRECISION = 0.6;
+var BACKGROUND_AI_TARGET_RECALL = 0.5;
+var BACKGROUND_AI_LOW_ACCURACY_NOTE =
+  'AI の下書きは精度が低いため、必ず人が確かめてください（確かめて保存するまで確認済にならず、書き出しにも出ません）';
+
+/**
+ * 精度の報告が、下書きとして勧められる目安に届いているか。報告が無ければ届いていない。
+ * @param {?Object} report 精度の報告（BACKGROUND_AI_EVAL）
+ * @return {boolean}
+ */
+function backgroundAiMeetsTarget(report) {
+  if (!report || !report.a || !report.allNone) return false;
+  var a = report.a.detect;
+  return a.accuracy > report.allNone.detect.accuracy &&
+    a.precision >= BACKGROUND_AI_TARGET_PRECISION && a.recall >= BACKGROUND_AI_TARGET_RECALL;
+}
+
 function backgroundAiStatusLines(record, limits, report, day) {
   var cost = record
     ? (function () {
@@ -232,11 +250,12 @@ function backgroundAiStatusLines(record, limits, report, day) {
     })()
     : 'AI の費用: まだ使っていません（上限: 1 回 ' + limits.perRun + ' 円・月 ' + limits.monthly + ' 円・1 日 ' +
       limits.dailyCalls + ' 回）';
-  if (!report || !report.a) return [cost, 'AI の精度: まだ測っていません'];
+  var note = backgroundAiMeetsTarget(report) ? [] : [BACKGROUND_AI_LOW_ACCURACY_NOTE];
+  if (!report || !report.a) return [cost, 'AI の精度: まだ測っていません'].concat(note);
   var a = report.a.detect;
   var accuracy = 'AI の精度（A・無しの見分けを含む）: 一致 ' + bgEvalPercent_(a.accuracy) + '（' + report.a.answered +
     ' シーン）・適合率 ' + bgEvalPercent_(a.precision) + '・再現率 ' + bgEvalPercent_(a.recall) +
     ' ／ 基準線: すべて無し ' + bgEvalPercent_(report.allNone.detect.accuracy) + '・最も多い語だけ ' +
     bgEvalPercent_(report.mostFrequent.detect.accuracy) + '（' + report.measuredAt + '）';
-  return [cost, accuracy];
+  return [cost, accuracy].concat(note);
 }

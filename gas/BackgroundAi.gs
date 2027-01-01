@@ -60,6 +60,7 @@ function draftBackgroundWithAi() {
     '見込み: 約 ' + bgCostYen_(estimate) + ' 円（この月の合計 ' + bgCostYen_(ledger.monthYen) + ' 円 / 上限 ' +
     limits.monthly + ' 円）\n' +
     (prepared.hasSummary ? '' : 'あらすじの無い作品なので、精度は下がります。\n') +
+    (backgroundAiMeetsTargetSafe_() ? '' : BACKGROUND_AI_LOW_ACCURACY_NOTE + '\n') +
     '答えは「AI の下書き」として書き、人が確認済にするまで書き出しには出しません。始めますか？',
     ui.ButtonSet.YES_NO);
   if (answer !== ui.Button.YES) return;
@@ -582,4 +583,17 @@ function prepareBackgroundEval_(split, byName) {
       });
   });
   return prepared;
+}
+
+/**
+ * 精度の報告が目安に届いているか（記録が読めなければ届いていないとして、注意を出す側に倒す）。
+ * @return {boolean}
+ * @private
+ */
+function backgroundAiMeetsTargetSafe_() {
+  try {
+    return backgroundAiMeetsTarget(readBackgroundAiEvalReport_());
+  } catch (e) {
+    return false;
+  }
 }

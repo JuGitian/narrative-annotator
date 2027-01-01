@@ -7713,10 +7713,29 @@ test('背景史の AI 下書き: 見込み額を出して聞き、「いいえ�
   vm.runInContext('draftBackgroundWithAi()', context);
   assert.match(context.__alerts[0], /円/);
   assert.match(context.__alerts[0], /2 シーン/, '人の行のあるシーン 1 は当てない');
+  assert.match(context.__alerts[0], /必ず人が確かめて/, '精度が目安に届くまでは、注意を出してから聞く');
   assert.strictEqual(context.__bgCalls.length, 0);
   assert.strictEqual(JSON.stringify(context.__sheets['_bg_links_' + WORK].rows), before);
   assert.strictEqual(bgAiLedger(context), null);
   assert.ok(!context.__sheets['_bg_ai_' + WORK]);
+});
+
+test('背景史の AI 下書き: 画面に精度の注意を出し、ほかの行を保存しても下書きは確認済にならず、人が直して保存したときだけ確認済になる', () => {
+  const context = backgroundAiContext();
+  context.__alertAnswers.push('YES');
+  vm.runInContext('draftBackgroundWithAi()', context);
+  const data = JSON.parse(JSON.stringify(vm.runInContext('getBackgroundEditorData()', context)));
+  assert.ok(data.aiStatus.some((line) => /必ず人が確かめて/.test(line)), '精度の注意を出す');
+  const draftRow = () => bgLive(context, '_bg_links').find((row) => row[bgLinkCol(context, 'link_id')] === 'ai:2:c1');
+  const elements = { content: { majors: ['甲の出来事'], minors: [] }, method: { majors: [], minors: [] },
+    function: { majors: [], minors: [] }, acceptance: { majors: [], minors: [] } };
+  const save = (edits) => vm.runInContext('saveBackgroundEdits(' + JSON.stringify(WORK) + ', ' +
+    JSON.stringify({ edits, newChains: [] }) + ')', context);
+
+  save([{ link_id: 'L1', chainId: 'c1', scene: 1, elements }]);
+  assert.strictEqual(draftRow()[bgLinkCol(context, '確認済')], false, 'ほかの行の保存では、下書きは確認済にならない');
+  save([{ link_id: 'ai:2:c1', chainId: 'c1', scene: 2, elements }]);
+  assert.strictEqual(draftRow()[bgLinkCol(context, '確認済')], true, '人が直して保存すれば確認済');
 });
 
 test('背景史の AI 下書き: 「はい」なら、当てるシーンを送り、下書きと記録を書き、使った額を記録する（人の行は変えない）', () => {
@@ -7848,9 +7867,10 @@ test('背景史の画面: 開くときに AI の費用と精度の状況も渡�
   vm.runInContext(`PropertiesService.getDocumentProperties().setProperty(BACKGROUND_AI_COST_KEY,
     JSON.stringify({ month: novelCostDay_().slice(0, 7), monthYen: 5, day: novelCostDay_(), dayCalls: 2, evalYen: 0, totalYen: 5 }))`, context);
   const data = JSON.parse(JSON.stringify(vm.runInContext('getBackgroundEditorData()', context)));
-  assert.strictEqual(data.aiStatus.length, 2);
+  assert.strictEqual(data.aiStatus.length, 3, '費用・精度と、目安に届くまでの注意');
   assert.match(data.aiStatus[0], /今月 5 \/ 300 円・今日 2 \/ 500 回/);
   assert.strictEqual(data.aiStatus[1], 'AI の精度: まだ測っていません');
+  assert.match(data.aiStatus[2], /必ず人が確かめて/);
 });
 
 test('背景史の AI 下書き: 承認の後に上限を下げたら、新しい上限で確かめる', () => {

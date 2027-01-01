@@ -331,15 +331,25 @@ function getBackgroundEditorData() {
 }
 
 /**
+ * 精度の報告（BACKGROUND_AI_EVAL）を読む。無ければ null。
+ * @return {?Object}
+ * @throws {SyntaxError} 記録が壊れているとき
+ * @private
+ */
+function readBackgroundAiEvalReport_() {
+  var text = PropertiesService.getDocumentProperties().getProperty(BACKGROUND_AI_EVAL_KEY);
+  return text ? JSON.parse(text) : null;
+}
+
+/**
  * 画面に出す AI の費用と精度の状況。記録が読めないときは、その旨の 1 行にする（画面は開けるように）。
  * @return {Array<string>} 状況の行
  * @private
  */
 function readBackgroundAiStatus_() {
   try {
-    var text = PropertiesService.getDocumentProperties().getProperty(BACKGROUND_AI_EVAL_KEY);
-    var report = text ? JSON.parse(text) : null;
-    return backgroundAiStatusLines(readBackgroundAiLedger_(), readBackgroundAiLimits_(), report, novelCostDay_());
+    return backgroundAiStatusLines(readBackgroundAiLedger_(), readBackgroundAiLimits_(), readBackgroundAiEvalReport_(),
+      novelCostDay_());
   } catch (e) {
     return ['AI の費用と精度の記録を読めませんでした: ' + e.message];
   }
