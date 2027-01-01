@@ -42,7 +42,7 @@ function aiCompareFields_(unit) {
  * @return {Object<string, Object>} ID → 記録の行
  * @throws {Error} 形式の違う記録、または種類の違う記録が混ざっているとき
  */
-function latestAiRecords(logs) {
+function latestAiRecords(logs, since) {
   var latest = Object.create(null);
   logs.forEach(function (log) {
     if (log.format !== AI_LOG_FORMAT) throw new Error('AI の記録の形式ではありません');
@@ -50,10 +50,30 @@ function latestAiRecords(logs) {
     (log.records || []).forEach(function (record) {
       var id = aiCompareText_(record.id);
       if (id === '') return;
+      // 作品の登録より前の記録は、同じ名前で消して足し直す前の作品のもの（同じフォルダに残る）
+      if (since && record.at && String(record.at) < since) return;
       if (!latest[id] || String(record.at || '') >= String(latest[id].at || '')) latest[id] = record;
     });
   });
   return latest;
+}
+
+/**
+ * works の「登録日」から、それより前の AI の記録を除くための時刻（ISO、UTC）を出す。
+ * 登録日は日付だけで、時間帯はスプレッドシートのもの。どの時間帯でもその日の記録を落とさないよう、
+ * 世界で最も早い時間帯（UTC+14）の、その日の始まりにする。
+ *
+ * @param {string|Date} added 登録日（'yyyy-MM-dd' か、シートが日付にした値）
+ * @return {string} 時刻。分からなければ空（除かない）
+ */
+function aiCompareSince(added) {
+  var day = '';
+  if (Object.prototype.toString.call(added) === '[object Date]' && !isNaN(added.getTime())) {
+    return new Date(added.getTime()).toISOString();
+  }
+  day = String(added || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return '';
+  return new Date(Date.parse(day + 'T00:00:00Z') - 14 * 3600 * 1000).toISOString();
 }
 
 /**

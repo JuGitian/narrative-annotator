@@ -3149,6 +3149,20 @@ test('AI と人の比較: シーンの区切りは読む順で数え、シート
   assert.deepStrictEqual(sorted, { precision: 0, recall: 0, f1: 0 });
 });
 
+test('AI と人の比較: 作品の登録より前の記録（同じ名前で消して足し直す前の作品の分）は使わない', () => {
+  const old = cmpLog('panels', [cmpRec('p1', 1, { mid_category: '前の作品', at: '2026-12-20T00:00:00Z' })]);
+  const fresh = cmpLog('panels', [cmpRec('p2', 1, { at: '2026-12-25T03:00:00Z' })]);
+  const records = norm(context.latestAiRecords([old, fresh], '2026-12-24T00:00:00.000Z'));
+  assert.deepStrictEqual(Object.keys(records), ['p2']);
+  assert.deepStrictEqual(Object.keys(norm(context.latestAiRecords([old, fresh]))).sort(), ['p1', 'p2'], '登録の時刻が無ければ全部');
+});
+
+test('AI と人の比較: 登録日（日付だけ）から、どの時間帯でも登録の日の記録を落とさない時刻を出す', () => {
+  assert.strictEqual(context.aiCompareSince('2026-12-24'), '2026-12-23T10:00:00.000Z');
+  assert.strictEqual(context.aiCompareSince(''), '');
+  assert.strictEqual(context.aiCompareSince('よく分からない'), '');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

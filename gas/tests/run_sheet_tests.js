@@ -6489,6 +6489,16 @@ test('構造の読み取り: 読み取りの途中に分析者が確認済にし
   assert.ok(chapterRows().every((row) => row[C.CHECKED - 1] === true), '確認済が外れた');
 });
 
+test('AI と人の比較: 作品の登録日より前の AI の記録だけなら、前の作品の記録として比べず、そう知らせる', () => {
+  const context = correctedNovelContext();
+  const col = vm.runInContext('WORKS_COL', context);
+  context.__sheets.works.rows.find((row) => row[col.NAME - 1] === NOVEL)[col.ADDED_AT - 1] = '2099-01-01';
+
+  vm.runInContext('compareAiWithSheet()', context);
+
+  assert.match(lastOf(context.__alerts), /登録日より前/);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

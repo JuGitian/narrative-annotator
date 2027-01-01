@@ -42,7 +42,15 @@ function compareAiWithSheet() {
   var rows = sheet && sheet.getLastRow() >= 2
     ? sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length).getValues()
     : [];
-  var result = compareAiHuman(latestAiRecords(found.logs), aiCompareUnits(kind, headers, rows));
+  var since = aiCompareSince(work.addedAt);
+  var records = latestAiRecords(found.logs, since);
+  if (Object.keys(records).length === 0 && Object.keys(latestAiRecords(found.logs)).length > 0) {
+    ui.alert(title, '「' + work.name + '」の AI の記録は、どれも作品の登録日より前のものです。\n' +
+      '同じ名前の作品を消して足し直す前の記録とみなして、比べませんでした。\n' +
+      'この作品で AI 分析をすると、比べられる記録が残ります。', ui.ButtonSet.OK);
+    return;
+  }
+  var result = compareAiHuman(records, aiCompareUnits(kind, headers, rows));
   var listName = writeAiCompareSheet_(work.name, aiCompareRows(kind, result));
 
   ui.showModalDialog(

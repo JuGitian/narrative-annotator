@@ -130,7 +130,9 @@ function readWorks() {
         pagesFolderId: String(row[WORKS_COL.PAGES_FOLDER - 1] || ''),
         note: String(row[WORKS_COL.NOTE - 1] || ''),
         kind: String(row[WORKS_COL.KIND - 1] || '').trim(),
-        model: String(row[WORKS_COL.MODEL - 1] || '').trim()
+        model: String(row[WORKS_COL.MODEL - 1] || '').trim(),
+        // 登録日。シートが日付に変えていれば Date のまま（AI と人の比較で、前の登録の記録を除く）
+        addedAt: row[WORKS_COL.ADDED_AT - 1]
       };
     });
 }
