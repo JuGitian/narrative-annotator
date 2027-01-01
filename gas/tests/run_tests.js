@@ -3905,6 +3905,14 @@ test('背景史の AI の費用: 実績は、使用量の額とトークン数�
   assert.strictEqual(context.backgroundAiActualYen({ cost_usd: 1, input_tokens: 1, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9), 160);
 });
 
+test('背景史の AI の精度: 合計の数を作品に分ける（余りは前の作品から 1 つずつ）', () => {
+  const norm = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepStrictEqual(norm(context.backgroundEvalShares(60, 6)), [10, 10, 10, 10, 10, 10]);
+  assert.deepStrictEqual(norm(context.backgroundEvalShares(10, 3)), [4, 3, 3]);
+  assert.deepStrictEqual(norm(context.backgroundEvalShares(2, 3)), [1, 1, 0]);
+  assert.deepStrictEqual(norm(context.backgroundEvalShares(5, 0)), []);
+});
+
 test('背景史の AI の状況: 記録も精度も無ければ、まだ無いと書く', () => {
   const lines = Array.from(context.backgroundAiStatusLines(null, context.backgroundCostLimits({}), null, '2027-01-05'));
   assert.deepStrictEqual(lines, ['AI の費用: まだ使っていません（上限: 1 回 100 円・月 300 円・1 日 500 回）', 'AI の精度: まだ測っていません']);

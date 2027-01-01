@@ -153,6 +153,18 @@ function backgroundEvalSample(nos, count) {
   return picked;
 }
 
+/**
+ * 合計の数を作品に分ける（余りは前の作品から 1 つずつ）。当てるシーンの数を、作品ごとではなく合計で決めるため。
+ * @param {number} total 合計
+ * @param {number} works 作品の数
+ * @return {Array<number>} 作品ごとの数
+ */
+function backgroundEvalShares(total, works) {
+  var shares = [];
+  for (var i = 0; i < works; i++) shares.push(Math.floor(total / works) + (i < total % works ? 1 : 0));
+  return shares;
+}
+
 /** 割合を % の文字にする。 @private */
 function bgEvalPercent_(rate) {
   return Math.round(rate * 100) + '%';

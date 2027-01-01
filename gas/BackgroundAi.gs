@@ -424,7 +424,7 @@ function backgroundAiResultText_(result) {
 
 // 結果の記録（文書のプロパティ。backgroundEvalReportText に渡す形の JSON）
 var BACKGROUND_AI_EVAL_KEY = 'BACKGROUND_AI_EVAL';
-// 答え合わせの作品ごとに当てるシーンの数（費用の枠に収めるため、等間隔に抜き出す）
+// 答え合わせで当てるシーンの数（答え合わせの作品すべての合計。作品に分け、作品の中では等間隔に抜き出す）
 var BACKGROUND_AI_EVAL_SCENES = 60;
 // 見本に使う作品の数と、見本の数
 var BACKGROUND_AI_EVAL_EXAMPLE_WORKS = 1;
@@ -543,13 +543,15 @@ function prepareBackgroundEval_(split, byName) {
   });
   var day = novelCostDay_();
   var prepared = { batches: [], truth: {}, keys: [], storyKeys: [], exampleTruth: exampleTruth, targetCount: 0, hasSummary: false };
-  split.tests.forEach(function (name) {
+  // 当てるシーンの数は、答え合わせの作品すべてで合計する（作品ごとに数えると、作品が多いほど費用が増える）
+  var shares = backgroundEvalShares(BACKGROUND_AI_EVAL_SCENES, split.tests.length);
+  split.tests.forEach(function (name, index) {
     var work = byName[name];
     var objects = readBackgroundObjects_(name);
     var scenes = backgroundAiScenes(objects._bg_scenes);
     var truth = backgroundAiTruth(backgroundAiHumanRows_(objects._bg_links));
     var stories = backgroundAiStories(objects._bg_stories);
-    var targets = backgroundEvalSample(scenes.map(function (scene) { return scene.no; }), BACKGROUND_AI_EVAL_SCENES);
+    var targets = backgroundEvalSample(scenes.map(function (scene) { return scene.no; }), shares[index]);
     var inStory = {};
     backgroundEvalStoryScenes(scenes, stories).forEach(function (no) { inStory[no] = true; });
     targets.forEach(function (no) {
@@ -559,6 +561,7 @@ function prepareBackgroundEval_(split, byName) {
       if (bgHas_(truth, String(no))) prepared.truth[key] = truth[String(no)];
     });
     prepared.targetCount += targets.length;
+    if (targets.length === 0) return;
     if (scenes.some(function (scene) { return scene.summary !== ''; })) prepared.hasSummary = true;
     backgroundAiBatches(scenes, targets, { size: BACKGROUND_AI_BATCH_SIZE, context: BACKGROUND_AI_CONTEXT_SCENES })
       .forEach(function (batch) {

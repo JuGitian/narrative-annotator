@@ -7939,6 +7939,23 @@ function backgroundEvalContext() {
 }
 const bgEvalSaved = (context) => JSON.parse(vm.runInContext('PropertiesService.getDocumentProperties().getProperty(BACKGROUND_AI_EVAL_KEY) || "null"', context));
 
+test('背景史の AI の精度: 当てるシーンの数は、答え合わせの作品すべてで合計する（作品ごとではない）', () => {
+  const context = backgroundEvalContext();
+  const THIRD = 'ん架空の作品';
+  vm.runInContext(`registerWork_(${JSON.stringify(THIRD)}, ''); resetWorkSuffixCache_();`, context);
+  context.__putFor(THIRD, '_bg_scenes', [1, 2, 3].map((no) => ({ '全編シーン': no, '主語': '丙', '中カテゴリ': '導入',
+    '小カテゴリ': '日常の描写', scene_id: 'Z' + no, deleted: false, '作品': THIRD })));
+  context.__putFor(THIRD, '_bg_chains', [{ '連鎖ID': 'z1', '背景史主体': '丙', deleted: false, '作品': THIRD }]);
+  context.__putFor(THIRD, '_bg_links', [{ link_id: 'ZL1', '連鎖ID': 'z1', '背景史主体': '丙', 'シーン': 1, '物語内容大': '甲の出来事',
+    '物語内容小': '甲の一', '確認済': true, deleted: false, '作品': THIRD }]);
+  vm.runInContext('BACKGROUND_AI_EVAL_SCENES = 2;', context);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('measureBackgroundAiAccuracy()', context);
+  const targets = context.__bgCalls.flatMap((call) => call.body.scenes.filter((s) => s.target).map((s) => call.body.work + ':' + s.no));
+  assert.strictEqual(targets.length, 2, '合計 2 シーン');
+  assert.deepStrictEqual([...new Set(targets.map((t) => t.split(':')[0]))].sort(), [WORK, THIRD].sort(), '答え合わせの作品に分ける');
+});
+
 test('背景史の AI の精度: 見本の作品と答え合わせの作品を分けて AI を呼び、シートは変えず、結果を残す', () => {
   const context = backgroundEvalContext();
   const before = JSON.stringify([context.__sheets['_bg_links_' + WORK].rows, context.__sheets['_bg_links_' + BG_EVAL_OTHER].rows]);
