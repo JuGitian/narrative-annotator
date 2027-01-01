@@ -58,6 +58,7 @@ var selected = null;         // 選んでいる背景史の鍵（今ある行は
 var drafts = {};             // 鍵 → {link_id, chainId, scene, elements, deleted}
 var newChains = [];          // {tempId, subject, name}
 var counter = 0;
+var locked = false;          // 保存中・保存の後は true（開き直すまで保存しない）
 var LABELS = { content: '物語内容', method: '描写手法', function: '機能', acceptance: '受容過程' };
 
 function el(tag, text, cls) {
@@ -90,9 +91,14 @@ function draftOf(key) {
   return { link_id: key, chainId: link['連鎖ID'], scene: Number(link['シーン']), elements: bgEditElementsFromLink(link), deleted: false };
 }
 
+function refreshSave() {
+  document.getElementById('save').disabled = !bgEditCanSave({ drafts: drafts, newChains: newChains, locked: locked });
+}
+
 function touch(key, draft) {
+  if (locked) { status('保存中か、保存が済んでいます。続けるときは、画面を開き直してください。'); return; }
   drafts[key] = draft;
-  document.getElementById('save').disabled = false;
+  refreshSave();
   status('保存していない変更が ' + Object.keys(drafts).length + ' 件あります');
 }
 
@@ -131,6 +137,7 @@ function renderLinks() {
   });
   var add = el('button', 'このシーンに背景史を足す');
   add.onclick = function () {
+    if (locked) { status('保存中か、保存が済んでいます。続けるときは、画面を開き直してください。'); return; }
     var chains = allChains();
     if (chains.length === 0) { status('先に「新しい連鎖」で連鎖を作ってください'); return; }
     var key = 'tmp-' + (counter += 1);
@@ -199,6 +206,7 @@ function render() { renderScenes(); renderLinks(); renderEditor(); }
 document.getElementById('filter').oninput = renderScenes;
 
 document.getElementById('newChain').onclick = function () {
+  if (locked) return;
   var subject = window.prompt('背景史主体（登場人物の名前）');
   if (!subject) return;
   var name = window.prompt('連鎖の名前');
@@ -206,15 +214,16 @@ document.getElementById('newChain').onclick = function () {
   var tempId = 'tmpchain-' + (counter += 1);
   newChains.push({ tempId: tempId, subject: subject, name: name });
   if (selected !== null) touch(selected, Object.assign({}, draftOf(selected), { chainId: tempId }));
-  document.getElementById('save').disabled = false;
+  refreshSave();
   render();
 };
 
 document.getElementById('remove').onclick = function () {
-  if (selected === null) return;
+  if (selected === null || locked) return;
   var draft = draftOf(selected);
   if (selected.indexOf('tmp-') === 0) {
     delete drafts[selected];
+    refreshSave();
   } else {
     touch(selected, Object.assign({}, draft, { deleted: true }));
   }
@@ -223,17 +232,25 @@ document.getElementById('remove').onclick = function () {
 };
 
 document.getElementById('save').onclick = function () {
-  var button = this;
-  button.disabled = true;
+  locked = true;
+  refreshSave();
   status('保存しています…');
   var edits = Object.keys(drafts).map(function (key) { return drafts[key]; });
   google.script.run
     .withSuccessHandler(function (result) {
+      var next = bgEditAfterSave({ drafts: drafts, newChains: newChains, locked: locked });
+      drafts = next.drafts;
+      newChains = next.newChains;
+      locked = next.locked;
+      selected = null;
+      render();
+      refreshSave();
       status('保存しました（変えた ' + result.updated + ' / 足した ' + result.added + ' / 新しい連鎖 ' + result.chains +
         '）。続けるときは、画面を開き直してください。');
     })
     .withFailureHandler(function (error) {
-      button.disabled = false;
+      locked = false;
+      refreshSave();
       status(error.message);
     })
     .saveBackgroundEdits(data.work, { edits: edits, newChains: newChains });

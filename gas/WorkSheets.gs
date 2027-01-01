@@ -213,6 +213,9 @@ function charactersSheetFor_(work) { return workSheetFor_('_characters', work); 
  */
 function backgroundSheetFor_(kind, work) {
   if (BACKGROUND_SHEET_KINDS.indexOf(kind) < 0) throw new Error('背景史のシートの種類ではありません: ' + kind);
+  // 見出しの行が空のシートは workSheetFor_ が見出しを書き直すので、その前に、今あるシートを変えずに確かめる
+  var existing = existingWorkSheet_(kind, work);
+  if (existing) checkBackgroundSheetHeaders_(existing, kind);
   return workSheetFor_(kind, work);
 }
 

@@ -40,6 +40,18 @@ function importLegacyBackground() {
       missing.join('・'), ui.ButtonSet.OK);
     return;
   }
+  // 読めない行が 1 つでもあれば、何も書かない（一部だけ確認済で入り、件数の照合からも漏れるため）
+  var problems = [];
+  BACKGROUND_SHEET_KINDS.forEach(function (kind) {
+    plans[kind].errors.forEach(function (error) {
+      problems.push(BACKGROUND_IMPORT_SOURCES[kind].file + ' の ' + error.row + ' 行目: ' + error.reason);
+    });
+  });
+  if (problems.length > 0) {
+    ui.alert(title, '読めない行があるので、取り込みません（シートは変えていません）。元のデータを直してから、もう一度選んでください。\n\n' +
+      problems.slice(0, 10).join('\n') + (problems.length > 10 ? '\nほか ' + (problems.length - 10) + ' 件' : ''), ui.ButtonSet.OK);
+    return;
+  }
 
   var works = [];
   BACKGROUND_SHEET_KINDS.forEach(function (kind) {
@@ -65,24 +77,46 @@ function importLegacyBackground() {
 
   var spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
   var backup = backupSpreadsheet_(spreadsheet, '背景史の取り込み前の控え');
-  var targets = works;
-  if (unregistered.length > 0 && answer === ui.Button.YES) {
-    // 登録は作業対象の作品を切り替えるので、分析者の作業対象に戻す
-    var active = getActiveWork();
-    unregistered.forEach(function (work) { registerWork_(work, ''); });
-    if (active) setActiveWork(active);
-  } else {
-    targets = works.filter(function (work) { return unregistered.indexOf(work) < 0; });
-  }
+  var register = unregistered.length > 0 && answer === ui.Button.YES;
+  var targets = register ? works : works.filter(function (work) { return unregistered.indexOf(work) < 0; });
 
   var added = 0;
   withNovelEditLock_(function () {
+    // 登録済みの作品のシートの見出しと鍵のぶつかりを、登録の前に確かめる（止まったときに登録だけが残らないように）
+    BACKGROUND_SHEET_KINDS.forEach(function (kind) {
+      targets.forEach(function (work) {
+        if (!plans[kind].byWork[work] || !findWork_(work)) return;
+        var existing = existingWorkSheet_(kind, work);
+        if (existing) backgroundRowsToAppend(kind, plans[kind].byWork[work], readBackgroundSheetRows_(existing, kind));
+      });
+    });
+    if (register) {
+      // 登録は作業対象の作品を切り替えるので、失敗しても分析者の作業対象に戻す。
+      // ロックの中で登録済みかを見直し、同時に流した人と二重に登録しない
+      var active = getActiveWork();
+      try {
+        unregistered.forEach(function (work) { if (!findWork_(work)) registerWork_(work, ''); });
+      } finally {
+        if (active) setActiveWork(active);
+      }
+    }
+    // 書く前に、すべてのシートの見出しを確かめる（途中まで書いて止まらないように）
+    BACKGROUND_SHEET_KINDS.forEach(function (kind) {
+      targets.forEach(function (work) { if (plans[kind].byWork[work]) assertBackgroundHeaders_(kind, work); });
+    });
+    // 足す行をすべて決めてから書く（鍵のぶつかりなどで止まるときに、途中まで書かないように）
+    var writes = [];
     BACKGROUND_SHEET_KINDS.forEach(function (kind) {
       targets.forEach(function (work) {
         var rows = plans[kind].byWork[work];
         if (!rows) return;
-        added += appendBackgroundRows_(kind, work, rows);
+        var sheet = backgroundSheetFor_(kind, work);
+        writes.push({ kind: kind, work: work, rows: backgroundRowsToAppend(kind, rows, readBackgroundSheetRows_(sheet, kind)) });
       });
+    });
+    writes.forEach(function (write) {
+      appendRowsToBackgroundSheet_(write.kind, write.work, write.rows);
+      added += write.rows.length;
     });
   });
 
@@ -103,12 +137,10 @@ function importLegacyBackground() {
       return row.work + ' ' + row.sheet + '/' + row.source + (row.ok ? '' : ' ✗');
     }).join('、'));
   });
-  var errors = BACKGROUND_SHEET_KINDS.reduce(function (sum, kind) { return sum + plans[kind].errors.length; }, 0);
   ui.alert(title,
     '足した行 ' + added + '\n' +
     (allOk ? '件数はすべて一致しました（シート / 元のデータ）。' : '件数の合わない所があります（✗）。') + '\n' +
     lines.join('\n') +
-    (errors > 0 ? '\n\n作品が空で読めなかった行: ' + errors : '') +
     (targets.length < works.length ? '\n飛ばした作品: ' + unregistered.join('、') : '') +
     '\n\n控え: ' + backup.name, ui.ButtonSet.OK);
 }
@@ -213,8 +245,15 @@ function exportBackgroundToBhg() {
       ui.ButtonSet.OK);
     return;
   }
+  var vocab = readBackgroundVocabularySheet_();
+  // 大カテゴリの正しさは語彙のシートに頼るので、BHG の 31 語と数が合わなければ書き出さない
+  var vocabProblems = backgroundVocabularyProblems(vocab, BACKGROUND_MAJOR_COUNT);
+  if (vocabProblems.length > 0) {
+    ui.alert(title, vocabProblems.join('\n') + '\n\n書き出しませんでした。', ui.ButtonSet.OK);
+    return;
+  }
   var result = backgroundExportDocument({
-    work: work.name, exportedAt: new Date().toISOString(), vocab: readBackgroundVocabularySheet_(),
+    work: work.name, exportedAt: new Date().toISOString(), vocab: vocab,
     scenes: objects._bg_scenes, chains: objects._bg_chains, links: objects._bg_links, stories: objects._bg_stories
   });
   if (!result.doc) {
@@ -301,6 +340,9 @@ function saveBackgroundEdits(workName, payload) {
     throw new Error('作業中の作品が、画面を開いたときと違います。開き直してください');
   }
   return withNovelEditLock_(function () {
+    // 書く前に、書くシートの見出しを確かめる（列の位置で書くため）
+    assertBackgroundHeaders_('_bg_links', work.name);
+    assertBackgroundHeaders_('_bg_chains', work.name);
     var objects = readBackgroundObjects_(work.name);
     var linksSheet = backgroundSheetFor_('_bg_links', work.name);
     var plan = backgroundEditPlan({
@@ -358,20 +400,39 @@ function backgroundTotal_(plan) {
   return Object.keys(plan.byWork).reduce(function (sum, work) { return sum + plan.byWork[work].length; }, 0);
 }
 
+
 /**
- * シートに無い鍵の行を、末尾に足す（ロックの中で呼ぶ）。
- * @return {number} 足した行の数
+ * 背景史のシートの見出しが想定の並びでなければ、何も書かずに止める。
+ * @throws {Error} 見出しが違うとき
  * @private
  */
-function appendBackgroundRows_(kind, work, rows) {
-  var sheet = backgroundSheetFor_(kind, work);
-  var add = backgroundRowsToAppend(kind, rows, readBackgroundSheetRows_(sheet, kind));
-  appendRowsToBackgroundSheet_(kind, work, add);
-  return add.length;
+function assertBackgroundHeaders_(kind, work) {
+  checkBackgroundSheetHeaders_(backgroundSheetFor_(kind, work), kind);
+}
+
+/**
+ * 見出しを確かめる（ツールは列の位置で読み書きするので、並べ替えたシートでは読み違える）。
+ * まだ何も無いシート（見出しもデータも空）は、これから見出しを書くので通す。
+ * @private
+ */
+function checkBackgroundSheetHeaders_(sheet, kind) {
+  var width = Math.max(sheet.getLastColumn(), 1);
+  var headers = sheet.getRange(1, 1, 1, width).getValues()[0];
+  var blank = function (value) { return value === '' || value === null || value === undefined; };
+  if (headers.every(blank)) {
+    var last = sheet.getLastRow();
+    var data = last < 2 ? [] : sheet.getRange(2, 1, last - 1, width).getValues();
+    if (!data.some(function (row) { return !row.every(blank); })) return;
+  }
+  var problem = backgroundHeaderProblem(kind, headers);
+  if (problem) {
+    throw new Error('シート「' + sheet.getName() + '」の' + problem + '。列の並びを元に戻してから、もう一度選んでください（シートは変えていません）');
+  }
 }
 
 /** シートのデータ行（見出しの下）を読む。 @private */
 function readBackgroundSheetRows_(sheet, kind) {
+  checkBackgroundSheetHeaders_(sheet, kind);
   var last = sheet.getLastRow();
   if (last < 2) return [];
   return sheet.getRange(2, 1, last - 1, BACKGROUND_SHEET_HEADERS[kind].length).getValues();

@@ -35,7 +35,7 @@ function bgEditSplit_(text) {
   return String(text === undefined || text === null ? '' : text).split(/[,、]/)
     .map(function (part) { return part.trim(); })
     .filter(function (part) {
-      if (part === '' || seen[part]) return false;
+      if (part === '' || Object.prototype.hasOwnProperty.call(seen, part)) return false;
       seen[part] = true;
       return true;
     });
@@ -92,5 +92,25 @@ function bgEditNoteText(vocab, key, word, isMinor) {
     .filter(function (pair) { return pair[1]; })
     .map(function (pair) { return pair[0] + ': ' + pair[1]; }) : [];
   return lines.length > 0 ? lines.join('\n') : '説明なし';
+}
+
+/**
+ * 保存が済んだあとの状態。送った編集を消し、開き直すまで保存できないようにする
+ * （残したまま再び送ると、同じ行が別の ID で増える）。
+ * @param {{drafts: Object, newChains: Array, locked: boolean}} state 今の状態
+ * @return {{drafts: Object, newChains: Array, locked: boolean}} 次の状態
+ */
+function bgEditAfterSave(state) {
+  return { drafts: {}, newChains: [], locked: true };
+}
+
+/**
+ * 保存のボタンを押せるか（送るものがあり、保存中・保存後でないこと）。
+ * @param {{drafts: Object, newChains: Array, locked: boolean}} state 今の状態
+ * @return {boolean} 押せるなら true
+ */
+function bgEditCanSave(state) {
+  if (state.locked) return false;
+  return Object.keys(state.drafts).length > 0 || state.newChains.length > 0;
 }
 </script>

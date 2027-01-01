@@ -81,14 +81,14 @@ function readBackgroundVocabulary(headers, rows) {
       return;
     }
     var id = key + '\u0000' + major + '\u0000' + minor;
-    if (seen[id]) {
+    if (bgHas_(seen, id)) {
       errors.push({ row: sheetRow, reason: '前の行と重なりがあります（' + seen[id] + ' 行目）' });
       return;
     }
     seen[id] = sheetRow;
 
     var vocab = elements[key];
-    if (!vocab.minors[major]) {
+    if (!bgHas_(vocab.minors, major)) {
       vocab.majors.push(major);
       vocab.minors[major] = [];
     }
@@ -119,7 +119,7 @@ function backgroundMinorChoices(vocab, key, majors) {
   majors.forEach(function (major) { chosen[major] = true; });
   var result = [];
   element.majors.forEach(function (major) {
-    if (chosen[major]) result = result.concat(element.minors[major]);
+    if (bgHas_(chosen, major)) result = result.concat(element.minors[major]);
   });
   return result;
 }
@@ -134,7 +134,7 @@ function splitBackgroundList(text) {
   return String(text === undefined || text === null ? '' : text).split(/[,、]/)
     .map(function (part) { return part.trim(); })
     .filter(function (part) {
-      if (part === '' || seen[part]) return false;
+      if (part === '' || bgHas_(seen, part)) return false;
       seen[part] = true;
       return true;
     });
@@ -160,9 +160,9 @@ function backgroundOutOfVocabulary(vocab, key, majorsText, minorsText) {
   var allowed = {};
   backgroundMinorChoices(vocab, key, majors).forEach(function (minor) { allowed[minor] = true; });
   return {
-    majors: majors.filter(function (major) { return !element.minors[major]; }),
-    minors: minors.filter(function (minor) { return !known[minor]; }),
-    misplaced: minors.filter(function (minor) { return known[minor] && !allowed[minor]; })
+    majors: majors.filter(function (major) { return !bgHas_(element.minors, major); }),
+    minors: minors.filter(function (minor) { return !bgHas_(known, minor); }),
+    misplaced: minors.filter(function (minor) { return bgHas_(known, minor) && !bgHas_(allowed, minor); })
   };
 }
 
@@ -184,29 +184,97 @@ function backgroundOutOfVocabulary(vocab, key, majorsText, minorsText) {
 function backgroundReview(vocab, key, majorsText, minorsText) {
   var majors = splitBackgroundList(majorsText);
   var element = vocab.elements[key];
-  var parentOf = {};
+  // 同じ小が複数の大の下にあることがあるので、親は並びで持つ
+  var parentsOf = {};
   element.majors.forEach(function (major) {
-    element.minors[major].forEach(function (minor) { parentOf[minor] = major; });
+    element.minors[major].forEach(function (minor) {
+      if (!bgHas_(parentsOf, minor)) parentsOf[minor] = [];
+      parentsOf[minor].push(major);
+    });
   });
   var inOther = function (word, isMinor) {
     return BACKGROUND_ELEMENTS.some(function (other) {
       if (other.key === key) return false;
       var vocabOf = vocab.elements[other.key];
-      if (!isMinor) return Boolean(vocabOf.minors[word]);
+      if (!isMinor) return bgHas_(vocabOf.minors, word);
       return vocabOf.majors.some(function (major) { return vocabOf.minors[major].indexOf(word) >= 0; });
     });
   };
   var marks = [];
   majors.forEach(function (word) {
-    if (element.minors[word]) return;
+    if (bgHas_(element.minors, word)) return;
     marks.push({ element: key, word: word, kind: inOther(word, false) ? 'other_element' : 'unknown_major' });
   });
   splitBackgroundList(minorsText).forEach(function (word) {
-    if (parentOf[word]) {
-      if (majors.indexOf(parentOf[word]) < 0) marks.push({ element: key, word: word, kind: 'missing_parent' });
+    if (bgHas_(parentsOf, word)) {
+      var chosen = parentsOf[word].some(function (parent) { return majors.indexOf(parent) >= 0; });
+      if (!chosen) marks.push({ element: key, word: word, kind: 'missing_parent' });
       return;
     }
     marks.push({ element: key, word: word, kind: inOther(word, true) ? 'other_element' : 'unknown_minor' });
   });
   return marks;
+}
+
+/**
+ * 語が辞書の自分の項目にあるか（constructor などの、継承した名前を取り違えない）。
+ * @private
+ */
+function bgHas_(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+// 背景史の大カテゴリの数。BHG の語彙（31 語）と同じにする。語そのものは研究室の資産なのでリポジトリに書かず、数だけで確かめる
+var BACKGROUND_MAJOR_COUNT = 31;
+
+/**
+ * 語彙の大カテゴリ（要素をまたいで重なりを除く）。
+ * @param {Object} vocab readBackgroundVocabulary の結果
+ * @return {Array<string>} 大カテゴリ
+ */
+function backgroundVocabularyMajors(vocab) {
+  var seen = {};
+  var result = [];
+  BACKGROUND_ELEMENTS.forEach(function (element) {
+    vocab.elements[element.key].majors.forEach(function (major) {
+      if (bgHas_(seen, major)) return;
+      seen[major] = true;
+      result.push(major);
+    });
+  });
+  return result;
+}
+
+/**
+ * 語彙のシートが書き出しに使える形かを確かめる（大カテゴリの数が BHG と同じか）。
+ * @param {Object} vocab readBackgroundVocabulary の結果
+ * @param {number} expected 大カテゴリの数
+ * @return {Array<string>} 問題（無ければ空）
+ */
+function backgroundVocabularyProblems(vocab, expected) {
+  var count = backgroundVocabularyMajors(vocab).length;
+  if (count === expected) return [];
+  return ['語彙のシートの大カテゴリが ' + count + ' 語あります。BHG と同じ ' + expected + ' 語にしてください' +
+    '（BHG は、31 語に無い大カテゴリのあるファイルを取り込みません）'];
+}
+
+/**
+ * 背景史のシートの見出しが、想定の並びかを確かめる（ツールは列の位置で読み書きするため）。
+ * 右に足した列は許す。
+ * @param {string} kind シートの種類（_bg_links など）
+ * @param {Array<*>} headers シートの 1 行目
+ * @return {string} 問題（無ければ空の文字）
+ */
+function backgroundHeaderProblem(kind, headers) {
+  var expected = BACKGROUND_SHEET_HEADERS[kind];
+  var actual = headers.map(function (header) { return String(header === undefined || header === null ? '' : header).trim(); });
+  if (actual.length < expected.length) {
+    return '見出しの列が足りません（' + expected.length + ' 列のはずが ' + actual.length + ' 列）';
+  }
+  for (var i = 0; i < expected.length; i++) {
+    if (actual[i] !== expected[i]) {
+      return '見出しの ' + (i + 1) + ' 列目が「' + actual[i] + '」です（「' + expected[i] + '」のはず）';
+    }
+  }
+  return '';
 }

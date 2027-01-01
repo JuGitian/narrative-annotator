@@ -3588,6 +3588,130 @@ test('背景史の画面: 説明の無い語は「説明なし」と出す', () 
   assert.strictEqual(context.bgEditNoteText(vocab, 'content', '甲の一', true), '説明なし');
 });
 
+// ---- 独立レビュー(1) の指摘の直し（JUL-650）。語はすべて架空 ----
+
+test('背景史のシートの見出し: 想定の並びと違えば、どの列が違うかを返す（右に足した列は許す）', () => {
+  const headers = norm(context.BACKGROUND_SHEET_HEADERS._bg_links);
+  assert.strictEqual(context.backgroundHeaderProblem('_bg_links', headers.concat(['分析者の列'])), '');
+  const swapped = headers.slice();
+  const a = swapped.indexOf('確認済'); const b = swapped.indexOf('deleted');
+  [swapped[a], swapped[b]] = [swapped[b], swapped[a]];
+  assert.match(context.backgroundHeaderProblem('_bg_links', swapped), /確認済/);
+  assert.match(context.backgroundHeaderProblem('_bg_links', headers.slice(0, 3)), /見出し/);
+});
+
+test('背景史の取り込み: 鍵を 1 つにする種類（連鎖一覧・本編シーン）で、同じ鍵の行が 2 つあれば誤りにする', () => {
+  const headers = ['作品', '巻数', 'タイトル', 'シーン', '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考', '全編シーン'];
+  const result = norm(context.backgroundImportRows('_bg_scenes', headers, [
+    ['作品A', 1, '第1話', 1, '甲', '', '', '', '', 1], ['作品A', 1, '第1話', 2, '甲', '', '', '', '', 1]]));
+  assert.deepStrictEqual(result.errors, [{ row: 3, reason: '同じ鍵の行が前にあります（2 行目）: 作品A|1' }]);
+});
+
+test('背景史の取り込み: 1 度に足す行の中でも、同じ鍵は 1 つだけ足す', () => {
+  const headers = norm(context.BACKGROUND_SHEET_HEADERS._bg_chains);
+  const row = headers.map((h) => ({ '連鎖ID': 'c1', '作品': '作品A' }[h] || ''));
+  assert.strictEqual(context.backgroundRowsToAppend('_bg_chains', [row, row.slice()], []).length, 1);
+});
+
+test('背景史の語: constructor のような語も、ふつうの語として扱う', () => {
+  assert.deepStrictEqual(norm(context.splitBackgroundList('constructor,toString')), ['constructor', 'toString']);
+  const vocab = context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS);
+  assert.deepStrictEqual(norm(context.backgroundReview(vocab, 'content', 'constructor', 'hasOwnProperty')), [
+    { element: 'content', word: 'constructor', kind: 'unknown_major' },
+    { element: 'content', word: 'hasOwnProperty', kind: 'unknown_minor' }]);
+});
+
+test('背景史の語彙の印: 同じ小が 2 つの大の下にあるとき、どちらかの大が選ばれていれば missing_parent にしない', () => {
+  const rows = BG_ROWS.concat([['物語内容', '乙の出来事', '甲の一', '', '', '']]);
+  const vocab = context.readBackgroundVocabulary(BG_HEADERS, rows);
+  assert.deepStrictEqual(norm(context.backgroundReview(vocab, 'content', '甲の出来事', '甲の一')), []);
+  assert.deepStrictEqual(norm(context.backgroundReview(vocab, 'content', '乙の出来事', '甲の一')), []);
+  assert.deepStrictEqual(norm(context.backgroundReview(vocab, 'content', '', '甲の一')),
+    [{ element: 'content', word: '甲の一', kind: 'missing_parent' }]);
+});
+
+test('背景史の語彙: 大カテゴリの数が決めた数（BHG と同じ）でなければ、書き出しの前に知らせる', () => {
+  const vocab = context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS);
+  const count = norm(context.backgroundVocabularyMajors(vocab)).length;
+  assert.deepStrictEqual(norm(context.backgroundVocabularyProblems(vocab, count)), []);
+  assert.match(norm(context.backgroundVocabularyProblems(vocab, count + 1))[0], new RegExp(String(count)));
+});
+
+test('背景史の画面の保存: 連鎖を変えたら連鎖名も写し、新しい行にも連鎖名を入れる', () => {
+  const plan = norm(context.backgroundEditPlan(bgeInput({
+    chains: [{ '連鎖ID': 'c1', '背景史主体': '甲', '連鎖名': '架空の連鎖', deleted: false },
+      { '連鎖ID': 'c2', '背景史主体': '乙', '連鎖名': '別の連鎖', deleted: false }],
+    newChains: [{ tempId: 't1', subject: '丙', name: '新しい連鎖' }],
+    edits: [{ link_id: 'L1', chainId: 'c2', scene: 1, elements: bgeElements({ majors: ['甲の出来事'], minors: [] }) },
+      { link_id: '', chainId: 't1', scene: 2, elements: bgeElements({ majors: ['乙の出来事'], minors: [] }) }] })));
+  const col = (name) => BGE_LINK_HEADERS().indexOf(name);
+  assert.deepStrictEqual(plan.errors, []);
+  assert.strictEqual(plan.updates[0].row[col('連鎖名')], '別の連鎖');
+  assert.strictEqual(plan.appends[0].row ? plan.appends[0].row[col('連鎖名')] : plan.appends[0][col('連鎖名')], '新しい連鎖');
+});
+
+test('背景史の画面: 保存が済んだら、送った編集を消し、開き直すまで保存できない状態にする', () => {
+  const state = norm(context.bgEditAfterSave({ drafts: { a: {} }, newChains: [{ tempId: 't' }], locked: false }));
+  assert.deepStrictEqual(state, { drafts: {}, newChains: [], locked: true });
+  assert.strictEqual(context.bgEditCanSave({ drafts: { a: {} }, newChains: [], locked: true }), false);
+  assert.strictEqual(context.bgEditCanSave({ drafts: { a: {} }, newChains: [], locked: false }), true);
+  assert.strictEqual(context.bgEditCanSave({ drafts: {}, newChains: [], locked: false }), false);
+});
+
+// ---- #189 の確かめ（Codex）の残り。語はすべて架空 ----
+
+test('背景史の取り込み: 通し番号の「1」と「01」は同じ鍵として扱う（書き出しではどちらも 1 になるため）', () => {
+  const headers = ['作品', '巻数', 'タイトル', 'シーン', '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考', '全編シーン'];
+  const result = norm(context.backgroundImportRows('_bg_scenes', headers, [
+    ['作品A', 1, '第1話', 1, '甲', '', '', '', '', '1'], ['作品A', 1, '第1話', 2, '甲', '', '', '', '', '01']]));
+  assert.deepStrictEqual(result.errors.map((e) => e.row), [3]);
+});
+
+test('背景史の画面: constructor のような語も、今ある行から読み取る', () => {
+  const link = { '物語内容大': '甲の出来事,constructor', '物語内容小': 'toString' };
+  const state = norm(context.bgEditElementsFromLink(link));
+  assert.deepStrictEqual(state.content, { majors: ['甲の出来事', 'constructor'], minors: ['toString'] });
+});
+
+test('背景史の取り込み: 数に直すのは通し番号の列だけ（作品名・連鎖ID の「01」と「1」は別の値）', () => {
+  const headers = ['作品', '巻数', 'タイトル', 'シーン', '主語', '中カテゴリ', '小カテゴリ', '目的語', '備考', '全編シーン'];
+  const scenes = norm(context.backgroundImportRows('_bg_scenes', headers, [
+    ['01', 1, '第1話', 1, '甲', '', '', '', '', 1], ['1', 1, '第1話', 1, '甲', '', '', '', '', 1]]));
+  assert.deepStrictEqual(scenes.errors, []);
+  const chainHeaders = ['作品', '連鎖ID', '背景史主体', '連鎖名', '類型', 'シーン数'];
+  const chains = norm(context.backgroundImportRows('_bg_chains', chainHeaders, [['甲', '01', '', '', '', 1], ['甲', '1', '', '', '', 1]]));
+  assert.deepStrictEqual(chains.errors, []);
+});
+
+test('背景史の取り込み: 前の版で「01」のまま取り込んだ行も、同じ鍵として足し直さない', () => {
+  const sceneHeaders = norm(context.BACKGROUND_SHEET_HEADERS._bg_scenes);
+  const sceneRow = (values) => sceneHeaders.map((h) => (values[h] === undefined ? '' : values[h]));
+  const old = sceneRow({ '作品': '甲', '全編シーン': '01', scene_id: '甲|01' });
+  const fresh = sceneRow({ '作品': '甲', '全編シーン': 1, scene_id: '甲|1' });
+  assert.strictEqual(context.backgroundRowsToAppend('_bg_scenes', [fresh], [old]).length, 0);
+
+  const linkHeaders = norm(context.BACKGROUND_SHEET_HEADERS._bg_links);
+  const linkRow = (values) => linkHeaders.map((h) => (values[h] === undefined ? '' : values[h]));
+  const oldLink = linkRow({ '作品': '甲', '連鎖ID': 'c1', 'シーン': '03', link_id: '甲|c1|03#1' });
+  const freshLink = linkRow({ '作品': '甲', '連鎖ID': 'c1', 'シーン': 3, link_id: '甲|c1|3#1' });
+  assert.strictEqual(context.backgroundRowsToAppend('_bg_links', [freshLink], [oldLink]).length, 0);
+});
+
+test('背景史の取り込み: 前の版の ID は末尾の通し番号だけを直す（連鎖ID に区切りの文字があっても比べられる）', () => {
+  const linkHeaders = norm(context.BACKGROUND_SHEET_HEADERS._bg_links);
+  const linkRow = (values) => linkHeaders.map((h) => (values[h] === undefined ? '' : values[h]));
+  const oldLink = linkRow({ '作品': '甲', '連鎖ID': 'a|b', 'シーン': '03', link_id: '甲|a|b|03#1' });
+  const freshLink = linkRow({ '作品': '甲', '連鎖ID': 'a|b', 'シーン': 3, link_id: '甲|a|b|3#1' });
+  assert.strictEqual(context.backgroundRowsToAppend('_bg_links', [freshLink], [oldLink]).length, 0);
+});
+
+test('背景史の取り込み: 前の版の行の鍵が直すとぶつかる（「03」と「3」が混ざる）なら、足さずに止める', () => {
+  const linkHeaders = norm(context.BACKGROUND_SHEET_HEADERS._bg_links);
+  const linkRow = (values) => linkHeaders.map((h) => (values[h] === undefined ? '' : values[h]));
+  const existing = [linkRow({ link_id: '甲|c1|03#1' }), linkRow({ link_id: '甲|c1|3#1' })];
+  assert.throws(() => context.backgroundRowsToAppend('_bg_links', [linkRow({ link_id: '甲|c1|3#2' })], existing), /ぶつか/);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

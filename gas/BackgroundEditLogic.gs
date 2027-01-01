@@ -29,7 +29,7 @@ function backgroundEditPlan(input) {
   });
   var chains = {};
   (input.chains || []).forEach(function (chain) {
-    if (String(chain.deleted).toUpperCase() !== 'TRUE') chains[text(chain['連鎖ID'])] = { subject: text(chain['背景史主体']) };
+    if (String(chain.deleted).toUpperCase() !== 'TRUE') chains[text(chain['連鎖ID'])] = { subject: text(chain['背景史主体']), name: text(chain['連鎖名']) };
   });
 
   var chainHeaders = BACKGROUND_SHEET_HEADERS._bg_chains;
@@ -41,7 +41,7 @@ function backgroundEditPlan(input) {
     if (name === '') errors.push('新しい連鎖の名前が空です');
     if (subject === '' || name === '') return;
     var id = input.makeId();
-    chains[text(chain.tempId)] = { subject: subject, id: id };
+    chains[text(chain.tempId)] = { subject: subject, name: name, id: id };
     var values = { '連鎖ID': id, '背景史主体': subject, '連鎖名': name, deleted: false, '作品': input.work };
     chainAppends.push(chainHeaders.map(function (header) {
       return values.hasOwnProperty(header) ? values[header] : '';
@@ -55,7 +55,7 @@ function backgroundEditPlan(input) {
   var appends = [];
   (input.edits || []).forEach(function (edit, n) {
     var where = (edit.link_id ? '背景史 ' + edit.link_id : '新しい背景史（' + (n + 1) + ' 件目）') + ': ';
-    var existing = edit.link_id ? index[text(edit.link_id)] : undefined;
+    var existing = edit.link_id && bgHas_(index, text(edit.link_id)) ? index[text(edit.link_id)] : undefined;
     if (edit.link_id && existing === undefined) {
       errors.push(where + 'シートに見つかりません（画面を開き直してください）');
       return;
@@ -68,12 +68,12 @@ function backgroundEditPlan(input) {
       return;
     }
 
-    var chain = chains[text(edit.chainId)];
+    var chain = bgHas_(chains, text(edit.chainId)) ? chains[text(edit.chainId)] : null;
     if (!chain) {
       errors.push(where + '連鎖が一覧にありません: ' + text(edit.chainId));
       return;
     }
-    var scene = scenes[text(edit.scene)];
+    var scene = bgHas_(scenes, text(edit.scene)) ? scenes[text(edit.scene)] : null;
     if (!scene) {
       errors.push(where + '本編シーンにない通し番号です: ' + text(edit.scene));
       return;
@@ -95,6 +95,7 @@ function backgroundEditPlan(input) {
 
     row[col('連鎖ID')] = chain.id || text(edit.chainId);
     row[col('背景史主体')] = chain.subject;
+    row[col('連鎖名')] = chain.name;
     row[col('シーン')] = Number(text(edit.scene));
     // 物語の中・小カテゴリは本編シーンの値に合わせる（検査の「本編シーンと中カテゴリが違う」を出さない）
     row[col('中カテゴリ')] = text(scene['中カテゴリ']);
