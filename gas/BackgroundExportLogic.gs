@@ -14,7 +14,8 @@ var BACKGROUND_CHAIN_TYPES = ['解消', '回復', '教訓', '同情', '反省', 
  * 1 作品分の書き出しの中身を作る。
  *
  * @param {{work: string, exportedAt: string, vocab: Object, scenes: Array<Object>, chains: Array<Object>,
- *     links: Array<Object>, stories: Array<Object>}} input 行は見出しの名前をキーにした形
+ *     links: Array<Object>, stories: Array<Object>, includeDrafts: (boolean|undefined)}} input 行は見出しの名前を
+ *     キーにした形。includeDrafts が真なら、確定していない AI の下書きも出す
  * @return {{doc: ?Object, errors: Array<string>, warnings: Array<string>}}
  *     errors があれば doc は null（書き出さない）
  */
@@ -66,7 +67,11 @@ function backgroundExportDocument(input) {
     chains.push({ id: id, subject: text(row['背景史主体']), name: text(row['連鎖名']), types: types, scenes: [] });
   });
 
-  live(input.links).forEach(function (row) {
+  // 確定していない AI の下書き（link_id の頭が ai: で、確認済でない行）は、選ばない限り出さない
+  var exported = live(input.links).filter(function (row) {
+    return input.includeDrafts || text(row.link_id).indexOf('ai:') !== 0 || confirmed(row);
+  });
+  exported.forEach(function (row) {
     var chainId = text(row['連鎖ID']);
     var where = '背景史 ' + text(row.link_id) + ' ';
     if (chainIndex[chainId] === undefined) {

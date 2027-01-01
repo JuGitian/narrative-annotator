@@ -36,6 +36,7 @@ function onOpen() {
     .addItem('背景史を付ける画面を開く', 'openBackgroundEditor')
     .addItem('従来データを取り込む', 'importLegacyBackground')
     .addItem('検査する（語彙外・通し番号・主体）', 'checkBackground')
+    .addItem('AI で下書きする（費用の見込みを確かめてから）', 'draftBackgroundWithAi')
     .addItem('BHG へ書き出す（作業対象の作品）', 'exportBackgroundToBhg');
 
   var admin = ui.createMenu('管理')

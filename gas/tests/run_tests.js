@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'BackgroundAiLogic.gs', 'BackgroundEvalLogic.gs', 'BackgroundCostLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html', 'bgedit.html'];
 
@@ -3717,6 +3717,294 @@ test('背景史の取り込み: 前の版の行の鍵が直すとぶつかる（
   const linkRow = (values) => linkHeaders.map((h) => (values[h] === undefined ? '' : values[h]));
   const existing = [linkRow({ link_id: '甲|c1|03#1' }), linkRow({ link_id: '甲|c1|3#1' })];
   assert.throws(() => context.backgroundRowsToAppend('_bg_links', [linkRow({ link_id: '甲|c1|3#2' })], existing), /ぶつか/);
+});
+
+
+// ---- 背景史の AI 下書きの入力（JUL-650） ----
+const aiScene = (no, extra) => Object.assign({ '巻数': '1', 'タイトル': '第1話', 'シーン': no, '全編シーン': no,
+  '主語': '甲', '中カテゴリ': '導入', '小カテゴリ': '日常', '目的語': '', 'scene_id': 's' + no, deleted: false, '作品': 'W' }, extra);
+const aiLink = (chain, no, extra) => Object.assign({ '連鎖ID': chain, '背景史主体': '甲', '連鎖名': '甲の過去', 'シーン': no,
+  '物語内容大': '出来事', '物語内容小': '別れ', '描写手法大': '', '描写手法小': '', '機能大': '', '機能小': '',
+  '受容大': '', '受容小': '', '描写の文章': '甲が昔を思い出す', '確認済': true, link_id: chain + '|' + no, deleted: false, '作品': 'W' }, extra);
+const aiChain = (id, extra) => Object.assign({ '連鎖ID': id, '背景史主体': '甲', '連鎖名': id + 'の名', deleted: false, '作品': 'W' }, extra);
+
+test('背景史の AI の入力: 本編シーンを全編シーンの順にし、論理削除した行を除く', () => {
+  const scenes = norm(context.backgroundAiScenes([aiScene(3), aiScene(1), aiScene(2, { deleted: true }), aiScene(4, { deleted: 'TRUE' })]));
+  assert.deepStrictEqual(scenes.map((s) => s.no), [1, 3]);
+  assert.deepStrictEqual(scenes[0], { no: 1, volume: '1', title: '第1話', subject: '甲', mid: '導入', sub: '日常', object: '', summary: '' });
+});
+
+test('背景史の AI の入力: 当てるシーンを区切り、前後のシーンを手がかりに付ける', () => {
+  const scenes = [1, 2, 3, 4, 5, 6].map((no) => ({ no }));
+  const batches = norm(context.backgroundAiBatches(scenes, [2, 3, 4, 5], { size: 2, context: 1 }));
+  assert.deepStrictEqual(batches.map((b) => b.scenes.map((s) => (s.target ? 'T' : 'r') + s.no)),
+    [['r1', 'T2', 'T3', 'r4'], ['r3', 'T4', 'T5', 'r6']]);
+});
+
+test('背景史の AI の入力: 連鎖は、当てるシーンの外に行がある物だけを渡す（答えが漏れない）', () => {
+  const chains = [aiChain('C1'), aiChain('C2'), aiChain('C3', { deleted: true })];
+  const links = [aiLink('C1', 1), aiLink('C1', 5), aiLink('C2', 5), aiLink('C3', 1), aiLink('C2', 2, { deleted: true })];
+  assert.deepStrictEqual(norm(context.backgroundAiChains(chains, links, [5])),
+    [{ id: 'C1', subject: '甲', name: 'C1の名' }], 'C2 の行は当てるシーン 5 だけ（消した行は数えない）。C3 は消した連鎖');
+});
+
+test('背景史の AI の入力: 人物の物語は、文章のある・消していない行だけを渡す', () => {
+  const stories = [
+    { '登場人物': '甲', '背景史シーン': '幼少', '文章': '村で育つ', deleted: false },
+    { '登場人物': '乙', '背景史シーン': '青年', '文章': '', deleted: false },
+    { '登場人物': '丙', '背景史シーン': '老年', '文章': '旅に出る', deleted: true }];
+  assert.deepStrictEqual(norm(context.backgroundAiStories(stories)), [{ character: '甲', scene: '幼少', text: '村で育つ' }]);
+});
+
+test('背景史の AI の入力: 答え（人の行）をシーンごとにまとめる。消した行は除き、4 要素を大・小に分ける', () => {
+  const truth = norm(context.backgroundAiTruth([aiLink('C1', 1, { '物語内容大': '出来事,変化' }), aiLink('C2', 1), aiLink('C1', 2, { deleted: true })]));
+  assert.deepStrictEqual(Object.keys(truth), ['1']);
+  assert.strictEqual(truth[1].length, 2);
+  assert.deepStrictEqual(truth[1][0].content, { majors: ['出来事', '変化'], minors: ['別れ'] });
+  assert.deepStrictEqual(truth[1][0].method, { majors: [], minors: [] });
+  assert.strictEqual(truth[1][0].chain, 'C1');
+});
+
+test('背景史の AI の入力: 見本は、当たるシーンと当たらないシーンを決まった数だけ、番号の順に選ぶ', () => {
+  const scenes = [1, 2, 3, 4, 5].map((no) => ({ no }));
+  const truth = norm(context.backgroundAiTruth([aiLink('C1', 2), aiLink('C1', 4), aiLink('C1', 5)]));
+  const examples = norm(context.backgroundAiExamples(scenes, truth, { linked: 2, none: 1 }));
+  assert.deepStrictEqual(examples.map((e) => [e.scene.no, e.none]), [[1, true], [2, false], [4, false]]);
+  assert.strictEqual(examples[1].links[0].chain, 'C1');
+});
+
+test('背景史の AI の精度: 見本と答え合わせは作品の単位で分け、同じ作品が両方に入らない', () => {
+  const split = norm(context.backgroundEvalSplit(['丙', '甲', '乙', '丁'], 2));
+  assert.deepStrictEqual(split, { examples: ['丁', '丙'], tests: ['乙', '甲'] });
+  assert.throws(() => context.backgroundEvalSplit(['甲'], 1), /答え合わせ/);
+});
+
+
+// ---- 背景史の AI 下書きの精度（JUL-650） ----
+const evLink = (content, extra) => Object.assign({ chain: 'C1', subject: '甲',
+  content: { majors: content[0], minors: content[1] }, method: { majors: [], minors: [] },
+  function: { majors: [], minors: [] }, acceptance: { majors: [], minors: [] } }, extra);
+
+test('背景史の AI の精度: A の形は、当たる・当たらないの見分けと、当たるシーンの要素の一致を数える', () => {
+  const truth = { 1: [evLink([['出来事'], ['別れ']])], 2: [evLink([['変化'], ['成長']])] };
+  const predicted = {
+    1: { none: false, links: [evLink([['出来事'], ['出会い']])] },
+    2: { none: true, links: [] },
+    3: { none: false, links: [evLink([['出来事'], ['別れ']])] },
+    4: { none: true, links: [] },
+    5: { none: null, links: [] }
+  };
+  const score = norm(context.backgroundEvalScore(truth, predicted, [1, 2, 3, 4, 5], 'A'));
+  assert.strictEqual(score.scenes, 5);
+  assert.strictEqual(score.answered, 4, '答えの無いシーン（none が null）は数えない');
+  assert.deepStrictEqual(score.detect, { tp: 1, fp: 1, fn: 1, tn: 1, accuracy: 0.5, precision: 0.5, recall: 0.5 });
+  assert.deepStrictEqual(score.elements.content.major, { compared: 2, exact: 1, rate: 0.5 }, '無しと答えたシーン 2 も外れに数える');
+  assert.deepStrictEqual(score.elements.content.minor, { compared: 2, exact: 0, rate: 0 });
+  assert.strictEqual(score.elements.method.major.compared, 0, '人の値が空の要素は数えない');
+});
+
+test('背景史の AI の精度: B の形は、当たると答えたシーンの 4 要素だけを数える（無しの見分けは出さない）', () => {
+  const truth = { 1: [evLink([['出来事'], ['別れ']])], 2: [evLink([['変化'], ['成長']])] };
+  const predicted = { 1: { none: false, links: [evLink([['出来事'], ['別れ']])] }, 2: { none: true, links: [] } };
+  const score = norm(context.backgroundEvalScore(truth, predicted, [1, 2], 'B'));
+  assert.strictEqual(score.detect, undefined);
+  assert.deepStrictEqual(score.elements.content.major, { compared: 1, exact: 1, rate: 1 });
+});
+
+test('背景史の AI の精度: 1 つのシーンに複数の連鎖があれば、要素ごとに大・小を合わせた集まりで比べる', () => {
+  const truth = { 1: [evLink([['出来事'], ['別れ']]), evLink([['変化'], []], { chain: 'C2' })] };
+  const predicted = { 1: { none: false, links: [evLink([['変化', '出来事'], ['別れ']])] } };
+  const score = norm(context.backgroundEvalScore(truth, predicted, [1], 'A'));
+  assert.deepStrictEqual(score.elements.content.major, { compared: 1, exact: 1, rate: 1 });
+});
+
+test('背景史の AI の精度: 基準線は「すべて無し」と「見本で最も多い大・小だけ」の答え', () => {
+  const examples = { 1: [evLink([['出来事'], ['別れ']])], 2: [evLink([['出来事'], ['出会い']])], 3: [evLink([['変化'], ['出会い']])] };
+  const base = norm(context.backgroundEvalBaselines(examples, [7, 8]));
+  assert.deepStrictEqual(base.allNone[7], { none: true, links: [] });
+  assert.deepStrictEqual(base.mostFrequent[8].links[0].content, { majors: ['出来事'], minors: ['出会い'] });
+  assert.deepStrictEqual(base.mostFrequent[8].links[0].method, { majors: [], minors: [] }, '見本に無い要素は空');
+  assert.strictEqual(base.mostFrequent[8].none, false);
+});
+
+test('背景史の AI の精度: 物語の文章がある人物が主語のシーンに絞る（主語は & や , で複数）', () => {
+  const scenes = [{ no: 1, subject: '甲' }, { no: 2, subject: '乙&甲' }, { no: 3, subject: '丙' }, { no: 4, subject: '' }];
+  const stories = [{ character: '甲', text: 'x' }];
+  assert.deepStrictEqual(norm(context.backgroundEvalStoryScenes(scenes, stories)), [1, 2]);
+});
+
+
+// ---- 背景史の AI 下書きの費用の歯止め（JUL-650） ----
+const bgLimits = { perRun: 100, monthly: 300, dailyCalls: 500, evalTotal: 100 };
+
+test('背景史の AI の費用: 見込みは、送る字数と当てるシーンの数から出し、知らないモデルは既定の単価', () => {
+  const small = context.backgroundAiEstimateYen(1000, 5, '', '2027-01-01');
+  const large = context.backgroundAiEstimateYen(10000, 5, '', '2027-01-01');
+  const more = context.backgroundAiEstimateYen(1000, 20, '', '2027-01-01');
+  assert.ok(small > 0 && large > small && more > small);
+  assert.ok(context.backgroundAiEstimateYen(1000, 5, '知らない', '2027-01-01') >= small, '知らないモデルは少なく見込まない');
+});
+
+test('背景史の AI の費用: 実績は cost_usd があればそれ、無ければトークン数から、どちらも無ければ見込み', () => {
+  assert.strictEqual(context.backgroundAiActualYen({ cost_usd: 0.01 }, '', '2027-01-01', 9), 1.6);
+  const tokens = context.backgroundAiActualYen({ input_tokens: 1e6, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9);
+  assert.strictEqual(Math.round(tokens * 100) / 100, 48);
+  assert.strictEqual(context.backgroundAiActualYen(null, '', '2027-01-01', 9), 9);
+});
+
+test('背景史の AI の費用: 1 回・月・1 日の回数・開発と精度の確認の合計の、どれかを超えるなら止める', () => {
+  const ledger = norm(context.backgroundCostLedger({ month: '2027-01', monthYen: 250, day: '2027-01-01', dayCalls: 495, evalYen: 90 }, '2027-01-01'));
+  assert.deepStrictEqual(norm(context.backgroundCostAllows(ledger, bgLimits, { yen: 60, calls: 1, evaluation: false })).reasons,
+    ['この月の合計が上限（300 円）を超えます（250 円 + 60 円）']);
+  assert.deepStrictEqual(norm(context.backgroundCostAllows(ledger, bgLimits, { yen: 120, calls: 10, evaluation: true })).reasons, [
+    '1 回の上限（100 円）を超えます（見込み 120 円）',
+    'この月の合計が上限（300 円）を超えます（250 円 + 120 円）',
+    '1 日の回数が上限（500 回）を超えます（495 回 + 10 回）',
+    '開発と精度の確認の合計が上限（100 円）を超えます（90 円 + 120 円）']);
+  assert.strictEqual(context.backgroundCostAllows(ledger, bgLimits, { yen: 5, calls: 1, evaluation: true }).ok, true);
+});
+
+test('背景史の AI の費用: 月の合計は、確認で OK を押しても 0 に戻らず、月が替わったら 0 から数える', () => {
+  let ledger = context.backgroundCostLedger(null, '2027-01-31');
+  ledger = context.backgroundCostAfter(ledger, { yen: 120, calls: 3, evaluation: true }, '2027-01-31');
+  ledger = context.backgroundCostAfter(ledger, { yen: 30, calls: 1, evaluation: false }, '2027-01-31');
+  assert.deepStrictEqual(norm(ledger), { month: '2027-01', monthYen: 150, day: '2027-01-31', dayCalls: 4, evalYen: 120, totalYen: 150 });
+  const next = norm(context.backgroundCostLedger(ledger, '2027-02-01'));
+  assert.deepStrictEqual(next, { month: '2027-02', monthYen: 0, day: '2027-02-01', dayCalls: 0, evalYen: 120, totalYen: 150 },
+    '開発と精度の確認の合計と、全部の合計は戻さない');
+});
+
+test('背景史の AI の費用: 出力の上限は、見込みに使った出力の量と同じ（API に送り、実費が見込みを超えないようにする）', () => {
+  assert.strictEqual(context.backgroundAiMaxOutputTokens(5, ''), 1500);
+  assert.strictEqual(context.backgroundAiMaxOutputTokens(5, '知らない'), Math.ceil(1500 * 2.1));
+  const withCap = context.backgroundAiEstimateYen(0, 5, '', '2027-01-01');
+  const price = context.novelModelPrice('', '2027-01-01');
+  assert.strictEqual(Math.round(withCap * 1e6), Math.round((1500 * price.input + 1500 * price.output) / 1e6 * 160 * 1e6));
+});
+
+test('背景史の AI の費用: 前の日・前の月の分を後から足しても、記録の期間を戻さない（新しい日の分を落とさない）', () => {
+  const ledger = { month: '2027-02', monthYen: 50, day: '2027-02-01', dayCalls: 3, evalYen: 10, totalYen: 200 };
+  const sameMonth = norm(context.backgroundCostAfter(ledger, { yen: 5, calls: 0, evaluation: true }, '2027-01-31'));
+  assert.deepStrictEqual(sameMonth, { month: '2027-02', monthYen: 50, day: '2027-02-01', dayCalls: 3, evalYen: 15, totalYen: 205 },
+    '前の月の分は、この月の合計と日の回数に入れない（全部の合計と開発の合計には入れる）');
+  const earlierDay = norm(context.backgroundCostAfter(
+    { month: '2027-02', monthYen: 50, day: '2027-02-03', dayCalls: 3, evalYen: 0, totalYen: 50 },
+    { yen: 5, calls: 1, evaluation: false }, '2027-02-02'));
+  assert.deepStrictEqual(earlierDay, { month: '2027-02', monthYen: 55, day: '2027-02-03', dayCalls: 3, evalYen: 0, totalYen: 55 },
+    '同じ月の前の日の分は、月の合計に入れ、その日の回数には入れない');
+});
+
+test('背景史の AI の費用: 入力の上限は、送る内容と語彙の UTF-8 のバイト数に決まった分を足す（トークン数の上限になる）', () => {
+  assert.strictEqual(context.bgUtf8Bytes('aあ𠮷'), 1 + 3 + 4);
+  assert.strictEqual(context.backgroundAiMaxInputTokens('{"a":"あ"}', '["い"]'), 11 + 7 + 4000);
+});
+
+test('背景史の AI の費用: 実績は、使用量の額とトークン数から出した額の大きいほう（丸めで少なく数えない）', () => {
+  const yen = context.backgroundAiActualYen({ cost_usd: 0.000001, input_tokens: 1e6, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9);
+  assert.strictEqual(Math.round(yen * 100) / 100, 48);
+  assert.strictEqual(context.backgroundAiActualYen({ cost_usd: 1, input_tokens: 1, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9), 160);
+});
+
+test('背景史の AI の費用: キャッシュの分は入力の内数なので、二重に数えない', () => {
+  const a = context.backgroundAiActualYen({ input_tokens: 1e6, cached_tokens: 5e5, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9);
+  const b = context.backgroundAiActualYen({ input_tokens: 1e6, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9);
+  assert.strictEqual(a, b);
+});
+
+test('背景史の AI の費用: 上限は、承認したときと今の設定の、小さいほう', () => {
+  const merged = JSON.parse(JSON.stringify(context.backgroundCostTighter(
+    { perRun: 100, monthly: 300, dailyCalls: 500, evalTotal: 100 },
+    { perRun: 200, monthly: 50, dailyCalls: 0, evalTotal: 100 })));
+  assert.deepStrictEqual(merged, { perRun: 100, monthly: 50, dailyCalls: 0, evalTotal: 100 });
+});
+
+test('背景史の AI の費用: 今の日は、記録の日と比べて新しいほう（古い日付で期間を戻さない）', () => {
+  assert.strictEqual(context.backgroundCostCurrentDay({ day: '2027-02-01' }, '2027-01-31'), '2027-02-01');
+  assert.strictEqual(context.backgroundCostCurrentDay({ day: '2027-01-31' }, '2027-02-01'), '2027-02-01');
+  assert.strictEqual(context.backgroundCostCurrentDay(null, '2027-02-01'), '2027-02-01');
+});
+
+test('背景史の AI の費用: 上限は設定の値で変えられ、読めない値は既定にする', () => {
+  assert.deepStrictEqual(norm(context.backgroundCostLimits({ perRun: '50', monthly: '', dailyCalls: 'x', evalTotal: '0' })),
+    { perRun: 50, monthly: 300, dailyCalls: 500, evalTotal: 0 });
+});
+
+
+// ---- 背景史の AI 下書きの書き込みの計画（JUL-650） ----
+const dfEl = (majors, minors) => ({ majors, minors });
+const dfLink = (chain, extra) => Object.assign({ chain_id: chain, new_chain_subject: '', new_chain_name: '',
+  content: dfEl(['出来事'], ['別れ']), method: dfEl([], []), function: dfEl(['動機'], []), acceptance: dfEl([], []),
+  reason: '昔を思い出す', confidence: 0.8, review: [] }, extra);
+const dfRow = (id, scene, chain, extra) => Object.assign({ link_id: id, 'シーン': scene, '連鎖ID': chain, '確認済': false, deleted: false }, extra);
+const dfOptions = { work: 'W', model: 'm', runAt: '2027-01-01 19:30',
+  scenes: { 5: { mid: '回想', sub: '過去' }, 6: { mid: '導入', sub: '日常' } },
+  chains: { C1: { subject: '甲', name: '甲の過去' } } };
+
+test('背景史の AI の書き込み: 候補を、確認していない AI の下書きの行にする（ai: の印と、シーンの構造の値）', () => {
+  const plan = norm(context.backgroundAiDraftPlan([], [{ no: 5, none: false, links: [dfLink('C1')] }], dfOptions));
+  assert.strictEqual(plan.append.length, 1);
+  const row = plan.append[0];
+  assert.strictEqual(row.link_id, 'ai:5:C1');
+  assert.strictEqual(row['確認済'], false);
+  assert.strictEqual(row.deleted, false);
+  assert.deepStrictEqual([row['シーン'], row['連鎖ID'], row['背景史主体'], row['連鎖名'], row['中カテゴリ'], row['小カテゴリ'], row['作品']],
+    [5, 'C1', '甲', '甲の過去', '回想', '過去', 'W']);
+  assert.deepStrictEqual([row['物語内容大'], row['物語内容小'], row['機能大'], row['描写手法大'], row['描写の文章']], ['出来事', '別れ', '動機', '', '']);
+  assert.deepStrictEqual(plan.deleteIds, []);
+  assert.deepStrictEqual(plan.update, []);
+});
+
+test('背景史の AI の書き込み: 新しい連鎖の候補は連鎖ID を空にし、主体と名前を入れる', () => {
+  const plan = norm(context.backgroundAiDraftPlan([], [{ no: 5, none: false,
+    links: [dfLink('', { new_chain_subject: '乙', new_chain_name: '乙の旅' })] }], dfOptions));
+  assert.deepStrictEqual([plan.append[0].link_id, plan.append[0]['連鎖ID'], plan.append[0]['背景史主体'], plan.append[0]['連鎖名']],
+    ['ai:5:new:乙/乙の旅', '', '乙', '乙の旅']);
+});
+
+test('背景史の AI の書き込み: やり直すと、確認していない前の下書きだけを論理削除し、重ならない', () => {
+  const existing = [dfRow('ai:5:C1', 5, 'C1'), dfRow('ai:5:C2', 5, 'C2'), dfRow('ai:6:C1', 6, 'C1', { '確認済': true }),
+    dfRow('ai:6:C3', 6, 'C3', { deleted: true })];
+  const plan = norm(context.backgroundAiDraftPlan(existing, [{ no: 5, none: false, links: [dfLink('C1')] },
+    { no: 6, none: true, links: [] }], dfOptions));
+  assert.deepStrictEqual(plan.deleteIds, ['ai:5:C2'], '当てたシーンの、確認していない下書きのうち、また出なかったものだけ（確認済・消した行は触れない）');
+  assert.deepStrictEqual(plan.append, [], '同じ ID の行を 2 つにしない');
+  assert.deepStrictEqual(plan.update.map((r) => r.link_id), ['ai:5:C1'], 'また出た下書きは、その行を書き換える');
+  assert.strictEqual(plan.update[0]['物語内容大'], '出来事');
+});
+
+test('背景史の AI の書き込み: 人の行・取り込んだ行・確認済の下書きと同じシーン・同じ連鎖の候補は書かない', () => {
+  const existing = [dfRow('C1|5', 5, 'C1', { '確認済': true }), dfRow('imp-7', 6, 'C1'), dfRow('ai:5:C2', 5, 'C2', { '確認済': 'TRUE' })];
+  const plan = norm(context.backgroundAiDraftPlan(existing, [{ no: 5, none: false, links: [dfLink('C1'), dfLink('C2'), dfLink('C3')] },
+    { no: 6, none: false, links: [dfLink('C1')] }], dfOptions));
+  assert.deepStrictEqual(plan.append.map((r) => r.link_id), ['ai:5:C3']);
+  assert.deepStrictEqual(plan.deleteIds, []);
+});
+
+test('背景史の AI の書き込み: 記録は、無しも含めてシーンごとに 1 行（理由・確信度・語彙外の語・モデル・時刻）', () => {
+  const plan = norm(context.backgroundAiDraftPlan([], [
+    { no: 5, none: false, links: [dfLink('C1', { review: [{ element: 'content', word: '謎', kind: 'unknown' }] }), dfLink('C2', { reason: '面影', confidence: 0.4 })] },
+    { no: 6, none: true, links: [] }], dfOptions));
+  assert.deepStrictEqual(plan.log, [
+    { 'シーン': 5, '判定': '当たる', '候補': 'C1,C2', '理由': '昔を思い出す / 面影', '確信度': 0.4, '語彙外': '謎', 'モデル': 'm', '実行': '2027-01-01 19:30', '作品': 'W' },
+    { 'シーン': 6, '判定': '無し', '候補': '', '理由': '', '確信度': '', '語彙外': '', 'モデル': 'm', '実行': '2027-01-01 19:30', '作品': 'W' }]);
+});
+
+test('背景史の AI の書き込み: 当たると言いながら候補が無いシーンは、無しとして記録する', () => {
+  const plan = norm(context.backgroundAiDraftPlan([], [{ no: 5, none: false, links: [] }], dfOptions));
+  assert.strictEqual(plan.log[0]['判定'], '無し');
+  assert.deepStrictEqual(plan.append, []);
+});
+
+
+test('背景史の書き出し: 確定していない AI の下書きは既定で出さず、連鎖ID の空の下書きでも止まらない（JUL-650）', () => {
+  const draft = bgxLink('c1', 2, { link_id: 'ai:2:c1', '確認済': false });
+  const newChain = bgxLink('', 1, { link_id: 'ai:1:new:乙/乙の旅', '確認済': false });
+  const confirmedDraft = bgxLink('c1', 1, { link_id: 'ai:1:c1', '確認済': true });
+  const { doc, errors } = norm(context.backgroundExportDocument(bgxInput({ links: [draft, newChain, confirmedDraft] })));
+  assert.deepStrictEqual(errors, []);
+  assert.deepStrictEqual(doc.chains[0].scenes.map((s) => s.no), [1], '人が確認済にした下書きは出す');
+  const withDrafts = norm(context.backgroundExportDocument(bgxInput({ links: [draft, confirmedDraft], includeDrafts: true })));
+  assert.deepStrictEqual(withDrafts.doc.chains[0].scenes.map((s) => s.no).sort(), [1, 2], '選べば下書きも出す（並びは行の順）');
 });
 
 let failed = 0;

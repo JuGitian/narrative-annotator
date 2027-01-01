@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'Background.gs',
+  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'BackgroundAiLogic.gs', 'BackgroundEvalLogic.gs', 'BackgroundCostLogic.gs', 'Background.gs', 'BackgroundAi.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -212,7 +212,8 @@ function makeContext(shape) {
   const propertyStore = {
     getProperty: (key) => (key in props ? props[key] : null),
     setProperty: (key, value) => { props[key] = String(value); },
-    deleteProperty: (key) => { delete props[key]; }
+    deleteProperty: (key) => { delete props[key]; },
+    getKeys: () => Object.keys(props)
   };
   const cacheStore = {};
   const sheets = {};
@@ -7671,6 +7672,238 @@ test('背景史の検査: 画面の題に作品名を出す', () => {
   const context = backgroundCheckContext();
   vm.runInContext('checkBackground()', context);
   assert.ok(lastAlert(context).startsWith('背景史の検査（' + WORK + '）'), lastAlert(context));
+});
+
+// ---- 背景史の AI 下書き（JUL-650）。AI は偽物で、語はすべて架空 ----
+
+function backgroundAiContext(answer) {
+  const context = backgroundCheckContext();
+  context.__put('_bg_scenes', [1, 2, 3].map((no) => ({ '全編シーン': no, '巻数': '1巻', 'タイトル': '第1話', '主語': '甲',
+    '中カテゴリ': '導入', '小カテゴリ': '日常の描写', scene_id: 'S' + no, deleted: false, '作品': WORK })));
+  context.__put('_bg_stories', [{ '登場人物': '甲', '背景史シーン': '1-1', '文章': '架空の過去', story_id: 'T1', deleted: false, '作品': WORK }]);
+  const calls = [];
+  context.__bgCalls = calls;
+  context.UrlFetchApp = {
+    fetch: (url, params) => {
+      const body = JSON.parse(params.payload);
+      calls.push({ endpoint: url.replace('http://fake', ''), body });
+      const reply = answer ? answer(body) : {
+        model: 'm', usage: { input_tokens: 1000, output_tokens: 100, cost_usd: 0.01 },
+        scenes: body.scenes.filter((s) => s.target).map((s) => (s.no === 2
+          ? { no: 2, none: false, links: [{ chain_id: 'c1', new_chain_subject: '', new_chain_name: '',
+            content: { majors: ['甲の出来事'], minors: ['甲の一'] }, method: { majors: [], minors: [] },
+            function: { majors: [], minors: [] }, acceptance: { majors: [], minors: [] },
+            reason: '架空の理由', confidence: 0.7, review: [] }] }
+          : { no: s.no, none: true, links: [] }))
+      };
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify(reply) };
+    }
+  };
+  vm.runInContext(`PropertiesService.getScriptProperties().setProperty('API_URL', 'http://fake');
+    PropertiesService.getScriptProperties().setProperty('API_KEY', 'k');
+    setActiveWork(${JSON.stringify(WORK)});`, context);
+  return context;
+}
+const bgAiLedger = (context) => JSON.parse(vm.runInContext('PropertiesService.getDocumentProperties().getProperty(BACKGROUND_AI_COST_KEY) || "null"', context));
+
+test('背景史の AI 下書き: 見込み額を出して聞き、「いいえ」なら AI を呼ばず、シートも費用の記録も変えない', () => {
+  const context = backgroundAiContext();
+  const before = JSON.stringify(context.__sheets['_bg_links_' + WORK].rows);
+  context.__alertAnswers.push('NO');
+  vm.runInContext('draftBackgroundWithAi()', context);
+  assert.match(context.__alerts[0], /円/);
+  assert.match(context.__alerts[0], /2 シーン/, '人の行のあるシーン 1 は当てない');
+  assert.strictEqual(context.__bgCalls.length, 0);
+  assert.strictEqual(JSON.stringify(context.__sheets['_bg_links_' + WORK].rows), before);
+  assert.strictEqual(bgAiLedger(context), null);
+  assert.ok(!context.__sheets['_bg_ai_' + WORK]);
+});
+
+test('背景史の AI 下書き: 「はい」なら、当てるシーンを送り、下書きと記録を書き、使った額を記録する（人の行は変えない）', () => {
+  const context = backgroundAiContext();
+  const human = JSON.stringify(context.__sheets['_bg_links_' + WORK].rows[0]);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('draftBackgroundWithAi()', context);
+  assert.strictEqual(context.__bgCalls.length, 1);
+  const call = context.__bgCalls[0];
+  assert.strictEqual(call.endpoint, '/annotate-background');
+  assert.deepStrictEqual(call.body.scenes.filter((s) => s.target).map((s) => s.no), [2, 3]);
+  assert.deepStrictEqual(call.body.stories, [{ character: '甲', scene: '1-1', text: '架空の過去' }]);
+  assert.strictEqual(call.body.max_output_tokens, 600, '当てる 2 シーン × 300（出力の上限を送る）');
+  const sentBytes = Buffer.byteLength(JSON.stringify(Object.assign({}, call.body, { max_input_tokens: undefined })), 'utf8');
+  assert.ok(call.body.max_input_tokens >= sentBytes, '入力の上限は、送る内容のバイト数以上');
+  assert.deepStrictEqual(call.body.chains.map((c) => c.id), ['c1'], '当てるシーンの外（シーン 1）に行のある連鎖');
+  assert.strictEqual(call.body.work, WORK);
+  assert.strictEqual(call.body.model, 'gemini-3.5-flash-lite', '作品のモデルが空でも、見込みに使ったモデルを送る');
+
+  const links = bgLive(context, '_bg_links');
+  assert.strictEqual(JSON.stringify(links[0]), human, '人の行は変えない');
+  assert.strictEqual(links.length, 2);
+  const draft = links[1];
+  assert.strictEqual(draft[bgLinkCol(context, 'link_id')], 'ai:2:c1');
+  assert.strictEqual(draft[bgLinkCol(context, '確認済')], false);
+  assert.strictEqual(draft[bgLinkCol(context, '物語内容大')], '甲の出来事');
+
+  const log = context.__sheets['_bg_ai_' + WORK].rows.filter((row) => row.some((v) => v !== ''));
+  assert.deepStrictEqual(log.map((row) => [row[0], row[1]]), [[2, '当たる'], [3, '無し']]);
+  const ledger = bgAiLedger(context);
+  assert.strictEqual(Math.round(ledger.monthYen * 10) / 10, 1.6, 'cost_usd 0.01 ドル = 1.6 円');
+  assert.strictEqual(ledger.dayCalls, 1);
+  assert.match(lastAlert(context), /下書き/);
+});
+
+test('背景史の AI 下書き: 見込みが上限を超えるなら、聞かずに理由を示して止め、AI を呼ばない', () => {
+  const context = backgroundAiContext();
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('BACKGROUND_AI_LIMIT_PER_RUN', '0.0001')", context);
+  vm.runInContext('draftBackgroundWithAi()', context);
+  assert.strictEqual(context.__bgCalls.length, 0);
+  assert.strictEqual(context.__alerts.length, 1);
+  assert.match(context.__alerts[0], /1 回の上限/);
+});
+
+test('背景史の AI 下書き: 月の合計は前の実行の分も数え、超えるなら止める（OK を押しても 0 に戻らない）', () => {
+  const context = backgroundAiContext();
+  const month = new Date().toISOString().slice(0, 7);
+  vm.runInContext(`PropertiesService.getDocumentProperties().setProperty(BACKGROUND_AI_COST_KEY,
+    JSON.stringify({ month: '${month}', monthYen: 299.99, day: '', dayCalls: 0, evalYen: 0, totalYen: 299.99 }))`, context);
+  vm.runInContext('draftBackgroundWithAi()', context);
+  assert.strictEqual(context.__bgCalls.length, 0);
+  assert.match(context.__alerts[0], /この月の合計/);
+});
+
+test('背景史の AI 下書き: 2 度目は、記録のあるシーンを当てず、AI を呼ばない（行は重ならない）', () => {
+  const context = backgroundAiContext();
+  context.__alertAnswers.push('YES');
+  vm.runInContext('draftBackgroundWithAi()', context);
+  const rows = JSON.stringify(bgLive(context, '_bg_links'));
+  vm.runInContext('draftBackgroundWithAi()', context);
+  assert.strictEqual(context.__bgCalls.length, 1);
+  assert.strictEqual(JSON.stringify(bgLive(context, '_bg_links')), rows);
+  assert.match(lastAlert(context), /当てるシーンがありません/);
+});
+
+test('背景史の AI 下書き: 答えを書く前に費用を記録する（書けなくても、使った額は残る）', () => {
+  const context = backgroundAiContext((body) => ({ model: 'm', usage: { cost_usd: 0.01 }, scenes: 'こわれた答え' }));
+  context.__alertAnswers.push('YES');
+  assert.throws(() => vm.runInContext('draftBackgroundWithAi()', context));
+  assert.strictEqual(Math.round(bgAiLedger(context).monthYen * 10) / 10, 1.6);
+});
+
+test('背景史の AI 下書き: 呼び出しが失敗しても、見込みの額を使ったものとして記録する（少なく数えない）', () => {
+  const context = backgroundAiContext();
+  context.UrlFetchApp = { fetch: () => ({ getResponseCode: () => 504, getContentText: () => 'timeout' }) };
+  context.__alertAnswers.push('YES');
+  assert.throws(() => vm.runInContext('draftBackgroundWithAi()', context));
+  const ledger = bgAiLedger(context);
+  assert.ok(ledger && ledger.monthYen > 0, '見込みの額を記録する');
+  assert.strictEqual(ledger.dayCalls, 1);
+});
+
+test('背景史の AI 下書き: 呼ぶ前に見込みの額で枠を押さえ、呼んだ後で実績に合わせる（同時に動く実行が枠を超えない）', () => {
+  let during = null;
+  const context = backgroundAiContext((body) => {
+    during = bgAiLedger(context);
+    return { model: 'm', usage: { cost_usd: 0.01 }, scenes: body.scenes.filter((s) => s.target).map((s) => ({ no: s.no, none: true, links: [] })) };
+  });
+  context.__alertAnswers.push('YES');
+  vm.runInContext('draftBackgroundWithAi()', context);
+  assert.ok(during && during.monthYen > 0 && during.dayCalls === 1, '呼んでいる間に、見込みの額と回数を押さえている');
+  const after = bgAiLedger(context);
+  assert.strictEqual(Math.round(after.monthYen * 10) / 10, 1.6, '呼んだ後は実績の額');
+  assert.strictEqual(after.dayCalls, 1, '回数は 2 度数えない');
+});
+
+test('背景史の AI 下書き: 呼んだ後の記録でロックが取れなくても、実績との差を控えに残し、次に合わせて数える', () => {
+  let calls = 0;
+  const context = backgroundAiContext((body) => ({ model: 'm', usage: { cost_usd: 0.05 },
+    scenes: body.scenes.filter((s) => s.target).map((s) => ({ no: s.no, none: true, links: [] })) }));
+  const original = context.LockService.getDocumentLock;
+  context.__lockFail = false;
+  context.LockService.getDocumentLock = () => {
+    const lock = original();
+    return { tryLock: () => !context.__lockFail && lock.tryLock(), releaseLock: () => lock.releaseLock() };
+  };
+  const fetch = context.UrlFetchApp.fetch;
+  context.UrlFetchApp.fetch = (url, params) => { calls += 1; context.__lockFail = true; return fetch(url, params); };
+  context.__alertAnswers.push('YES');
+  try { vm.runInContext('draftBackgroundWithAi()', context); } catch (e) { /* 下書きの書き込みもロックで止まる */ }
+  context.__lockFail = false;
+  assert.strictEqual(calls, 1);
+  const ledger = JSON.parse(JSON.stringify(vm.runInContext('readBackgroundAiLedger_()', context)));
+  assert.strictEqual(Math.round(ledger.monthYen * 10) / 10, 8, '0.05 ドル = 8 円。控えの差も数える');
+});
+
+test('背景史の AI 下書き: 古い日付で枠を押さえても、新しい月の合計と回数で上限を確かめる（期間を戻さない）', () => {
+  const context = backgroundAiContext();
+  vm.runInContext(`PropertiesService.getDocumentProperties().setProperty(BACKGROUND_AI_COST_KEY,
+    JSON.stringify({ month: '2027-02', monthYen: 299, day: '2027-02-01', dayCalls: 499, evalYen: 0, totalYen: 299 }))`, context);
+  const verdict = JSON.parse(JSON.stringify(vm.runInContext(
+    "reserveBackgroundAiCost_(2, backgroundCostLimits({}), false, '2027-01-31', 0)", context)));
+  assert.strictEqual(verdict.ok, false, '2 月の 299 円 + 2 円は上限を超える');
+  assert.strictEqual(bgAiLedger(context).monthYen, 299, '記録は変えない');
+});
+
+test('背景史の AI 下書き: 承認の後に上限を下げたら、新しい上限で確かめる', () => {
+  const context = backgroundAiContext();
+  vm.runInContext("PropertiesService.getScriptProperties().setProperty('BACKGROUND_AI_LIMIT_DAILY_CALLS', '0')", context);
+  const verdict = JSON.parse(JSON.stringify(vm.runInContext(
+    "reserveBackgroundAiCost_(1, backgroundCostLimits({}), false, '2027-01-01', 0)", context)));
+  assert.strictEqual(verdict.ok, false, '今の設定では 1 日 0 回');
+  assert.strictEqual(bgAiLedger(context), null, '押さえない');
+});
+
+test('背景史の AI 下書き: 日付はロックを取った後で読み直す（待つ間に月が替わっても、新しい月で数える）', () => {
+  const context = backgroundAiContext();
+  vm.runInContext(`PropertiesService.getDocumentProperties().setProperty(BACKGROUND_AI_COST_KEY,
+    JSON.stringify({ month: '2027-01', monthYen: 0, day: '2027-01-31', dayCalls: 0, evalYen: 0, totalYen: 0 }));
+    novelCostDay_ = function () { return '2027-02-01'; };`, context);
+  const verdict = JSON.parse(JSON.stringify(vm.runInContext(
+    "reserveBackgroundAiCost_(2, backgroundCostLimits({}), false, '2027-01-31', 0)", context)));
+  assert.strictEqual(verdict.day, '2027-02-01');
+  const ledger = bgAiLedger(context);
+  assert.deepStrictEqual([ledger.month, ledger.monthYen, ledger.dayCalls], ['2027-02', 2, 1]);
+});
+
+test('背景史の AI 下書き: 押さえる日の単価で見込みを出し直し、承認した額を超えるなら呼ばない', () => {
+  const context = backgroundAiContext();
+  const verdict = JSON.parse(JSON.stringify(vm.runInContext(
+    "reserveBackgroundAiCost_(1, backgroundCostLimits({}), false, '2027-01-01', 0, function () { return 2; })", context)));
+  assert.strictEqual(verdict.ok, false);
+  assert.match(verdict.reasons.join(''), /単価/);
+  assert.strictEqual(bgAiLedger(context), null, '押さえない');
+});
+
+test('背景史の AI 下書き: 控えは、読んだものだけを消し、数えたものは二度数えない', () => {
+  const context = backgroundAiContext();
+  const props = "PropertiesService.getDocumentProperties()";
+  vm.runInContext(`${props}.setProperty(BACKGROUND_AI_COST_PENDING_PREFIX + 'a', JSON.stringify({ yen: 5, evaluation: false, day: '2027-01-01' }))`, context);
+  // 記録を読んだ後に、ほかの処理が控えを書く
+  vm.runInContext(`updateBackgroundAiLedger_(function (record) {
+    ${props}.setProperty(BACKGROUND_AI_COST_PENDING_PREFIX + 'b', JSON.stringify({ yen: 7, evaluation: false, day: '2027-01-01' }));
+    return backgroundCostAfter(record, { yen: 0, calls: 0, evaluation: false }, '2027-01-01');
+  })`, context);
+  assert.ok(vm.runInContext(`${props}.getProperty(BACKGROUND_AI_COST_PENDING_PREFIX + 'b')`, context), '読んでいない控えは消さない');
+  assert.strictEqual(bgAiLedger(context).totalYen, 5);
+  assert.strictEqual(JSON.parse(JSON.stringify(vm.runInContext('readBackgroundAiLedger_()', context))).totalYen, 12);
+  // 保存の後・消す前に止まった: 控え a が残っていても、二度は数えない
+  vm.runInContext(`${props}.setProperty(BACKGROUND_AI_COST_PENDING_PREFIX + 'a', JSON.stringify({ yen: 5, evaluation: false, day: '2027-01-01' }))`, context);
+  assert.strictEqual(JSON.parse(JSON.stringify(vm.runInContext('readBackgroundAiLedger_()', context))).totalYen, 12);
+  // 次に記録を書くとき、数え終えた控えも消す（残り続けない）
+  vm.runInContext("updateBackgroundAiLedger_(function (record) { return backgroundCostAfter(record, { yen: 0, calls: 0, evaluation: false }, '2027-01-01'); })", context);
+  assert.strictEqual(vm.runInContext(`${props}.getProperty(BACKGROUND_AI_COST_PENDING_PREFIX + 'a')`, context), null);
+  assert.strictEqual(bgAiLedger(context).totalYen, 12);
+});
+
+test('背景史の AI 下書き: メニューの「背景史」にあり、頒布用に初期化すると記録のシートも配らない', () => {
+  const context = backgroundAiContext();
+  topMenuItems(context);
+  assert.ok(context.__allMenus.find((m) => m.title === '背景史').items.some((i) => i.handler === 'draftBackgroundWithAi'));
+  vm.runInContext("workSheetFor_('_bg_ai', " + JSON.stringify(WORK) + ')', context);
+  assert.ok(context.__sheets['_bg_ai_' + WORK]);
+  vm.runInContext('setupSheets(); removeResumeTriggers_ = function () {};', context);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('prepareForDistribution()', context);
+  assert.ok(!context.__sheets['_bg_ai_' + WORK]);
 });
 
 // ---- 背景史を付ける画面（JUL-650 の⑤）。語はすべて架空 ----

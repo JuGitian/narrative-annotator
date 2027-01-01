@@ -19,9 +19,10 @@
 // _gold は評価セットの正解の入力シート（GoldSheet.gs）。作品を消す・頒布用に初期化する
 // ときに一緒に消えるよう、作品ごとのシートとして扱う。_ai_compare は AI と人の値の
 // 比較で直された所の一覧（AiCompare.gs）で、同じ理由でここに入れる
-// 背景史の分析のシート（BackgroundLogic.gs の BACKGROUND_SHEET_KINDS）も作品ごと
+// 背景史の分析のシート（BackgroundLogic.gs の BACKGROUND_SHEET_KINDS）も作品ごと。
+// _bg_ai は背景史の AI 下書きの記録（シーンごとに最新の 1 行。BackgroundAi.gs）
 var WORK_SHEET_KINDS = ['panels', 'pages', 'chapters', '_characters', '_gold', 'paragraphs',
-  '_ai_compare', '_bg_links', '_bg_chains', '_bg_stories', '_bg_scenes', '_bg_check'];
+  '_ai_compare', '_bg_links', '_bg_chains', '_bg_stories', '_bg_scenes', '_bg_check', '_bg_ai'];
 
 var CHARACTERS_HEADERS = ['名前', '別名', '特徴', '初出ページ'];
 
@@ -175,6 +176,10 @@ function initializeWorkSheet_(kind, sheet) {
     sheet.setFrozenRows(1);
   } else if (kind === '_bg_check') {
     writeHeaders_(sheet, BACKGROUND_CHECK_HEADERS);
+    ensureDataRows_(sheet, 1);
+    sheet.setFrozenRows(1);
+  } else if (kind === '_bg_ai') {
+    writeHeaders_(sheet, BACKGROUND_AI_LOG_HEADERS);
     ensureDataRows_(sheet, 1);
     sheet.setFrozenRows(1);
   } else if (BACKGROUND_SHEET_HEADERS[kind]) {
