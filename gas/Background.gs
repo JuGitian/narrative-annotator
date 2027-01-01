@@ -113,6 +113,158 @@ function importLegacyBackground() {
     '\n\n控え: ' + backup.name, ui.ButtonSet.OK);
 }
 
+/**
+ * メニュー: 作業対象の作品の背景史を検査し、見つけた所を `_bg_check_<作品>` に書く。
+ *
+ * 値は直さない（表記の揺れは候補を添え、人が選ぶ）。一覧は実行のたびに作り直す。
+ */
+function checkBackground() {
+  if (stopIfNotMigrated_()) return;
+  var ui = SpreadsheetApp.getUi();
+  var work = findWork_(getActiveWork());
+  if (!work) {
+    ui.alert('分析対象が選ばれていません。メニュー「分析対象」→「切り替える」で選んでください。');
+    return;
+  }
+  var issues = backgroundIssuesFor_(work.name);
+  var sheet = workSheetFor_('_bg_check', work.name);
+  deleteDataRows_(sheet);
+  if (issues.length > 0) {
+    var rows = issues.map(function (issue) {
+      return [issue.sheet, issue.id, issue.item, issue.value, issue.problem, issue.candidates.join('、')];
+    });
+    ensureDataRows_(sheet, rows.length);
+    sheet.getRange(2, 1, rows.length, BACKGROUND_CHECK_HEADERS.length).setValues(rows);
+  }
+  var counts = {};
+  issues.forEach(function (issue) { counts[issue.problem] = (counts[issue.problem] || 0) + 1; });
+  ui.alert('背景史の検査（' + work.name + '）', issues.length === 0
+    ? '直す所は見つかりませんでした。'
+    : issues.length + ' 件あります。「' + sheet.getName() + '」シートに一覧を書きました（値は直していません）。\n\n' +
+      Object.keys(counts).map(function (problem) { return '・' + problem + ': ' + counts[problem]; }).join('\n'),
+  ui.ButtonSet.OK);
+}
+
+/**
+ * 1 作品分の背景史の検査の結果（語彙のシートの読めない行を含む）。
+ * @param {string} workName 作品名
+ * @return {Array<Object>} backgroundCheck の結果の形
+ * @private
+ */
+function backgroundIssuesFor_(workName) {
+  var vocab = readBackgroundVocabularySheet_();
+  var story = { mids: [], subs: [] };
+  readTaxonomy_().categories.forEach(function (category) {
+    story.mids.push(category.mid);
+    story.subs = story.subs.concat(category.subs);
+  });
+  var objects = readBackgroundObjects_(workName);
+  var vocabIssues = vocab.errors.map(function (error) {
+    return { sheet: BACKGROUND_CATEGORIES_SHEET_NAME, id: String(error.row) + ' 行目', item: '', value: '',
+      problem: error.reason, candidates: [] };
+  });
+  return vocabIssues.concat(backgroundCheck({
+    vocab: vocab, story: story, links: objects._bg_links, chains: objects._bg_chains,
+    stories: objects._bg_stories, scenes: objects._bg_scenes
+  }));
+}
+
+/** 語彙のシートを読む（シートが無ければ空の語彙）。 @private */
+function readBackgroundVocabularySheet_() {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(BACKGROUND_CATEGORIES_SHEET_NAME);
+  var table = sheet ? readSheetTable_(sheet) : { headers: BACKGROUND_CATEGORY_HEADERS, rows: [] };
+  return readBackgroundVocabulary(table.headers, table.rows);
+}
+
+/** 1 作品分の 4 種類のシートを、見出しの名前をキーにした行にして読む（シートは作らない）。 @private */
+function readBackgroundObjects_(workName) {
+  var objects = {};
+  BACKGROUND_SHEET_KINDS.forEach(function (kind) {
+    var sheet = existingWorkSheet_(kind, workName);
+    objects[kind] = sheet ? backgroundRowObjects_(kind, readBackgroundSheetRows_(sheet, kind)) : [];
+  });
+  return objects;
+}
+
+// BHG への書き出し先（マイドライブ直下）。BHG は Mac に同期した Drive のファイルとして読む
+var BACKGROUND_EXPORT_FOLDER_NAME = '物語構造分析_BHG連携';
+
+/**
+ * メニュー: 作業対象の作品の背景史を、BHG への書き出し先に「<作品名>.json」として書く。
+ *
+ * 同じ名前のファイルがあれば中身を更新する（増やさない）。BHG が取り込みを見送る形なら書かずに理由を示し、
+ * 前のファイルを残す（BHG は前に取り込んだ内容を使い続ける）。
+ */
+function exportBackgroundToBhg() {
+  if (stopIfNotMigrated_()) return;
+  var ui = SpreadsheetApp.getUi();
+  var title = 'BHG へ書き出す';
+  var work = findWork_(getActiveWork());
+  if (!work) {
+    ui.alert('分析対象が選ばれていません。メニュー「分析対象」→「切り替える」で選んでください。');
+    return;
+  }
+  var objects = readBackgroundObjects_(work.name);
+  var live = function (rows) {
+    return rows.filter(function (row) { return String(row.deleted).toUpperCase() !== 'TRUE'; });
+  };
+  if (live(objects._bg_scenes).length === 0) {
+    ui.alert(title, '「' + work.name + '」には本編シーンがありません。書き出しは、本編シーンのある作品だけに対応しています。',
+      ui.ButtonSet.OK);
+    return;
+  }
+  var result = backgroundExportDocument({
+    work: work.name, exportedAt: new Date().toISOString(), vocab: readBackgroundVocabularySheet_(),
+    scenes: objects._bg_scenes, chains: objects._bg_chains, links: objects._bg_links, stories: objects._bg_stories
+  });
+  if (!result.doc) {
+    ui.alert(title, 'BHG が取り込めない形なので、書き出しませんでした（前に書き出したファイルは残しています）。\n\n' +
+      result.errors.slice(0, 15).join('\n') + (result.errors.length > 15 ? '\nほか ' + (result.errors.length - 15) + ' 件' : '') +
+      '\n\n「背景史」→「検査する」で一覧を見られます。', ui.ButtonSet.OK);
+    return;
+  }
+
+  var folder = findRootFolder_(BACKGROUND_EXPORT_FOLDER_NAME) || DriveApp.createFolder(BACKGROUND_EXPORT_FOLDER_NAME);
+  var name = work.name + '.json';
+  var content = JSON.stringify(result.doc, null, 2);
+  var files = folder.getFilesByName(name);
+  if (files.hasNext()) files.next().setContent(content);
+  else folder.createFile(name, content, 'application/json');
+
+  var doc = result.doc;
+  var confirmedCount = function (list) { return list.filter(function (item) { return item.confirmed; }).length; };
+  var chainScenes = doc.chains.reduce(function (list, chain) { return list.concat(chain.scenes); }, []);
+  var emptySub = doc.scenes.filter(function (scene) { return scene.subcategory === ''; }).length;
+  ui.alert(title, '「' + BACKGROUND_EXPORT_FOLDER_NAME + '/' + name + '」に書き出しました。\n\n' +
+    '本編シーン ' + doc.scenes.length + '（確認済 ' + confirmedCount(doc.scenes) + '）\n' +
+    '連鎖 ' + doc.chains.length + ' / 連鎖のシーン ' + chainScenes.length + '（確認済 ' + confirmedCount(chainScenes) + '）\n' +
+    '背景史の物語 ' + doc.background_stories.length +
+    (emptySub > 0 ? '\n\n小カテゴリが空の本編シーン: ' + emptySub + '（BHG の物語のパターンに入りません）' : '') +
+    (result.warnings.length > 0 ? '\n\n注意:\n' + result.warnings.slice(0, 10).join('\n') : ''),
+    ui.ButtonSet.OK);
+}
+
+/** 行を、見出しの名前をキーにした形にする（値のある行だけ）。 @private */
+function backgroundRowObjects_(kind, rows) {
+  var headers = BACKGROUND_SHEET_HEADERS[kind];
+  return rows.filter(function (row) {
+    return row.some(function (value) { return value !== '' && value !== null && value !== undefined; });
+  }).map(function (row) {
+    var object = {};
+    headers.forEach(function (header, i) { object[header] = row[i]; });
+    return object;
+  });
+}
+
+/** シートの見出しとデータ行を読む。 @private */
+function readSheetTable_(sheet) {
+  var width = sheet.getLastColumn();
+  var last = sheet.getLastRow();
+  if (width < 1) return { headers: [], rows: [] };
+  var headers = sheet.getRange(1, 1, 1, width).getValues()[0].map(function (h) { return String(h || '').trim(); });
+  return { headers: headers, rows: last < 2 ? [] : sheet.getRange(2, 1, last - 1, width).getValues() };
+}
+
 /** 取り込む行の数の合計。 @private */
 function backgroundTotal_(plan) {
   return Object.keys(plan.byWork).reduce(function (sum, work) { return sum + plan.byWork[work].length; }, 0);

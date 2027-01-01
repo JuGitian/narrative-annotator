@@ -21,7 +21,7 @@
 // 比較で直された所の一覧（AiCompare.gs）で、同じ理由でここに入れる
 // 背景史の分析のシート（BackgroundLogic.gs の BACKGROUND_SHEET_KINDS）も作品ごと
 var WORK_SHEET_KINDS = ['panels', 'pages', 'chapters', '_characters', '_gold', 'paragraphs',
-  '_ai_compare', '_bg_links', '_bg_chains', '_bg_stories', '_bg_scenes'];
+  '_ai_compare', '_bg_links', '_bg_chains', '_bg_stories', '_bg_scenes', '_bg_check'];
 
 var CHARACTERS_HEADERS = ['名前', '別名', '特徴', '初出ページ'];
 
@@ -171,6 +171,10 @@ function initializeWorkSheet_(kind, sheet) {
     sheet.hideColumns(GOLD_HEADERS.indexOf('panel_ids') + 1);
   } else if (kind === '_ai_compare') {
     writeHeaders_(sheet, AI_COMPARE_HEADERS);
+    ensureDataRows_(sheet, 1);
+    sheet.setFrozenRows(1);
+  } else if (kind === '_bg_check') {
+    writeHeaders_(sheet, BACKGROUND_CHECK_HEADERS);
     ensureDataRows_(sheet, 1);
     sheet.setFrozenRows(1);
   } else if (BACKGROUND_SHEET_HEADERS[kind]) {

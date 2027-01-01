@@ -15,7 +15,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
 const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
 
@@ -3292,6 +3292,137 @@ test('背景史の取り込み: 作品ごとの件数を、元のデータとシ
     rows: [{ work: '甲作', source: 3, sheet: 3, ok: true }, { work: '乙作', source: 1, sheet: 0, ok: false },
       { work: '丙作', source: 0, sheet: 2, ok: false }]
   });
+});
+
+// ---- 背景史の検査（BackgroundCheckLogic.gs、JUL-650 の④）。語はすべて架空 ----
+
+const BGC_STORY = { mids: ['導入', '展開'], subs: ['日常の描写', '目標の提示', '再会'] };
+const bgcVocab = () => context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS);
+const bgcLink = (extra) => Object.assign({ link_id: 'L1', '連鎖ID': 'c1', '背景史主体': '甲', 'シーン': 1,
+  '中カテゴリ': '導入', '小カテゴリ': '日常の描写', '物語内容大': '甲の出来事', '物語内容小': '甲の一',
+  '描写手法大': '', '描写手法小': '', '機能大': '', '機能小': '', '受容大': '', '受容小': '', deleted: false }, extra);
+const bgcInput = (extra) => Object.assign({
+  vocab: bgcVocab(), story: BGC_STORY,
+  links: [bgcLink()], chains: [{ '連鎖ID': 'c1', '背景史主体': '甲', deleted: false }],
+  stories: [], scenes: [{ scene_id: 'S1', '全編シーン': 1, '中カテゴリ': '導入', '小カテゴリ': '日常の描写', deleted: false }]
+}, extra);
+const bgcProblems = (input) => norm(context.backgroundCheck(input)).map((issue) => issue.problem);
+
+test('背景史の検査: 語彙どおりで番号も合っていれば、何も出さない', () => {
+  assert.deepStrictEqual(norm(context.backgroundCheck(bgcInput())), []);
+});
+
+test('背景史の検査: 4 要素の語彙外の大・小と、選んだ大の下に無い小を、要素の名前つきで出す', () => {
+  const issues = norm(context.backgroundCheck(bgcInput({ links: [bgcLink({ '物語内容大': '甲の出来事,誤字の大', '物語内容小': '乙の一,無い小' })] })));
+  assert.deepStrictEqual(issues.map((i) => [i.item, i.value, i.problem]), [
+    ['物語内容大', '誤字の大', '語彙に無い大カテゴリ'],
+    ['物語内容小', '無い小', '語彙に無い小カテゴリ'],
+    ['物語内容小', '乙の一', '選んだ大カテゴリの下に無い小カテゴリ']]);
+  assert.strictEqual(issues[0].sheet, '_bg_links');
+  assert.strictEqual(issues[0].id, 'L1');
+});
+
+test('背景史の検査: 物語の小カテゴリが語彙に無ければ、元の語のまま出し、似た語を候補に添える（置き換えない）', () => {
+  const input = bgcInput({ links: [bgcLink({ '小カテゴリ': '目標提示' })] });
+  const issues = norm(context.backgroundCheck(input));
+  assert.deepStrictEqual(issues.map((i) => [i.item, i.value, i.problem]), [['小カテゴリ', '目標提示', '物語の語彙に無い小カテゴリ']]);
+  assert.deepStrictEqual(issues[0].candidates, ['目標の提示']);
+  assert.strictEqual(input.links[0]['小カテゴリ'], '目標提示', '元の値は変えない');
+});
+
+test('背景史の検査: 小カテゴリの空・主体の抜け・連鎖の一覧との食い違いを出す', () => {
+  assert.deepStrictEqual(bgcProblems(bgcInput({ links: [bgcLink({ '小カテゴリ': '' })] })), ['小カテゴリが空（書き出せない）']);
+  assert.deepStrictEqual(bgcProblems(bgcInput({ links: [bgcLink({ '背景史主体': '' })] })), ['背景史主体が空']);
+  assert.deepStrictEqual(bgcProblems(bgcInput({ links: [bgcLink({ '連鎖ID': 'c9' })] })), ['連鎖の一覧に無い連鎖']);
+  assert.deepStrictEqual(bgcProblems(bgcInput({ links: [bgcLink({ '背景史主体': '乙' })] })), ['連鎖の一覧と背景史主体が違う']);
+  assert.deepStrictEqual(bgcProblems(bgcInput({ chains: [{ '連鎖ID': 'c1', '背景史主体': '', deleted: false }], links: [] })), ['背景史主体が空']);
+});
+
+test('背景史の検査: 本編シーンに無い通し番号と、本編シーンと違う中カテゴリを出す（本編シーンの無い作品では番号を見ない）', () => {
+  assert.deepStrictEqual(bgcProblems(bgcInput({ links: [bgcLink({ 'シーン': 7 })] })), ['本編シーンに無い通し番号']);
+  assert.deepStrictEqual(bgcProblems(bgcInput({ links: [bgcLink({ '中カテゴリ': '展開' })] })), ['本編シーンと中カテゴリが違う']);
+  assert.deepStrictEqual(bgcProblems(bgcInput({ scenes: [], links: [bgcLink({ 'シーン': 7 })] })), []);
+});
+
+test('背景史の検査: 全列が同じ行（鍵を除く）を重なりとして出し、消した行は見ない', () => {
+  const issues = norm(context.backgroundCheck(bgcInput({ links: [bgcLink(), bgcLink({ link_id: 'L2' }),
+    bgcLink({ link_id: 'L3', '物語内容大': '誤字の大', deleted: true })] })));
+  assert.deepStrictEqual(issues.map((i) => [i.id, i.problem]), [['L2', '前の行と全列が同じ（L1）']]);
+});
+
+test('背景史の検査: 候補は似た語を近い順に 3 つまで。似た語が無ければ空', () => {
+  assert.deepStrictEqual(norm(context.backgroundCandidates('再開', ['再会', '再会の約束', '日常'])), ['再会', '再会の約束']);
+  assert.deepStrictEqual(norm(context.backgroundCandidates('まったく違う', ['再会'])), []);
+});
+
+// ---- 背景史の BHG への書き出し（BackgroundExportLogic.gs、JUL-650 の④）。値はすべて架空 ----
+
+const bgxScene = (no, extra) => Object.assign({ '巻数': '1巻', 'タイトル': '第1話', '全編シーン': no, '主語': '甲',
+  '中カテゴリ': '導入', '小カテゴリ': '日常の描写', '目的語': '', '確認済': true, deleted: false }, extra);
+const bgxLink = (chain, no, extra) => Object.assign({ link_id: chain + no, '連鎖ID': chain, '背景史主体': '甲', 'シーン': no,
+  '背景史ID': '', '関連描写ID': '', '物語内容大': '甲の出来事', '物語内容小': '甲の一', '描写手法大': '', '描写手法小': '',
+  '機能大': '丁の働き', '機能小': '', '受容大': '', '受容小': '', '確認済': true, deleted: false }, extra);
+const bgxInput = (extra) => Object.assign({
+  work: '架空の作品', exportedAt: '2027-01-01T00:00:00.000Z', vocab: context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS),
+  scenes: [bgxScene(2), bgxScene(1, { '確認済': false })],
+  chains: [{ '連鎖ID': 'c1', '背景史主体': '甲', '連鎖名': '架空の連鎖', '類型': '解消型,回復', deleted: false }],
+  links: [bgxLink('c1', 1, { '背景史ID': '1-1', '関連描写ID': '5+1' }), bgxLink('c1', 2)],
+  stories: [{ '登場人物': '甲', '背景史シーン': '1-2', '文章': '架空の文章', '出典': '1巻:第1話:3', '主語': '甲',
+    '中カテゴリ': '導入', '小カテゴリ': '日常の描写', '目的語': '', 'シーンの登場人物': '甲,乙', '確認済': true, deleted: false }]
+}, extra);
+
+test('背景史の書き出し: BHG と決めた形にする（番号は数・並びは配列・類型は「型」を外す・確認済は真偽）', () => {
+  const { doc, errors, warnings } = norm(context.backgroundExportDocument(bgxInput()));
+  assert.deepStrictEqual(errors, []);
+  assert.deepStrictEqual(warnings, []);
+  assert.strictEqual(doc.schema_version, 1);
+  assert.strictEqual(doc.exported_at, '2027-01-01T00:00:00.000Z');
+  assert.strictEqual(doc.work, '架空の作品');
+  assert.deepStrictEqual(doc.scenes.map((s) => [s.no, s.confirmed]), [[1, false], [2, true]], '通し番号の順');
+  assert.deepStrictEqual(doc.scenes[0], { no: 1, volume: '1巻', title: '第1話', subject: '甲', category: '導入',
+    subcategory: '日常の描写', object: '', confirmed: false });
+  const chain = doc.chains[0];
+  assert.deepStrictEqual([chain.id, chain.subject, chain.name, chain.types], ['c1', '甲', '架空の連鎖', ['解消', '回復']]);
+  assert.deepStrictEqual(chain.scenes[0], { no: 1,
+    categories: { content: ['甲の出来事'], method: [], function: ['丁の働き'], acceptance: [] },
+    subcategories: { content: ['甲の一'], method: [], function: [], acceptance: [] },
+    background_ids: ['1-1'], related_ids: ['5+1'], confirmed: true });
+  assert.deepStrictEqual(doc.background_stories[0], { character: '甲', no: '1-2', text: '架空の文章', source: '1巻:第1話:3',
+    subject: '甲', category: '導入', subcategory: '日常の描写', object: '', characters: ['甲', '乙'], confirmed: true });
+});
+
+test('背景史の書き出し: 消した行は書き出さない', () => {
+  const input = bgxInput();
+  input.links.push(bgxLink('c1', 9, { deleted: true }));
+  input.scenes.push(bgxScene(3, { deleted: 'TRUE' }));
+  const { doc, errors } = norm(context.backgroundExportDocument(input));
+  assert.deepStrictEqual(errors, []);
+  assert.deepStrictEqual(doc.scenes.map((s) => s.no), [1, 2]);
+  assert.deepStrictEqual(doc.chains[0].scenes.map((s) => s.no), [1, 2]);
+});
+
+test('背景史の書き出し: BHG がファイルごと見送る形なら、理由を返して書き出さない', () => {
+  const cases = [
+    [{ scenes: [bgxScene('12-2')] }, /数/],
+    [{ scenes: [bgxScene(1), bgxScene(1)] }, /重な/],
+    [{ links: [bgxLink('c1', 5)] }, /本編シーンに無い/],
+    [{ chains: [{ '連鎖ID': 'c1', deleted: false }, { '連鎖ID': 'c1', deleted: false }] }, /連鎖ID が重な/],
+    [{ links: [bgxLink('c9', 1)] }, /連鎖の一覧に無い/],
+    [{ links: [bgxLink('c1', 1, { '物語内容大': '誤字の大' })] }, /語彙に無い/]
+  ];
+  cases.forEach(([extra, pattern]) => {
+    const result = norm(context.backgroundExportDocument(bgxInput(extra)));
+    assert.strictEqual(result.doc, null, JSON.stringify(extra));
+    assert.ok(result.errors.some((e) => pattern.test(e)), JSON.stringify(result.errors));
+  });
+});
+
+test('背景史の書き出し: 知らない類型は書き出したうえで知らせる（BHG は取り込み、生成に使わない）', () => {
+  const input = bgxInput({ chains: [{ '連鎖ID': 'c1', '類型': '解消・回復', deleted: false }] });
+  const result = norm(context.backgroundExportDocument(input));
+  assert.deepStrictEqual(result.errors, []);
+  assert.deepStrictEqual(result.doc.chains[0].types, ['解消・回復']);
+  assert.ok(result.warnings.some((e) => /類型/.test(e)), JSON.stringify(result.warnings));
 });
 
 let failed = 0;

@@ -33,7 +33,9 @@ function onOpen() {
 
   // 背景史分析（JUL-650）。画面・検査・書き出しは、この下に足していく
   var background = ui.createMenu('背景史')
-    .addItem('従来データを取り込む', 'importLegacyBackground');
+    .addItem('従来データを取り込む', 'importLegacyBackground')
+    .addItem('検査する（語彙外・通し番号・主体）', 'checkBackground')
+    .addItem('BHG へ書き出す（作業対象の作品）', 'exportBackgroundToBhg');
 
   var admin = ui.createMenu('管理')
     .addItem('初期セットアップ', 'setupSheets')

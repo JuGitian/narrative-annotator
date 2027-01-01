@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'Background.gs',
+  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'Background.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -6729,6 +6729,169 @@ test('背景史の取り込み: メニューの「背景史」にある', () => 
   topMenuItems(context);
   const menu = context.__allMenus.find((m) => m.title === '背景史');
   assert.ok(menu && menu.items.some((item) => item.handler === 'importLegacyBackground'));
+});
+
+// ---- 背景史の検査（JUL-650 の④）。語はすべて架空 ----
+
+/** 語彙と、1 作品分の背景史のシートを用意する（値は語彙どおり）。 */
+function backgroundCheckContext() {
+  const context = defaultContext();
+  context.__sheets._categories = makeSheetWithHeaders('_categories', ['領域', '中カテゴリ', '小カテゴリ', ''],
+    [['甲', '導入', '日常の描写', '目標の提示']]);
+  context.__sheets._background_categories = makeSheetWithHeaders('_background_categories',
+    ['要素', '大カテゴリ', '小カテゴリ', '説明', '典型例', '境界例'],
+    [['物語内容', '甲の出来事', '甲の一', '', '', ''], ['機能', '丁の働き', '', '', '', '']]);
+  const put = (kind, values) => {
+    vm.runInContext('backgroundSheetFor_(' + JSON.stringify(kind) + ', ' + JSON.stringify(WORK) + ')', context);
+    const headers = vm.runInContext('BACKGROUND_SHEET_HEADERS[' + JSON.stringify(kind) + ']', context);
+    context.__sheets[kind + '_' + WORK].rows.splice(0, Infinity,
+      ...values.map((v) => headers.map((h) => (v[h] === undefined ? '' : v[h]))));
+  };
+  put('_bg_chains', [{ '連鎖ID': 'c1', '背景史主体': '甲', deleted: false, '作品': WORK }]);
+  put('_bg_scenes', [{ '全編シーン': 1, '中カテゴリ': '導入', '小カテゴリ': '日常の描写', scene_id: 'S1', deleted: false, '作品': WORK }]);
+  put('_bg_links', [{ link_id: 'L1', '連鎖ID': 'c1', '背景史主体': '甲', 'シーン': 1, '中カテゴリ': '導入', '小カテゴリ': '目標提示',
+    '物語内容大': '甲の出来事', '物語内容小': '甲の一', deleted: false, '作品': WORK }]);
+  context.__put = put;
+  return context;
+}
+
+test('背景史の検査: 作業対象の作品を検査し、見つけた所を候補つきで一覧のシートに書く（元のシートは変えない）', () => {
+  const context = backgroundCheckContext();
+  const before = JSON.stringify(context.__sheets['_bg_links_' + WORK].rows);
+
+  vm.runInContext('checkBackground()', context);
+
+  const list = context.__sheets['_bg_check_' + WORK].rows.filter((row) => row.some((v) => v !== ''));
+  assert.strictEqual(list.length, 1);
+  assert.deepStrictEqual(list[0].slice(0, 6), ['_bg_links', 'L1', '小カテゴリ', '目標提示', '物語の語彙に無い小カテゴリ', '目標の提示']);
+  assert.strictEqual(JSON.stringify(context.__sheets['_bg_links_' + WORK].rows), before);
+  assert.match(lastAlert(context), /1 件/);
+});
+
+test('背景史の検査: 何度流しても一覧は作り直す（前の結果を残さない）。問題が無ければそう出す', () => {
+  const context = backgroundCheckContext();
+  vm.runInContext('checkBackground()', context);
+  context.__sheets['_bg_links_' + WORK].rows[0][vm.runInContext("BACKGROUND_SHEET_HEADERS._bg_links.indexOf('小カテゴリ')", context)] = '目標の提示';
+
+  vm.runInContext('checkBackground()', context);
+
+  const list = context.__sheets['_bg_check_' + WORK].rows.filter((row) => row.some((v) => v !== ''));
+  assert.strictEqual(list.length, 0);
+  assert.match(lastAlert(context), /見つかりませんでした/);
+});
+
+test('背景史の検査: 語彙のシートの読めない行も、一覧に出す', () => {
+  const context = backgroundCheckContext();
+  context.__sheets._background_categories.rows.push(['知らない要素', '甲', '', '', '', '']);
+
+  vm.runInContext('checkBackground()', context);
+
+  const list = context.__sheets['_bg_check_' + WORK].rows.filter((row) => row.some((v) => v !== ''));
+  assert.ok(list.some((row) => row[0] === '_background_categories' && /要素/.test(row[4])), JSON.stringify(list));
+});
+
+test('背景史の検査: メニューの「背景史」にあり、頒布では一覧のシートも配らない', () => {
+  const context = defaultContext();
+  topMenuItems(context);
+  assert.ok(context.__allMenus.find((m) => m.title === '背景史').items.some((i) => i.handler === 'checkBackground'));
+  assert.ok(vm.runInContext("BACKGROUND_SHEET_KINDS.indexOf('_bg_check') < 0 && WORK_SHEET_KINDS.indexOf('_bg_check') >= 0", context));
+  vm.runInContext("workSheetFor_('_bg_check', " + JSON.stringify(WORK) + ')', context);
+  vm.runInContext('removeResumeTriggers_ = function () {};', context);
+  context.__alertAnswers.push('YES');
+  vm.runInContext('prepareForDistribution()', context);
+  assert.ok(!context.__sheets['_bg_check_' + WORK]);
+});
+
+// ---- 背景史の BHG への書き出し（JUL-650 の④）。値はすべて架空 ----
+
+/** 検査の用意に、マイドライブ直下の書き出し先を足す。 */
+function backgroundExportContext(options) {
+  const context = backgroundCheckContext();
+  const opts = options || {};
+  const files = {};
+  const folders = {};
+  if (opts.existingFolder) folders['物語構造分析_BHG連携'] = files;
+  if (opts.existingFile) files[WORK + '.json'] = '{"old":true}';
+  const folderObject = (own) => ({
+    getFilesByName: (name) => {
+      let done = !(name in own);
+      return { hasNext: () => !done, next: () => { done = true; return { setContent: (c) => { own[name] = c; } }; } };
+    },
+    createFile: (name, content) => { own[name] = content; return {}; }
+  });
+  context.DriveApp = Object.assign({}, context.DriveApp, {
+    getRootFolder: () => ({
+      getFoldersByName: (name) => {
+        let done = !(name in folders);
+        return { hasNext: () => !done, next: () => { done = true; return folderObject(folders[name]); } };
+      }
+    }),
+    createFolder: (name) => { folders[name] = files; return folderObject(files); }
+  });
+  context.__exportFiles = files;
+  context.__exportFolders = folders;
+  // 書き出しは BHG の語彙どおりの値で確かめる
+  context.__sheets['_bg_links_' + WORK].rows[0][vm.runInContext("BACKGROUND_SHEET_HEADERS._bg_links.indexOf('小カテゴリ')", context)] = '目標の提示';
+  return context;
+}
+
+test('背景史の書き出し: 書き出し先のフォルダを作り、「<作品名>.json」に BHG の形で書く', () => {
+  const context = backgroundExportContext();
+
+  vm.runInContext('exportBackgroundToBhg()', context);
+
+  assert.ok(context.__exportFolders['物語構造分析_BHG連携'], 'フォルダを作る');
+  const doc = JSON.parse(context.__exportFiles[WORK + '.json']);
+  assert.strictEqual(doc.schema_version, 1);
+  assert.strictEqual(doc.work, WORK);
+  assert.deepStrictEqual(doc.scenes.map((s) => s.no), [1]);
+  assert.deepStrictEqual(doc.chains.map((c) => [c.id, c.scenes.length]), [['c1', 1]]);
+  assert.match(lastAlert(context), /書き出しました/);
+});
+
+test('背景史の書き出し: 同じ名前のファイルは増やさず、中身を更新する', () => {
+  const context = backgroundExportContext({ existingFolder: true, existingFile: true });
+
+  vm.runInContext('exportBackgroundToBhg()', context);
+
+  assert.deepStrictEqual(Object.keys(context.__exportFiles), [WORK + '.json']);
+  assert.strictEqual(JSON.parse(context.__exportFiles[WORK + '.json']).work, WORK);
+});
+
+test('背景史の書き出し: BHG が見送る形なら書かず、理由を示す（前のファイルは残す）', () => {
+  const context = backgroundExportContext({ existingFolder: true, existingFile: true });
+  context.__sheets['_bg_links_' + WORK].rows[0][vm.runInContext("BACKGROUND_SHEET_HEADERS._bg_links.indexOf('シーン')", context)] = 7;
+
+  vm.runInContext('exportBackgroundToBhg()', context);
+
+  assert.strictEqual(context.__exportFiles[WORK + '.json'], '{"old":true}');
+  assert.match(lastAlert(context), /本編シーンに無い/);
+});
+
+test('背景史の書き出し: 小カテゴリが空のシーンがあれば、書き出したうえで数を知らせる', () => {
+  const context = backgroundExportContext();
+  context.__sheets['_bg_scenes_' + WORK].rows[0][vm.runInContext("BACKGROUND_SHEET_HEADERS._bg_scenes.indexOf('小カテゴリ')", context)] = '';
+
+  vm.runInContext('exportBackgroundToBhg()', context);
+
+  assert.ok(context.__exportFiles[WORK + '.json']);
+  assert.match(lastAlert(context), /小カテゴリが空.*1/);
+});
+
+test('背景史の書き出し: 本編シーンの無い作品は、書き出さずにそう示す。メニューの「背景史」にある', () => {
+  const context = backgroundExportContext();
+  context.__sheets['_bg_scenes_' + WORK].rows.splice(0, Infinity);
+  vm.runInContext('exportBackgroundToBhg()', context);
+  assert.deepStrictEqual(Object.keys(context.__exportFiles), []);
+  assert.match(lastAlert(context), /本編シーン/);
+  topMenuItems(context);
+  assert.ok(context.__allMenus.find((m) => m.title === '背景史').items.some((i) => i.handler === 'exportBackgroundToBhg'));
+});
+
+test('背景史の検査: 画面の題に作品名を出す', () => {
+  const context = backgroundCheckContext();
+  vm.runInContext('checkBackground()', context);
+  assert.ok(lastAlert(context).startsWith('背景史の検査（' + WORK + '）'), lastAlert(context));
 });
 
 let failed = 0;
