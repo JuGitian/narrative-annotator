@@ -103,12 +103,14 @@ class SceneRequest:
         schema: 構造化出力の JSON Schema。
         system_prompt: システムへの指示。
         temperature: 生成の温度。
+        max_output_tokens: 出力のトークン数の上限。None なら上限をかけない。
     """
 
     contents: tuple[str | bytes, ...]
     schema: dict
     system_prompt: str = SYSTEM_PROMPT
     temperature: float = TEMPERATURE
+    max_output_tokens: int | None = None
 
 
 def cache_friendly_from_env() -> bool:
@@ -249,7 +251,8 @@ class VlmSceneAnnotator:
         return parse_scenes(response.text, characters)
 
     def _generate_with_retry(
-        self, request: SceneRequest, model_id: str | None = None, endpoint: str = "annotate"
+        self, request: SceneRequest, model_id: str | None = None, endpoint: str = "annotate",
+        max_attempts: int = MAX_ATTEMPTS,
     ):
         """一時的な失敗を再試行しながら生成する。
 
@@ -257,6 +260,7 @@ class VlmSceneAnnotator:
             request: 送る内容。
             model_id: この呼び出しだけ使うモデル（作品ごとの指定）。省略時は既定。
             endpoint: 使用量のログに残す呼び出し元。
+            max_attempts: 試す回数。費用の上限を守る呼び出しは 1（呼び直した分は見込みの外になるため）。
         """
         from google.genai import types
 
@@ -268,7 +272,7 @@ class VlmSceneAnnotator:
             for part in request.contents
         ]
         last_error: Exception | None = None
-        for attempt in range(MAX_ATTEMPTS):
+        for attempt in range(max_attempts):
             try:
                 response = self._client.models.generate_content(
                     model=model,
@@ -278,6 +282,7 @@ class VlmSceneAnnotator:
                         response_mime_type="application/json",
                         response_schema=request.schema,
                         temperature=request.temperature,
+                        max_output_tokens=request.max_output_tokens,
                     ),
                 )
                 log_usage(model, endpoint, response)
@@ -285,7 +290,7 @@ class VlmSceneAnnotator:
             except Exception as error:  # noqa: BLE001
                 last_error = error
                 # レート制限はここで粘らず呼び出し側のバックオフに任せる
-                if _is_rate_limited(error) or attempt >= MAX_ATTEMPTS - 1:
+                if _is_rate_limited(error) or attempt >= max_attempts - 1:
                     break
                 time.sleep(RETRY_WAIT_SECONDS)
         raise last_error  # type: ignore[misc]

@@ -24,6 +24,7 @@
   #bar { position: sticky; top: 0; background: #fff; padding: 4px 0; border-bottom: 1px solid #ddd; }
   #status { margin-left: 8px; color: #555; white-space: pre-wrap; }
   .muted { color: #777; }
+  #aiStatus { font-size: 12px; white-space: pre-line; margin-top: 2px; }
 </style>
 </head>
 <body>
@@ -35,6 +36,7 @@
   <div id="bar">
     <button id="save" disabled>保存</button>
     <span id="status">読み込んでいます…</span>
+    <div id="aiStatus" class="muted"></div>
   </div>
   <div id="sceneInfo" class="muted">左からシーンを選んでください。</div>
   <div id="links"></div>
@@ -262,6 +264,8 @@ google.script.run
     status(data.scenes.length === 0
       ? '本編シーンがありません。先に「背景史」→「従来データを取り込む」を選んでください。'
       : 'シーン ' + data.scenes.length + ' / 連鎖 ' + data.chains.length + ' / 背景史 ' + data.links.length);
+    // AI の費用と精度（読むだけ）。1 行ずつ出す
+    document.getElementById('aiStatus').textContent = (data.aiStatus || []).join('\n');
     render();
   })
   .withFailureHandler(function (error) { status(error.message); })

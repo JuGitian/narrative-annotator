@@ -147,6 +147,23 @@ def get_text_annotator():
     return _text_annotator_singleton
 
 
+_background_annotator_singleton = None
+
+
+def get_background_annotator():
+    """背景史の AI 下書きのアノテーターを返す（テストで差し替えるための注入点）。
+
+    文字だけを送るので、モデルは文字の分析と同じ用途（ANNOTATOR_TEXT_MODEL）で選ぶ。
+    """
+    global _background_annotator_singleton
+    if _background_annotator_singleton is None:
+        from api.annotator.background_llm import BackgroundAnnotator
+        from api.annotator.models import model_for_purpose
+
+        _background_annotator_singleton = BackgroundAnnotator(model_for_purpose("text"))
+    return _background_annotator_singleton
+
+
 _novel_transcriber_singleton = None
 
 
@@ -1040,6 +1057,135 @@ def annotate_text(
         context=context,
         characters=new_characters,
         paragraphs=out,
+        usage=usage.total(),
+    )
+
+
+class BackgroundSceneIn(BaseModel):
+    """本編シーン。target が true のシーンを当て、ほかは前後の手がかりにする。"""
+
+    no: int
+    volume: str = ""
+    title: str = ""
+    subject: str = ""
+    mid: str = ""
+    sub: str = ""
+    object: str = ""
+    summary: str = ""
+    target: bool = False
+
+
+class BackgroundStoryIn(BaseModel):
+    """人物の背景史の物語。"""
+
+    character: str = ""
+    scene: str = ""
+    text: str = ""
+
+
+class BackgroundChainIn(BaseModel):
+    """今ある連鎖。当てるシーンに付いた行は、GAS の側で除いて送る（答えが漏れないように）。"""
+
+    id: str
+    subject: str = ""
+    name: str = ""
+
+
+class AnnotateBackgroundRequest(BaseModel):
+    """背景史の AI 下書きの依頼。"""
+
+    work: str
+    vocab: dict
+    scenes: list[BackgroundSceneIn]
+    stories: list[BackgroundStoryIn] = Field(default_factory=list)
+    chains: list[BackgroundChainIn] = Field(default_factory=list)
+    examples: list[dict] = Field(default_factory=list)
+    # 作品ごとのモデルの指定（works の「モデル」列）。空なら用途の既定
+    model: str = ""
+    # 出力のトークン数の上限。GAS が費用の見込みに使った値を送り、実費が見込みを超えないようにする
+    max_output_tokens: int | None = Field(default=None, ge=1, le=65536)
+    # 入力のトークン数の上限。GAS が費用の見込みに使った値。超える入力なら呼ばずに 400 で断る
+    max_input_tokens: int | None = Field(default=None, ge=1)
+
+
+class BackgroundElementOut(BaseModel):
+    majors: list[str]
+    minors: list[str]
+
+
+class BackgroundReviewOut(BaseModel):
+    element: str
+    word: str
+    kind: str
+
+
+class BackgroundLinkOut(BaseModel):
+    chain_id: str
+    new_chain_subject: str
+    new_chain_name: str
+    content: BackgroundElementOut
+    method: BackgroundElementOut
+    function: BackgroundElementOut
+    acceptance: BackgroundElementOut
+    reason: str
+    confidence: float
+    review: list[BackgroundReviewOut]
+
+
+class BackgroundSceneOut(BaseModel):
+    no: int
+    # True: 背景史に当たらない。False: 当たる（links に候補）。None: 答えが無かった
+    none: bool | None
+    links: list[BackgroundLinkOut]
+
+
+class AnnotateBackgroundResponse(BaseModel):
+    model: str
+    scenes: list[BackgroundSceneOut]
+    # GAS が費用の上限で止まるために使う。使用量が取れなければ None
+    usage: LlmUsageOut | None = None
+
+
+@app.post(
+    "/annotate-background",
+    dependencies=[Depends(require_api_key), Depends(require_llm_quota)],
+)
+def annotate_background(
+    request: AnnotateBackgroundRequest,
+    annotator: Annotated[object, Depends(get_background_annotator)],
+) -> AnnotateBackgroundResponse:
+    """本編シーンの背景史を、AI が下書きとして付ける（文字だけ。語彙外の語は値に入れず印にする）。"""
+    from api.annotator.models import model_for_purpose
+    from api.annotator.usage import collect_usage
+
+    try:
+        model = model_for_purpose("text", request.model) if request.model else None
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    if not any(scene.target for scene in request.scenes):
+        raise HTTPException(status_code=400, detail="当てるシーン（target）がありません")
+
+    from api.annotator.background_llm import BackgroundInputTooLarge
+
+    with collect_usage() as usage:
+        try:
+            scenes = annotator.annotate_background(
+                work=request.work,
+                vocab=request.vocab,
+                scenes=[scene.model_dump() for scene in request.scenes],
+                stories=[story.model_dump() for story in request.stories],
+                chains=[chain.model_dump() for chain in request.chains],
+                examples=request.examples,
+                model=model,
+                max_output_tokens=request.max_output_tokens,
+                max_input_tokens=request.max_input_tokens,
+            )
+        except BackgroundInputTooLarge as error:
+            # 呼ぶ前に断ったので、費用はかかっていない
+            raise HTTPException(status_code=400, detail=str(error)) from None
+    return AnnotateBackgroundResponse(
+        model=model or getattr(annotator, "model_id", "unknown"),
+        scenes=scenes,
         usage=usage.total(),
     )
 

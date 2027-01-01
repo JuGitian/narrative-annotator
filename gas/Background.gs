@@ -324,8 +324,25 @@ function getBackgroundEditorData() {
       var copy = {};
       Object.keys(row).forEach(function (key) { copy[key] = text(row[key]); });
       return copy;
-    })
+    }),
+    // AI の費用と精度の状況（読むだけ。記録が読めなくても画面は開く）
+    aiStatus: readBackgroundAiStatus_()
   };
+}
+
+/**
+ * 画面に出す AI の費用と精度の状況。記録が読めないときは、その旨の 1 行にする（画面は開けるように）。
+ * @return {Array<string>} 状況の行
+ * @private
+ */
+function readBackgroundAiStatus_() {
+  try {
+    var text = PropertiesService.getDocumentProperties().getProperty(BACKGROUND_AI_EVAL_KEY);
+    var report = text ? JSON.parse(text) : null;
+    return backgroundAiStatusLines(readBackgroundAiLedger_(), readBackgroundAiLimits_(), report, novelCostDay_());
+  } catch (e) {
+    return ['AI の費用と精度の記録を読めませんでした: ' + e.message];
+  }
 }
 
 /**

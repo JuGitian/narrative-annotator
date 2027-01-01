@@ -3905,6 +3905,31 @@ test('背景史の AI の費用: 実績は、使用量の額とトークン数�
   assert.strictEqual(context.backgroundAiActualYen({ cost_usd: 1, input_tokens: 1, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9), 160);
 });
 
+test('背景史の AI の状況: 記録も精度も無ければ、まだ無いと書く', () => {
+  const lines = Array.from(context.backgroundAiStatusLines(null, context.backgroundCostLimits({}), null, '2027-01-05'));
+  assert.deepStrictEqual(lines, ['AI の費用: まだ使っていません（上限: 1 回 100 円・月 300 円・1 日 500 回）', 'AI の精度: まだ測っていません']);
+});
+
+test('背景史の AI の状況: 今月の額・今日の回数・開発と確認の額を上限と並べ、A を件数つきで出す', () => {
+  const ledger = { month: '2027-01', monthYen: 12.34, day: '2027-01-05', dayCalls: 7, evalYen: 3.21, totalYen: 20 };
+  const report = {
+    measuredAt: '2027-01-04 10:00',
+    a: { answered: 60, detect: { accuracy: 0.8, precision: 0.5, recall: 0.25 } },
+    allNone: { detect: { accuracy: 0.7 } }, mostFrequent: { detect: { accuracy: 0.65 } }
+  };
+  const lines = Array.from(context.backgroundAiStatusLines(ledger, context.backgroundCostLimits({}), report, '2027-01-05'));
+  assert.deepStrictEqual(lines, [
+    'AI の費用: 今月 12.3 / 300 円・今日 7 / 500 回・開発と確認 3.2 / 100 円',
+    'AI の精度（A・無しの見分けを含む）: 一致 80%（60 シーン）・適合率 50%・再現率 25% ／ 基準線: すべて無し 70%・最も多い語だけ 65%（2027-01-04 10:00）'
+  ]);
+});
+
+test('背景史の AI の状況: 月や日が替わっていれば、今月・今日は 0 から数える', () => {
+  const ledger = { month: '2026-12', monthYen: 50, day: '2026-12-31', dayCalls: 9, evalYen: 1, totalYen: 51 };
+  const lines = Array.from(context.backgroundAiStatusLines(ledger, context.backgroundCostLimits({}), null, '2027-01-01'));
+  assert.strictEqual(lines[0], 'AI の費用: 今月 0 / 300 円・今日 0 / 500 回・開発と確認 1 / 100 円');
+});
+
 test('背景史の AI の費用: キャッシュの分は入力の内数なので、二重に数えない', () => {
   const a = context.backgroundAiActualYen({ input_tokens: 1e6, cached_tokens: 5e5, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9);
   const b = context.backgroundAiActualYen({ input_tokens: 1e6, output_tokens: 0 }, 'gemini-3.5-flash-lite', '2027-01-01', 9);

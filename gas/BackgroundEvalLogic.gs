@@ -200,3 +200,31 @@ function backgroundEvalReportText(report) {
   lines.push('使った額: 約 ' + bgCostYen_(report.spent) + ' 円');
   return lines.join('\n');
 }
+
+/**
+ * 背景史の画面に出す、AI の費用と精度の状況（2 行）。
+ * 費用は今月・今日・開発と確認の額を上限と並べ、精度は A（無しの見分けを含む）を件数つきで出す。
+ * @param {?Object} record 費用の記録（無ければ null）
+ * @param {Object} limits 上限（backgroundCostLimits の形）
+ * @param {?Object} report 精度の報告（measureBackgroundAiAccuracy が残した形。無ければ null）
+ * @param {string} day 今日（YYYY-MM-DD）
+ * @return {Array<string>} 費用の行と精度の行
+ */
+function backgroundAiStatusLines(record, limits, report, day) {
+  var cost = record
+    ? (function () {
+      var ledger = backgroundCostLedger(record, day);
+      return 'AI の費用: 今月 ' + bgCostYen_(ledger.monthYen) + ' / ' + limits.monthly + ' 円・今日 ' +
+        ledger.dayCalls + ' / ' + limits.dailyCalls + ' 回・開発と確認 ' + bgCostYen_(ledger.evalYen) + ' / ' +
+        limits.evalTotal + ' 円';
+    })()
+    : 'AI の費用: まだ使っていません（上限: 1 回 ' + limits.perRun + ' 円・月 ' + limits.monthly + ' 円・1 日 ' +
+      limits.dailyCalls + ' 回）';
+  if (!report || !report.a) return [cost, 'AI の精度: まだ測っていません'];
+  var a = report.a.detect;
+  var accuracy = 'AI の精度（A・無しの見分けを含む）: 一致 ' + bgEvalPercent_(a.accuracy) + '（' + report.a.answered +
+    ' シーン）・適合率 ' + bgEvalPercent_(a.precision) + '・再現率 ' + bgEvalPercent_(a.recall) +
+    ' ／ 基準線: すべて無し ' + bgEvalPercent_(report.allNone.detect.accuracy) + '・最も多い語だけ ' +
+    bgEvalPercent_(report.mostFrequent.detect.accuracy) + '（' + report.measuredAt + '）';
+  return [cost, accuracy];
+}

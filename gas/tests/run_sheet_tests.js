@@ -7843,6 +7843,16 @@ test('背景史の AI 下書き: 古い日付で枠を押さえても、新し�
   assert.strictEqual(bgAiLedger(context).monthYen, 299, '記録は変えない');
 });
 
+test('背景史の画面: 開くときに AI の費用と精度の状況も渡す', () => {
+  const context = backgroundAiContext();
+  vm.runInContext(`PropertiesService.getDocumentProperties().setProperty(BACKGROUND_AI_COST_KEY,
+    JSON.stringify({ month: novelCostDay_().slice(0, 7), monthYen: 5, day: novelCostDay_(), dayCalls: 2, evalYen: 0, totalYen: 5 }))`, context);
+  const data = JSON.parse(JSON.stringify(vm.runInContext('getBackgroundEditorData()', context)));
+  assert.strictEqual(data.aiStatus.length, 2);
+  assert.match(data.aiStatus[0], /今月 5 \/ 300 円・今日 2 \/ 500 回/);
+  assert.strictEqual(data.aiStatus[1], 'AI の精度: まだ測っていません');
+});
+
 test('背景史の AI 下書き: 承認の後に上限を下げたら、新しい上限で確かめる', () => {
   const context = backgroundAiContext();
   vm.runInContext("PropertiesService.getScriptProperties().setProperty('BACKGROUND_AI_LIMIT_DAILY_CALLS', '0')", context);
