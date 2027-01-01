@@ -5154,6 +5154,62 @@ test('漫画の費用: 続きの確認でキャンセルなら、送らずに進
   assert.strictEqual(walk.run('getAnnotateProgress()').pageIndex, 3);
 });
 
+/** 続きの確認の画面の間に、別の実行（新しい分析）に替わったことにする。 */
+function switchAnnotateRun(walk, since) {
+  walk.run(`(function () {
+    var next = getAnnotateProgress(); next.startedAt += 1000; saveAnnotateProgress_(next);
+    scheduleAnnotateResume_(60);
+    ${since === undefined ? '' : `var r = readNovelCost_('${WALK}'); r.since = ${since}; writeNovelCost_('${WALK}', r);`}
+  })();`);
+}
+
+test('漫画の続き: 費用の確認の間に別の実行へ替わったら、キャンセルでも新しい予約を消さない（JUL-659 の B9）', () => {
+  const walk = mangaCostWalk('100', 30);
+  walk.analyze('第1話');
+  walk.triggers.length = 0;
+  walk.context.__alertAnswers.push('YES', () => { switchAnnotateRun(walk); return 'CANCEL'; });
+  walk.run('runAnnotation()');
+  assert.strictEqual(walk.triggers.length, 1, '新しい実行の予約が残る');
+});
+
+test('漫画の続き: 費用の確認の間に別の実行へ替わったら、上限と比べる額を 0 に戻さない（JUL-659 の B9）', () => {
+  const walk = mangaCostWalk('100', 30);
+  walk.analyze('第1話');
+  walk.context.__alertAnswers.push('YES', () => { switchAnnotateRun(walk, 50); return 'OK'; });
+  walk.run('runAnnotation()');
+  assert.strictEqual(walk.run(`readNovelCost_('${WALK}').since`), 50, '別の実行の積み上げを残す');
+});
+
+test('漫画の続き: 費用の確認の間に別の実行へ替わったら、OK でも新しい予約を消さない', () => {
+  const walk = mangaCostWalk('100', 30);
+  walk.analyze('第1話');
+  walk.triggers.length = 0;
+  walk.context.__alertAnswers.push('YES', () => { switchAnnotateRun(walk); return 'OK'; });
+  walk.run('runAnnotation()');
+  assert.strictEqual(walk.triggers.length, 1, '新しい実行の予約が残る');
+});
+
+/** 検出を始めて、予約を流さずに止めておき、続きの確認の間に別の実行へ替わったことにする。 */
+function detectSwitchCase(answer) {
+  const walk = walkContext();
+  walk.run(`startDetectionFromForm(${JSON.stringify({ work: WALK, volumes: '1巻,' + PDF_1, scanStructure: true })})`);
+  walk.context.__alertAnswers.push(() => {
+    walk.run('(function () { var p = getDetectProgress(); p.startedAt += 1000; saveDetectProgress_(p); })()');
+    return answer;
+  });
+  walk.context.HtmlService = { createHtmlOutputFromFile: () => ({ setWidth() { return this; }, setHeight() { return this; }, getContent: () => '' }) };
+  walk.run('runDetectionBatch()');
+  return walk;
+}
+
+test('検出の続き: 確認の間に別の実行へ替わったら、「はい」でも新しい予約を消さない（JUL-659 の B9）', () => {
+  assert.strictEqual(detectSwitchCase('YES').triggers.length, 1);
+});
+
+test('検出の続き: 確認の間に別の実行へ替わったら、「いいえ」でも新しい予約を消さない（JUL-659 の B9）', () => {
+  assert.strictEqual(detectSwitchCase('NO').triggers.length, 1);
+});
+
 test('漫画の費用: 時間切れの自動の再開をまたいで足し、合わせて上限で止まる', () => {
   // 1 回 100 秒なので、1 実行（4.5 分）で 3 回まで。15 円 × 3 回では上限に届かない
   const walk = mangaCostWalk('100', 15);

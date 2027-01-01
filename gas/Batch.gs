@@ -52,7 +52,12 @@ function runDetectionBatch() {
       ui.ButtonSet.YES_NO_CANCEL
     );
     // 人が始めないと答えたら、待っている自動の再開も止める（進捗は残すので、後で続けられる）
-    if (resume === ui.Button.CANCEL) { removeResumeTriggers_(); return; }
+    // 画面の間に別の実行へ替わっていれば、その予約は消さない
+    if (resume === ui.Button.CANCEL) {
+      var current = getDetectProgress();
+      if (current && isSameRun(current, progress)) removeResumeTriggers_();
+      return;
+    }
     if (resume === ui.Button.YES) {
       runDetectionExclusively_(function () {
         // 画面を開いている間に自動の再開が進んでいれば、その記録から続ける（同じページを送り直さない）
@@ -63,6 +68,7 @@ function runDetectionBatch() {
             '結果は「処理の状況を確認」で見られます。', ui.ButtonSet.OK);
           return;
         }
+        removeResumeTriggers_();  // 同じ実行だと確かめた後に消す（人が進めるので、待っている自動の再開は要らない）
         latest.failureCount = 0;
         latest.aborted = false;
         saveDetectProgress_(latest);
@@ -70,7 +76,9 @@ function runDetectionBatch() {
       });
       return;
     }
-    removeResumeTriggers_();  // 「いいえ」: 前の続きの自動の再開は止める
+    // 「いいえ」: 前の続きの自動の再開は止める（画面の間に別の実行へ替わっていれば、その予約は残す）
+    var previous = getDetectProgress();
+    if (previous && isSameRun(previous, progress)) removeResumeTriggers_();
   }
 
   var html = HtmlService.createHtmlOutputFromFile('detectform')
@@ -435,8 +443,8 @@ var DETECT_RUN_LABEL = '漫画のコマ検出';
  */
 function runDetectionExclusively_(body) {
   if (!beginNovelRun_(DETECT_RUN_LABEL)) return;
+  // 待っている自動の再開の予約は、body の中で、同じ実行だと確かめてから消す
   try {
-    removeResumeTriggers_();  // 人が進めるので、待っている自動の再開は要らない
     body();
   } finally {
     endNovelRun_();

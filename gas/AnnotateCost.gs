@@ -50,7 +50,8 @@ function confirmAnnotateCost_(ui, target, chapters) {
     },
     stopUnit: '続き'
   });
-  if (confirmed) resetCostSince_(work.name);
+  // 上限と比べる額を 0 に戻すのは、実行中の印を付けた後（呼び出す側）。ここで戻すと、確認の画面の間に
+  // 始まった別の実行の積み上げまで消える
   return confirmed;
 }
 

@@ -41,10 +41,11 @@ function runAnnotation() {
       ui.ButtonSet.YES_NO_CANCEL
     );
     // 人が始めないと答えたら、待っている自動の再開も止める（進捗は残すので、後で続けられる）
-    if (resume === ui.Button.CANCEL) { removeAnnotateTriggers_(); return; }
+    // 画面の間に別の実行へ替わっていれば、その予約は消さない
+    if (resume === ui.Button.CANCEL) { removeAnnotateTriggersIfSameRun_(progress); return; }
     if (resume === ui.Button.YES) {
       if (!confirmAnnotateCost_(ui, progress, listAnnotateChapters_(progress.work))) {
-        removeAnnotateTriggers_();
+        removeAnnotateTriggersIfSameRun_(progress);
         return;
       }
       runAnnotationExclusively_(function () {
@@ -56,6 +57,8 @@ function runAnnotation() {
             '結果は「処理の状況を確認」とコマのシートで見られます。', ui.ButtonSet.OK);
           return;
         }
+        removeAnnotateTriggers_();  // 同じ実行だと確かめた後に消す（人が進めるので、待っている自動の再開は要らない）
+        resetCostSince_(latest.work);  // 確かめ直したので、上限は 0 円から数える（印を付けた後で戻す）
         latest.failureCount = 0;
         latest.lastError = '';
         saveAnnotateProgress_(latest);
@@ -63,7 +66,7 @@ function runAnnotation() {
       });
       return;
     }
-    removeAnnotateTriggers_();  // 「いいえ」: 前の続きの自動の再開は止める（破棄は新しい分析を始めるとき）
+    removeAnnotateTriggersIfSameRun_(progress);  // 「いいえ」: 前の続きの自動の再開は止める（破棄は新しい分析を始めるとき）
     // 前の続きは、新しい分析を始めるときに破棄する。選び直しを途中で
     // やめたときに、続きから再開できるようにするため
   }
@@ -123,6 +126,8 @@ function runAnnotation() {
   }, chapters)) return;
 
   runAnnotationExclusively_(function () {
+    removeAnnotateTriggers_();  // 新しく始めるので、前の自動の再開は要らない
+    resetCostSince_(work);  // 確かめたので、上限は 0 円から数える（印を付けた後で戻す）
     clearAnnotateProgress();
     saveAnnotateProgress_({
       title: target.title,
@@ -150,8 +155,9 @@ function runAnnotation() {
  */
 function runAnnotationExclusively_(body) {
   if (!beginNovelRun_(ANNOTATE_RUN_LABEL)) return;
+  // 待っている自動の再開の予約は、body の中で、同じ実行だと確かめてから消す（確認の画面の間に
+  // 別の実行へ替わっていれば、その予約を残す）
   try {
-    removeAnnotateTriggers_();  // 人が進めるので、待っている自動の再開は要らない
     body();
   } finally {
     endNovelRun_();
@@ -949,6 +955,12 @@ function scheduleAnnotateResume_(delaySeconds) {
   removeAnnotateTriggers_();
   ScriptApp.newTrigger(ANNOTATE_RESUME_FUNCTION)
     .timeBased().after(Math.max(delaySeconds, 1) * 1000).create();
+}
+
+/** 記録がまだ同じ実行なら、分析の自動の再開の予約を消す（画面の間に別の実行へ替わっていれば消さない）。 @private */
+function removeAnnotateTriggersIfSameRun_(progress) {
+  var latest = getAnnotateProgress();
+  if (latest && isSameRun(latest, progress)) removeAnnotateTriggers_();
 }
 
 /** 再開トリガーを全て削除する。 @private */
