@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; font-size: 13px; margin: 0; display: flex; height: 100vh; }
+  #scenes { width: 300px; border-right: 1px solid #ccc; display: flex; flex-direction: column; }
+  #scenes input { margin: 6px; padding: 4px; }
+  #sceneList { overflow-y: auto; flex: 1; }
+  .scene { padding: 4px 8px; cursor: pointer; border-bottom: 1px solid #eee; }
+  .scene.active { background: #e3f0ff; }
+  .scene .count { color: #1565c0; float: right; }
+  #main { flex: 1; overflow-y: auto; padding: 8px 12px; }
+  .link { border: 1px solid #ddd; border-radius: 4px; padding: 6px; margin: 6px 0; cursor: pointer; }
+  .link.active { border-color: #1565c0; background: #f5f9ff; }
+  .link.changed { border-left: 4px solid #ef6c00; }
+  .element { margin: 8px 0; }
+  .element h4 { margin: 4px 0; }
+  .chips span { display: inline-block; border: 1px solid #aaa; border-radius: 10px; padding: 1px 8px; margin: 2px; cursor: pointer; }
+  .chips span.on { background: #1565c0; color: #fff; border-color: #1565c0; }
+  .chips span.muted { border: none; cursor: default; padding-left: 0; }
+  #note { white-space: pre-wrap; background: #fffde7; border: 1px solid #eee; padding: 6px; min-height: 2em; }
+  #bar { position: sticky; top: 0; background: #fff; padding: 4px 0; border-bottom: 1px solid #ddd; }
+  #status { margin-left: 8px; color: #555; white-space: pre-wrap; }
+  .muted { color: #777; }
+</style>
+</head>
+<body>
+<div id="scenes">
+  <input id="filter" placeholder="通し番号・タイトル・カテゴリで絞る">
+  <div id="sceneList"></div>
+</div>
+<div id="main">
+  <div id="bar">
+    <button id="save" disabled>保存</button>
+    <span id="status">読み込んでいます…</span>
+  </div>
+  <div id="sceneInfo" class="muted">左からシーンを選んでください。</div>
+  <div id="links"></div>
+  <div id="editor" style="display:none">
+    <div>
+      連鎖: <select id="chain"></select>
+      <button id="newChain">新しい連鎖</button>
+      <button id="remove">この背景史を消す</button>
+    </div>
+    <div id="elements"></div>
+    <div>説明・典型例・境界例（語を押すと出ます）:</div>
+    <div id="note"></div>
+  </div>
+</div>
+<?!= include('bgedit'); ?>
+<script>
+// 編集中は google.script.run を呼ばない。開くときに 1 度読み、「保存」で 1 度だけ送る
+var data = null;
+var current = null;          // 選んでいるシーンの通し番号
+var selected = null;         // 選んでいる背景史の鍵（今ある行は link_id、新しい行は tmp-n）
+var drafts = {};             // 鍵 → {link_id, chainId, scene, elements, deleted}
+var newChains = [];          // {tempId, subject, name}
+var counter = 0;
+var LABELS = { content: '物語内容', method: '描写手法', function: '機能', acceptance: '受容過程' };
+
+function el(tag, text, cls) {
+  var node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function status(text) { document.getElementById('status').textContent = text; }
+
+function allChains() {
+  return data.chains.concat(newChains.map(function (c) { return { id: c.tempId, subject: c.subject, name: c.name + '（新）' }; }));
+}
+
+function linksOfScene(no) {
+  var list = [];
+  data.links.forEach(function (link) {
+    if (Number(link['シーン']) === no) list.push(link.link_id);
+  });
+  Object.keys(drafts).forEach(function (key) {
+    if (key.indexOf('tmp-') === 0 && Number(drafts[key].scene) === no) list.push(key);
+  });
+  return list;
+}
+
+function draftOf(key) {
+  if (drafts[key]) return drafts[key];
+  var link = data.links.filter(function (l) { return l.link_id === key; })[0];
+  return { link_id: key, chainId: link['連鎖ID'], scene: Number(link['シーン']), elements: bgEditElementsFromLink(link), deleted: false };
+}
+
+function touch(key, draft) {
+  drafts[key] = draft;
+  document.getElementById('save').disabled = false;
+  status('保存していない変更が ' + Object.keys(drafts).length + ' 件あります');
+}
+
+function renderScenes() {
+  var q = document.getElementById('filter').value.trim();
+  var box = document.getElementById('sceneList');
+  box.textContent = '';
+  data.scenes.forEach(function (scene) {
+    var label = scene.no + '  ' + scene.volume + ' ' + scene.title + '  ' + scene.mid + ' / ' + scene.sub;
+    if (q && label.indexOf(q) < 0) return;
+    var row = el('div', label, 'scene' + (scene.no === current ? ' active' : ''));
+    var n = linksOfScene(scene.no).filter(function (key) { return !(drafts[key] && drafts[key].deleted); }).length;
+    if (n > 0) row.appendChild(el('span', String(n), 'count'));
+    row.onclick = function () { current = scene.no; selected = null; render(); };
+    box.appendChild(row);
+  });
+}
+
+function renderLinks() {
+  var info = document.getElementById('sceneInfo');
+  var box = document.getElementById('links');
+  box.textContent = '';
+  if (current === null) return;
+  var scene = data.scenes.filter(function (s) { return s.no === current; })[0];
+  info.textContent = 'シーン ' + scene.no + '（' + scene.volume + ' ' + scene.title + '）主語: ' + scene.subject +
+    ' / 物語: ' + scene.mid + ' / ' + scene.sub;
+  linksOfScene(current).forEach(function (key) {
+    var draft = draftOf(key);
+    if (draft.deleted) return;
+    var chain = allChains().filter(function (c) { return c.id === draft.chainId; })[0];
+    var summary = (chain ? chain.subject + ' ／ ' + chain.name : draft.chainId) + ' ： ' +
+      BG_EDIT_ELEMENT_KEYS.map(function (k) { return draft.elements[k].majors.join('・') || '－'; }).join(' | ');
+    var card = el('div', summary, 'link' + (key === selected ? ' active' : '') + (drafts[key] ? ' changed' : ''));
+    card.onclick = function () { selected = key; render(); };
+    box.appendChild(card);
+  });
+  var add = el('button', 'このシーンに背景史を足す');
+  add.onclick = function () {
+    var chains = allChains();
+    if (chains.length === 0) { status('先に「新しい連鎖」で連鎖を作ってください'); return; }
+    var key = 'tmp-' + (counter += 1);
+    touch(key, { link_id: '', chainId: chains[0].id, scene: current, elements: bgEditEmptyElements(), deleted: false });
+    selected = key;
+    render();
+  };
+  box.appendChild(add);
+}
+
+function renderEditor() {
+  var editor = document.getElementById('editor');
+  if (selected === null) { editor.style.display = 'none'; return; }
+  editor.style.display = '';
+  var draft = draftOf(selected);
+  var select = document.getElementById('chain');
+  select.textContent = '';
+  allChains().forEach(function (chain) {
+    var option = el('option', chain.subject + ' ／ ' + chain.name);
+    option.value = chain.id;
+    if (chain.id === draft.chainId) option.selected = true;
+    select.appendChild(option);
+  });
+  select.onchange = function () {
+    var next = draftOf(selected);
+    touch(selected, Object.assign({}, next, { chainId: select.value }));
+    render();
+  };
+  var box = document.getElementById('elements');
+  box.textContent = '';
+  BG_EDIT_ELEMENT_KEYS.forEach(function (key) {
+    var section = el('div', undefined, 'element');
+    section.appendChild(el('h4', LABELS[key]));
+    var majors = el('div', undefined, 'chips');
+    majors.appendChild(el('span', '大:', 'muted'));
+    data.vocab.elements[key].majors.forEach(function (word) {
+      var chip = el('span', word, draft.elements[key].majors.indexOf(word) >= 0 ? 'on' : '');
+      chip.onclick = function () {
+        var d = draftOf(selected);
+        touch(selected, Object.assign({}, d, { elements: bgEditToggleMajor(data.vocab, d.elements, key, word) }));
+        document.getElementById('note').textContent = bgEditNoteText(data.vocab, key, word, false);
+        render();
+      };
+      majors.appendChild(chip);
+    });
+    section.appendChild(majors);
+    var minors = el('div', undefined, 'chips');
+    minors.appendChild(el('span', '小:', 'muted'));
+    bgEditMinorChoices(data.vocab, key, draft.elements[key].majors).forEach(function (word) {
+      var chip = el('span', word, draft.elements[key].minors.indexOf(word) >= 0 ? 'on' : '');
+      chip.onclick = function () {
+        var d = draftOf(selected);
+        touch(selected, Object.assign({}, d, { elements: bgEditToggleMinor(d.elements, key, word) }));
+        document.getElementById('note').textContent = bgEditNoteText(data.vocab, key, word, true);
+        render();
+      };
+      minors.appendChild(chip);
+    });
+    section.appendChild(minors);
+    box.appendChild(section);
+  });
+}
+
+function render() { renderScenes(); renderLinks(); renderEditor(); }
+
+document.getElementById('filter').oninput = renderScenes;
+
+document.getElementById('newChain').onclick = function () {
+  var subject = window.prompt('背景史主体（登場人物の名前）');
+  if (!subject) return;
+  var name = window.prompt('連鎖の名前');
+  if (!name) return;
+  var tempId = 'tmpchain-' + (counter += 1);
+  newChains.push({ tempId: tempId, subject: subject, name: name });
+  if (selected !== null) touch(selected, Object.assign({}, draftOf(selected), { chainId: tempId }));
+  document.getElementById('save').disabled = false;
+  render();
+};
+
+document.getElementById('remove').onclick = function () {
+  if (selected === null) return;
+  var draft = draftOf(selected);
+  if (selected.indexOf('tmp-') === 0) {
+    delete drafts[selected];
+  } else {
+    touch(selected, Object.assign({}, draft, { deleted: true }));
+  }
+  selected = null;
+  render();
+};
+
+document.getElementById('save').onclick = function () {
+  var button = this;
+  button.disabled = true;
+  status('保存しています…');
+  var edits = Object.keys(drafts).map(function (key) { return drafts[key]; });
+  google.script.run
+    .withSuccessHandler(function (result) {
+      status('保存しました（変えた ' + result.updated + ' / 足した ' + result.added + ' / 新しい連鎖 ' + result.chains +
+        '）。続けるときは、画面を開き直してください。');
+    })
+    .withFailureHandler(function (error) {
+      button.disabled = false;
+      status(error.message);
+    })
+    .saveBackgroundEdits(data.work, { edits: edits, newChains: newChains });
+};
+
+google.script.run
+  .withSuccessHandler(function (result) {
+    data = result;
+    status(data.scenes.length === 0
+      ? '本編シーンがありません。先に「背景史」→「従来データを取り込む」を選んでください。'
+      : 'シーン ' + data.scenes.length + ' / 連鎖 ' + data.chains.length + ' / 背景史 ' + data.links.length);
+    render();
+  })
+  .withFailureHandler(function (error) { status(error.message); })
+  .getBackgroundEditorData();
+</script>
+</body>
+</html>

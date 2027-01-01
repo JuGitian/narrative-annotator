@@ -1,0 +1,96 @@
+<script>
+/**
+ * 背景史を付ける画面（bgviewer.html）の操作の純粋関数（JUL-650 の⑤）。
+ *
+ * 状態は要素ごとの {majors, minors}。関数は新しい状態を返し、元の状態は変えない
+ * （保存の前に閉じれば、シートは元のまま）。語彙は readBackgroundVocabulary の結果の形。
+ * テスト: node gas/tests/run_tests.js（<script> を剥がして読み込む）
+ */
+
+var BG_EDIT_ELEMENT_KEYS = ['content', 'method', 'function', 'acceptance'];
+var BG_EDIT_COLUMNS = {
+  content: ['物語内容大', '物語内容小'], method: ['描写手法大', '描写手法小'],
+  function: ['機能大', '機能小'], acceptance: ['受容大', '受容小']
+};
+
+/** 何も選んでいない状態。 */
+function bgEditEmptyElements() {
+  var state = {};
+  BG_EDIT_ELEMENT_KEYS.forEach(function (key) { state[key] = { majors: [], minors: [] }; });
+  return state;
+}
+
+/** 状態を写す。 @private */
+function bgEditCopy_(state) {
+  var copy = {};
+  BG_EDIT_ELEMENT_KEYS.forEach(function (key) {
+    copy[key] = { majors: state[key].majors.slice(), minors: state[key].minors.slice() };
+  });
+  return copy;
+}
+
+/** 「,」「、」で区切った値を分ける（空と重なりを除く）。 @private */
+function bgEditSplit_(text) {
+  var seen = {};
+  return String(text === undefined || text === null ? '' : text).split(/[,、]/)
+    .map(function (part) { return part.trim(); })
+    .filter(function (part) {
+      if (part === '' || seen[part]) return false;
+      seen[part] = true;
+      return true;
+    });
+}
+
+/** 選んだ大の下の小を、語彙の順で返す。 */
+function bgEditMinorChoices(vocab, key, majors) {
+  var element = vocab.elements[key];
+  var result = [];
+  element.majors.forEach(function (major) {
+    if (majors.indexOf(major) >= 0) result = result.concat(element.minors[major]);
+  });
+  return result;
+}
+
+/** 大を選ぶ／外す。外したときは、残りの大の下に無い小も外す。 */
+function bgEditToggleMajor(vocab, state, key, major) {
+  var next = bgEditCopy_(state);
+  var majors = next[key].majors;
+  var at = majors.indexOf(major);
+  if (at >= 0) majors.splice(at, 1);
+  else majors.push(major);
+  var allowed = bgEditMinorChoices(vocab, key, majors);
+  next[key].minors = next[key].minors.filter(function (minor) { return allowed.indexOf(minor) >= 0; });
+  return next;
+}
+
+/** 小を選ぶ／外す。 */
+function bgEditToggleMinor(state, key, minor) {
+  var next = bgEditCopy_(state);
+  var minors = next[key].minors;
+  var at = minors.indexOf(minor);
+  if (at >= 0) minors.splice(at, 1);
+  else minors.push(minor);
+  return next;
+}
+
+/** シートの行（見出しの名前をキーにした形）の値を、画面の状態にする。 */
+function bgEditElementsFromLink(link) {
+  var state = bgEditEmptyElements();
+  BG_EDIT_ELEMENT_KEYS.forEach(function (key) {
+    state[key].majors = bgEditSplit_(link[BG_EDIT_COLUMNS[key][0]]);
+    state[key].minors = bgEditSplit_(link[BG_EDIT_COLUMNS[key][1]]);
+  });
+  return state;
+}
+
+/** 大・小の説明・典型例・境界例を、1 つの文にする（無い項目は出さない）。 */
+function bgEditNoteText(vocab, key, word, isMinor) {
+  var element = vocab.elements[key];
+  var note = (isMinor ? element.minorNotes : element.notes)[word];
+  if (!note) return '';
+  return [['説明', note.description], ['典型例', note.typical], ['境界例', note.boundary]]
+    .filter(function (pair) { return pair[1]; })
+    .map(function (pair) { return pair[0] + ': ' + pair[1]; })
+    .join('\n');
+}
+</script>

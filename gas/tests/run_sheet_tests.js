@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'Background.gs',
+  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'Background.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -290,6 +290,7 @@ function makeContext(shape) {
           return builder;
         },
         showModalDialog: (output, title) => { dialogs.push({ title, html: output.getContent() }); },
+        showModelessDialog: (output, title) => { dialogs.push({ title, html: output.getContent(), modeless: true }); },
         ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL', YES_NO: 'YES_NO', YES_NO_CANCEL: 'YES_NO_CANCEL' },
         Button: { OK: 'OK', CANCEL: 'CANCEL', YES: 'YES', NO: 'NO' }
       })
@@ -298,7 +299,14 @@ function makeContext(shape) {
       createHtmlOutput: (html) => {
         const output = { getContent: () => html, setWidth: () => output, setHeight: () => output };
         return output;
-      }
+      },
+      // テンプレートは中身を読まず、ファイルの名前を中身として返す（どの画面を開いたかを見る）
+      createTemplateFromFile: (name) => ({
+        evaluate: () => {
+          const output = { getContent: () => 'template:' + name, setWidth: () => output, setHeight: () => output };
+          return output;
+        }
+      })
     },
     PropertiesService: {
       getScriptProperties: () => propertyStore,
@@ -6892,6 +6900,76 @@ test('背景史の検査: 画面の題に作品名を出す', () => {
   const context = backgroundCheckContext();
   vm.runInContext('checkBackground()', context);
   assert.ok(lastAlert(context).startsWith('背景史の検査（' + WORK + '）'), lastAlert(context));
+});
+
+// ---- 背景史を付ける画面（JUL-650 の⑤）。語はすべて架空 ----
+
+function backgroundEditorContext() {
+  const context = backgroundCheckContext();
+  let n = 0;
+  context.Utilities.getUuid = () => 'uuid-' + (n += 1);
+  return context;
+}
+const bgLinkCol = (context, name) => vm.runInContext('BACKGROUND_SHEET_HEADERS._bg_links.indexOf(' + JSON.stringify(name) + ')', context);
+const bgLive = (context, kind) => context.__sheets[kind + '_' + WORK].rows.filter((row) => row.some((v) => v !== ''));
+
+test('背景史の画面: 開くと、作業対象の作品の語彙・本編シーン・連鎖・背景史を 1 度で渡す（消した行は渡さない）', () => {
+  const context = backgroundEditorContext();
+  context.__put('_bg_links', [
+    { link_id: 'L1', '連鎖ID': 'c1', '背景史主体': '甲', 'シーン': 1, '物語内容大': '甲の出来事', deleted: false, '作品': WORK },
+    { link_id: 'L2', '連鎖ID': 'c1', '背景史主体': '甲', 'シーン': 1, deleted: true, '作品': WORK }]);
+
+  const data = JSON.parse(JSON.stringify(vm.runInContext('getBackgroundEditorData()', context)));
+
+  assert.strictEqual(data.work, WORK);
+  assert.deepStrictEqual(data.vocab.elements.content.majors, ['甲の出来事']);
+  assert.deepStrictEqual(data.scenes.map((s) => [s.no, s.mid, s.sub]), [[1, '導入', '日常の描写']]);
+  assert.deepStrictEqual(data.chains.map((c) => [c.id, c.subject]), [['c1', '甲']]);
+  assert.deepStrictEqual(data.links.map((l) => l.link_id), ['L1']);
+});
+
+test('背景史の画面: 保存で、新しい背景史と新しい連鎖を足し、今ある行は付けた項目だけを変える', () => {
+  const context = backgroundEditorContext();
+  const payload = {
+    newChains: [{ tempId: 't1', subject: '乙', name: '新しい連鎖' }],
+    edits: [
+      { link_id: '', chainId: 't1', scene: 1, elements: { content: { majors: ['甲の出来事'], minors: ['甲の一'] },
+        method: { majors: [], minors: [] }, function: { majors: ['丁の働き'], minors: [] }, acceptance: { majors: [], minors: [] } } },
+      { link_id: 'L1', chainId: 'c1', scene: 1, elements: { content: { majors: ['甲の出来事'], minors: [] },
+        method: { majors: [], minors: [] }, function: { majors: [], minors: [] }, acceptance: { majors: [], minors: [] } } }]
+  };
+
+  const result = vm.runInContext('saveBackgroundEdits(' + JSON.stringify(WORK) + ', ' + JSON.stringify(payload) + ')', context);
+
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(result)), { updated: 1, added: 1, chains: 1 });
+  const links = bgLive(context, '_bg_links');
+  assert.strictEqual(links.length, 2);
+  assert.strictEqual(links[0][bgLinkCol(context, '物語内容小')], '', '今ある行の小は外した');
+  assert.strictEqual(links[1][bgLinkCol(context, 'link_id')], 'manual-uuid-2');
+  assert.strictEqual(links[1][bgLinkCol(context, '連鎖ID')], 'manual-uuid-1');
+  assert.strictEqual(bgLive(context, '_bg_chains').length, 2);
+  // 保存した作品は、検査を通る（画面から 1 件付けて、検査を通ることの確かめ）
+  vm.runInContext('checkBackground()', context);
+  const issues = bgLive(context, '_bg_check').filter((row) => row[1] === 'manual-uuid-2');
+  assert.deepStrictEqual(issues, []);
+});
+
+test('背景史の画面: 誤りがあれば何も書かず、理由を返す。開いたときと作品が違えば書かない', () => {
+  const context = backgroundEditorContext();
+  const before = JSON.stringify(context.__sheets['_bg_links_' + WORK].rows);
+  const bad = { newChains: [], edits: [{ link_id: '', chainId: 'c1', scene: 1, elements: { content: { majors: ['誤字の大'], minors: [] },
+    method: { majors: [], minors: [] }, function: { majors: [], minors: [] }, acceptance: { majors: [], minors: [] } } }] };
+  assert.throws(() => vm.runInContext('saveBackgroundEdits(' + JSON.stringify(WORK) + ', ' + JSON.stringify(bad) + ')', context), /語彙に無い/);
+  assert.throws(() => vm.runInContext("saveBackgroundEdits('別の作品', " + JSON.stringify({ edits: [], newChains: [] }) + ')', context), /開き直/);
+  assert.strictEqual(JSON.stringify(context.__sheets['_bg_links_' + WORK].rows), before);
+});
+
+test('背景史の画面: メニューの「背景史」にある。開くと画面を出す', () => {
+  const context = backgroundEditorContext();
+  topMenuItems(context);
+  assert.ok(context.__allMenus.find((m) => m.title === '背景史').items.some((i) => i.handler === 'openBackgroundEditor'));
+  vm.runInContext('openBackgroundEditor()', context);
+  assert.ok(context.__dialogs.some((d) => /背景史/.test(d.title)), JSON.stringify(context.__dialogs.map((d) => d.title)));
 });
 
 let failed = 0;

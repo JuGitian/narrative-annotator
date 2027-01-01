@@ -244,6 +244,94 @@ function exportBackgroundToBhg() {
     ui.ButtonSet.OK);
 }
 
+/**
+ * メニュー: 背景史を付ける画面を開く（作業対象の作品）。
+ */
+function openBackgroundEditor() {
+  if (stopIfNotMigrated_()) return;
+  var work = findWork_(getActiveWork());
+  if (!work) {
+    SpreadsheetApp.getUi().alert('分析対象が選ばれていません。メニュー「分析対象」→「切り替える」で選んでください。');
+    return;
+  }
+  var html = HtmlService.createTemplateFromFile('bgviewer').evaluate().setWidth(1200).setHeight(800);
+  SpreadsheetApp.getUi().showModelessDialog(html, '背景史を付ける（' + work.name + '）');
+}
+
+/**
+ * 画面を開いたときに 1 度だけ呼ぶ。語彙・本編シーン・連鎖・背景史を渡す（消した行は渡さない）。
+ * @return {{work: string, vocab: Object, scenes: Array<Object>, chains: Array<Object>, links: Array<Object>}}
+ */
+function getBackgroundEditorData() {
+  var work = findWork_(getActiveWork());
+  if (!work) throw new Error('分析対象が選ばれていません');
+  var objects = readBackgroundObjects_(work.name);
+  var live = function (rows) {
+    return rows.filter(function (row) { return String(row.deleted).toUpperCase() !== 'TRUE'; });
+  };
+  var text = function (value) { return String(value === undefined || value === null ? '' : value); };
+  return {
+    work: work.name,
+    vocab: readBackgroundVocabularySheet_(),
+    scenes: live(objects._bg_scenes).map(function (row) {
+      return { no: Number(row['全編シーン']), volume: text(row['巻数']), title: text(row['タイトル']),
+        scene: text(row['シーン']), subject: text(row['主語']), mid: text(row['中カテゴリ']), sub: text(row['小カテゴリ']) };
+    }).sort(function (a, b) { return a.no - b.no; }),
+    chains: live(objects._bg_chains).map(function (row) {
+      return { id: text(row['連鎖ID']), subject: text(row['背景史主体']), name: text(row['連鎖名']) };
+    }),
+    // 画面は値を文字で扱う（シートの真偽や数は、送り返すときに保存の側で直す）
+    links: live(objects._bg_links).map(function (row) {
+      var copy = {};
+      Object.keys(row).forEach(function (key) { copy[key] = text(row[key]); });
+      return copy;
+    })
+  };
+}
+
+/**
+ * 画面の「保存」で 1 度だけ呼ぶ。全件を確かめ、誤りがあれば何も書かずに理由を投げる。
+ * @param {string} workName 画面を開いたときの作品名（違えば保存しない）
+ * @param {{edits: Array<Object>, newChains: Array<Object>}} payload 編集の一覧（backgroundEditPlan の形）
+ * @return {{updated: number, added: number, chains: number}} 書いた数
+ */
+function saveBackgroundEdits(workName, payload) {
+  var work = findWork_(getActiveWork());
+  if (!work || work.name !== workName) {
+    throw new Error('作業中の作品が、画面を開いたときと違います。開き直してください');
+  }
+  return withNovelEditLock_(function () {
+    var objects = readBackgroundObjects_(work.name);
+    var linksSheet = backgroundSheetFor_('_bg_links', work.name);
+    var plan = backgroundEditPlan({
+      work: work.name, vocab: readBackgroundVocabularySheet_(), scenes: objects._bg_scenes,
+      chains: objects._bg_chains, links: readBackgroundSheetRows_(linksSheet, '_bg_links'),
+      edits: (payload && payload.edits) || [], newChains: (payload && payload.newChains) || [],
+      makeId: function () { return 'manual-' + Utilities.getUuid(); }
+    });
+    if (plan.errors.length > 0) {
+      throw new Error('保存しませんでした（シートは変えていません）。\n' + plan.errors.slice(0, 10).join('\n') +
+        (plan.errors.length > 10 ? '\nほか ' + (plan.errors.length - 10) + ' 件' : ''));
+    }
+    var width = BACKGROUND_SHEET_HEADERS._bg_links.length;
+    plan.updates.forEach(function (update) {
+      linksSheet.getRange(update.index + 2, 1, 1, width).setValues([update.row]);
+    });
+    appendRowsToBackgroundSheet_('_bg_chains', work.name, plan.chainAppends);
+    appendRowsToBackgroundSheet_('_bg_links', work.name, plan.appends);
+    return { updated: plan.updates.length, added: plan.appends.length, chains: plan.chainAppends.length };
+  });
+}
+
+/** 行を末尾に足す（ロックの中で呼ぶ）。 @private */
+function appendRowsToBackgroundSheet_(kind, work, rows) {
+  if (rows.length === 0) return;
+  var sheet = backgroundSheetFor_(kind, work);
+  var start = lastBackgroundDataRow_(sheet, kind) + 1;
+  ensureDataRows_(sheet, start - 1 + rows.length);
+  sheet.getRange(start, 1, rows.length, BACKGROUND_SHEET_HEADERS[kind].length).setValues(rows);
+}
+
 /** 行を、見出しの名前をキーにした形にする（値のある行だけ）。 @private */
 function backgroundRowObjects_(kind, rows) {
   var headers = BACKGROUND_SHEET_HEADERS[kind];
@@ -277,12 +365,8 @@ function backgroundTotal_(plan) {
  */
 function appendBackgroundRows_(kind, work, rows) {
   var sheet = backgroundSheetFor_(kind, work);
-  var headers = BACKGROUND_SHEET_HEADERS[kind];
   var add = backgroundRowsToAppend(kind, rows, readBackgroundSheetRows_(sheet, kind));
-  if (add.length === 0) return 0;
-  var start = lastBackgroundDataRow_(sheet, kind) + 1;
-  ensureDataRows_(sheet, start - 1 + add.length);
-  sheet.getRange(start, 1, add.length, headers.length).setValues(add);
+  appendRowsToBackgroundSheet_(kind, work, add);
   return add.length;
 }
 

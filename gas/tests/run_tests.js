@@ -15,9 +15,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
-const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html'];
+const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html', 'bgedit.html'];
 
 const context = vm.createContext({ console });
 
@@ -3423,6 +3423,132 @@ test('背景史の書き出し: 知らない類型は書き出したうえで知
   assert.deepStrictEqual(result.errors, []);
   assert.deepStrictEqual(result.doc.chains[0].types, ['解消・回復']);
   assert.ok(result.warnings.some((e) => /類型/.test(e)), JSON.stringify(result.warnings));
+});
+
+// ---- 背景史を付ける画面の保存（BackgroundEditLogic.gs、JUL-650 の⑤）。語はすべて架空 ----
+
+const BGE_LINK_HEADERS = () => norm(context.BACKGROUND_SHEET_HEADERS._bg_links);
+const bgeRow = (values) => BGE_LINK_HEADERS().map((h) => (values[h] === undefined ? '' : values[h]));
+const bgeInput = (extra) => Object.assign({
+  work: '架空の作品', vocab: context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS),
+  scenes: [{ '全編シーン': 1, '中カテゴリ': '導入', '小カテゴリ': '日常の描写' }, { '全編シーン': 2, '中カテゴリ': '展開', '小カテゴリ': '再会' }],
+  chains: [{ '連鎖ID': 'c1', '背景史主体': '甲', '連鎖名': '架空の連鎖', deleted: false }],
+  links: [bgeRow({ link_id: 'L1', '連鎖ID': 'c1', '背景史主体': '甲', 'シーン': 1, '中カテゴリ': '導入', '小カテゴリ': '日常の描写',
+    '物語内容大': '甲の出来事', '物語内容小': '甲の一', '描写の文章': '元の文章', '備考': '人の備考', '確認済': false, deleted: false, '作品': '架空の作品' })],
+  edits: [], newChains: [], makeId: (() => { let n = 0; return () => 'new-' + (n += 1); })()
+}, extra);
+const bgeElements = (content) => ({ content: content || { majors: [], minors: [] }, method: { majors: [], minors: [] },
+  function: { majors: [], minors: [] }, acceptance: { majors: [], minors: [] } });
+
+test('背景史の画面の保存: 新しい背景史は、シーンの中・小カテゴリと連鎖の主体を写し、確認済にして足す', () => {
+  const plan = norm(context.backgroundEditPlan(bgeInput({ edits: [{ link_id: '', chainId: 'c1', scene: 2,
+    elements: bgeElements({ majors: ['乙の出来事'], minors: ['乙の一'] }) }] })));
+  assert.deepStrictEqual(plan.errors, []);
+  assert.strictEqual(plan.appends.length, 1);
+  const h = BGE_LINK_HEADERS();
+  const row = plan.appends[0];
+  assert.deepStrictEqual([row[h.indexOf('link_id')], row[h.indexOf('背景史主体')], row[h.indexOf('シーン')], row[h.indexOf('中カテゴリ')],
+    row[h.indexOf('小カテゴリ')], row[h.indexOf('物語内容大')], row[h.indexOf('物語内容小')], row[h.indexOf('確認済')], row[h.indexOf('deleted')], row[h.indexOf('作品')]],
+  ['new-1', '甲', 2, '展開', '再会', '乙の出来事', '乙の一', true, false, '架空の作品']);
+});
+
+test('背景史の画面の保存: 今ある背景史は、付けた項目だけを書き換え、備考・描写の文章は残し、確認済にする', () => {
+  const plan = norm(context.backgroundEditPlan(bgeInput({ edits: [{ link_id: 'L1', chainId: 'c1', scene: 1,
+    elements: bgeElements({ majors: ['甲の出来事'], minors: ['甲の一', '甲の二'] }) }] })));
+  assert.deepStrictEqual(plan.errors, []);
+  assert.deepStrictEqual(plan.updates.map((u) => u.index), [0]);
+  const h = BGE_LINK_HEADERS();
+  const row = plan.updates[0].row;
+  assert.strictEqual(row[h.indexOf('物語内容小')], '甲の一,甲の二');
+  assert.strictEqual(row[h.indexOf('備考')], '人の備考');
+  assert.strictEqual(row[h.indexOf('描写の文章')], '元の文章');
+  assert.strictEqual(row[h.indexOf('確認済')], true);
+});
+
+test('背景史の画面の保存: 消すときは論理削除にする（行は残す）', () => {
+  const plan = norm(context.backgroundEditPlan(bgeInput({ edits: [{ link_id: 'L1', deleted: true }] })));
+  assert.deepStrictEqual(plan.errors, []);
+  assert.strictEqual(plan.updates[0].row[BGE_LINK_HEADERS().indexOf('deleted')], true);
+  assert.strictEqual(plan.appends.length, 0);
+});
+
+test('背景史の画面の保存: 新しい連鎖は、重ならない ID で連鎖の一覧に足し、その連鎖に付けられる', () => {
+  const plan = norm(context.backgroundEditPlan(bgeInput({
+    newChains: [{ tempId: 't1', subject: '乙', name: '新しい連鎖' }],
+    edits: [{ link_id: '', chainId: 't1', scene: 1, elements: bgeElements({ majors: ['甲の出来事'], minors: [] }) }] })));
+  assert.deepStrictEqual(plan.errors, []);
+  const ch = norm(context.BACKGROUND_SHEET_HEADERS._bg_chains);
+  assert.deepStrictEqual([plan.chainAppends[0][ch.indexOf('連鎖ID')], plan.chainAppends[0][ch.indexOf('背景史主体')], plan.chainAppends[0][ch.indexOf('連鎖名')]],
+    ['new-1', '乙', '新しい連鎖']);
+  const h = BGE_LINK_HEADERS();
+  assert.deepStrictEqual([plan.appends[0][h.indexOf('連鎖ID')], plan.appends[0][h.indexOf('背景史主体')]], ['new-1', '乙']);
+});
+
+test('背景史の画面の保存: 誤りが 1 つでもあれば、何も書かない（語彙外・大の下に無い小・無いシーン・無い連鎖・無い行・主体や名前の空）', () => {
+  const cases = [
+    [{ edits: [{ link_id: '', chainId: 'c1', scene: 1, elements: bgeElements({ majors: ['誤字の大'], minors: [] }) }] }, /語彙に無い/],
+    [{ edits: [{ link_id: '', chainId: 'c1', scene: 1, elements: bgeElements({ majors: ['甲の出来事'], minors: ['乙の一'] }) }] }, /下に無い/],
+    [{ edits: [{ link_id: '', chainId: 'c1', scene: 9, elements: bgeElements() }] }, /シーン/],
+    [{ edits: [{ link_id: '', chainId: 'c9', scene: 1, elements: bgeElements() }] }, /連鎖/],
+    [{ edits: [{ link_id: 'L9', chainId: 'c1', scene: 1, elements: bgeElements() }] }, /見つかりません/],
+    [{ newChains: [{ tempId: 't1', subject: '', name: '名前' }] }, /主体/],
+    [{ newChains: [{ tempId: 't1', subject: '乙', name: '' }] }, /名前/]
+  ];
+  cases.forEach(([extra, pattern]) => {
+    const plan = norm(context.backgroundEditPlan(bgeInput(Object.assign({ edits: [] }, extra))));
+    assert.ok(plan.errors.some((e) => pattern.test(e)), JSON.stringify([extra, plan.errors]));
+    assert.deepStrictEqual([plan.updates.length, plan.appends.length, plan.chainAppends.length], [0, 0, 0]);
+  });
+});
+
+// ---- 背景史を付ける画面の操作（bgedit.html、JUL-650 の⑤）。語はすべて架空 ----
+
+const bgVocabForClient = () => norm(context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS));
+const bgEmpty = () => norm(context.bgEditEmptyElements());
+
+test('背景史の画面: 大を選ぶと、その下の小だけが候補になる', () => {
+  const vocab = bgVocabForClient();
+  let state = bgEmpty();
+  assert.deepStrictEqual(norm(context.bgEditMinorChoices(vocab, 'content', state.content.majors)), []);
+  state = norm(context.bgEditToggleMajor(vocab, state, 'content', '甲の出来事'));
+  assert.deepStrictEqual(state.content.majors, ['甲の出来事']);
+  assert.deepStrictEqual(norm(context.bgEditMinorChoices(vocab, 'content', state.content.majors)), ['甲の一', '甲の二']);
+});
+
+test('背景史の画面: 大を外すと、その下の小も外す（ほかの大の下の小は残す）。元の状態は変えない', () => {
+  const vocab = bgVocabForClient();
+  let state = bgEmpty();
+  state = norm(context.bgEditToggleMajor(vocab, state, 'content', '甲の出来事'));
+  state = norm(context.bgEditToggleMajor(vocab, state, 'content', '乙の出来事'));
+  state = norm(context.bgEditToggleMinor(state, 'content', '甲の一'));
+  state = norm(context.bgEditToggleMinor(state, 'content', '乙の一'));
+  const before = JSON.stringify(state);
+  const next = norm(context.bgEditToggleMajor(vocab, state, 'content', '甲の出来事'));
+  assert.deepStrictEqual(next.content, { majors: ['乙の出来事'], minors: ['乙の一'] });
+  assert.strictEqual(JSON.stringify(state), before);
+});
+
+test('背景史の画面: 小をもう一度押すと外れる。要素をまたいで混ざらない', () => {
+  let state = bgEmpty();
+  state = norm(context.bgEditToggleMinor(state, 'method', '丙の一'));
+  assert.deepStrictEqual(state.method.minors, ['丙の一']);
+  assert.deepStrictEqual(state.content.minors, []);
+  state = norm(context.bgEditToggleMinor(state, 'method', '丙の一'));
+  assert.deepStrictEqual(state.method.minors, []);
+});
+
+test('背景史の画面: シートの行の値（「,」区切り）を、画面の状態にする', () => {
+  const state = norm(context.bgEditElementsFromLink({ '物語内容大': '甲の出来事, 乙の出来事', '物語内容小': '甲の一', '機能大': '丁の働き' }));
+  assert.deepStrictEqual(state.content, { majors: ['甲の出来事', '乙の出来事'], minors: ['甲の一'] });
+  assert.deepStrictEqual(state.function, { majors: ['丁の働き'], minors: [] });
+  assert.deepStrictEqual(state.acceptance, { majors: [], minors: [] });
+});
+
+test('背景史の画面: 大・小の説明・典型例・境界例を、その場で見る文にする（無い項目は出さない）', () => {
+  const vocab = bgVocabForClient();
+  assert.strictEqual(context.bgEditNoteText(vocab, 'content', '甲の出来事', false), '説明: 甲の説明\n典型例: 甲の典型\n境界例: 甲と乙の境');
+  assert.strictEqual(context.bgEditNoteText(vocab, 'content', '甲の二', true), '説明: 甲の二の説明');
+  assert.strictEqual(context.bgEditNoteText(vocab, 'content', '乙の出来事', false), '');
 });
 
 let failed = 0;
