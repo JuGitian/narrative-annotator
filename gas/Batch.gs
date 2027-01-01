@@ -128,6 +128,10 @@ function importPageImages() {
   );
   if (answer !== ui.Button.OK) return;
 
+  // 置き換えの削除と同じロックの中で書く（削除の途中に、別の検出の記録へ替わらない）。
+  // 確認の画面の間に検出が始まっていれば、その記録を上書きしない
+  var started = withNovelEditLock_(function () {
+  if (getDetectProgress()) return false;
   saveDetectProgress_({
     queue: queue,
     queueIndex: 0,
@@ -151,6 +155,12 @@ function importPageImages() {
     lastError: '',
     aborted: false
   });
+  return true;
+  });
+  if (!started) {
+    ui.alert('別の処理が進行中です。終わってから実行してください。');
+    return;
+  }
   scheduleResume_(1);
   SpreadsheetApp.getActiveSpreadsheet().toast(
     '画像の取り込みを開始します。\nPC を閉じても処理が続きます。',
@@ -302,20 +312,11 @@ function startDetectionFromForm(form) {
     }
   }
 
-  // 置き換えを選んだ場合は、その巻の既存行を先に消す。追記のままだと
-  // 未取込ページだけが足され、やり直しても古い結果が残る
-  if (form.replaceExisting) {
-    // 分析は panel_id でコマを選んでいる。途中で行を消すと、残りのページを送れず、消えた巻を指し続ける
-    if (getAnnotateProgress() || currentNovelRun_()) {
-      throw new Error('AI分析の途中（自動の再開の待ちを含む）なので、その巻の行を消せません。' +
-        '分析が終わるか、「実行中の処理を中止」で止めてから、もう一度実行してください');
-    }
-    withNovelEditLock_(function () {
-      queue.forEach(function (item) {
-        removeVolumeRows_(item.work, item.volume);
-      });
-    });
-    clearViewerCache();
+  // 置き換えのときは、分析の途中なら始めない。分析は panel_id でコマを選んでいる。途中で行を消すと、
+  // 残りのページを送れず、消えた巻を指し続ける
+  if (form.replaceExisting && (getAnnotateProgress() || currentNovelRun_())) {
+    throw new Error('AI分析の途中（自動の再開の待ちを含む）なので、その巻の行を消せません。' +
+      '分析が終わるか、「実行中の処理を中止」で止めてから、もう一度実行してください');
   }
 
   // 途中で Drive の 404 で止まらないよう、開始前に共有を確かめる。
@@ -323,10 +324,18 @@ function startDetectionFromForm(form) {
   ensureApiCanReadSources(work);
   shareSourcesWithApi(queue);
 
-  // AI 分析でも同じ PDF を使うため記録しておく（複数巻なら先頭）
-  PropertiesService.getScriptProperties().setProperty('PDF_FILE_ID', queue[0].fileId);
-  saveVolumeFiles_(queue);
-
+  // 置き換えの削除（replacePendingVolume_）と同じロックの中で書く。削除の途中に、別の検出の記録へ替わらない
+  withNovelEditLock_(function () {
+  // AI 分析でも同じ PDF を使うため記録しておく（複数巻なら先頭。巻ごとの記録が無い古いデータは、この記録を使う）。
+  // 置き換えるときは、古い行を消すまで替えない（古いコマに新しい PDF を使わない。replacePendingVolume_ で替える）
+  var props = PropertiesService.getScriptProperties();
+  var previousFiles = readVolumeFiles_();
+  var previousPdf = props.getProperty('PDF_FILE_ID');
+  try {
+  if (!form.replaceExisting) {
+    props.setProperty('PDF_FILE_ID', queue[0].fileId);
+    saveVolumeFiles_(queue);
+  }
   saveDetectProgress_({
     queue: queue,
     queueIndex: 0,
@@ -345,7 +354,16 @@ function startDetectionFromForm(form) {
     startedAt: Date.now(),
     failureCount: 0,
     lastError: '',
-    aborted: false
+    aborted: false,
+    // 置き換える巻。今ある行は、その巻の最初の応答が届いてから消す（replacePendingVolume_）。
+    // 共有できない・予約できない・途中の巻で止まったときに、消した行が戻らないのを防ぐ
+    replaceVolumes: form.replaceExisting ? queue.map(function (item) { return item.volume; }) : []
+  });
+  } catch (error) {
+    // 進み具合を書けなければ、PDF の記録も戻す（古い行に新しい PDF を使わない）
+    restorePdfRecords_(props, previousFiles, previousPdf, true);
+    throw error;
+  }
   });
 
   // フォームを閉じたあとも処理が続くよう、トリガーで開始する
@@ -518,6 +536,7 @@ function stepStructure_(progress) {
     page_range: [progress.structureNextPage, to]
   });
   if (!isSameRun(getDetectProgress(), progress)) return 'stopped';
+  if (!replacePendingVolume_(progress)) return 'stopped';
   writePageStructure_(result.pages, progress.work, progress.volume);
   (result.toc_titles || []).forEach(function (title) {
     if (progress.tocTitles.indexOf(title) === -1) progress.tocTitles.push(title);
@@ -566,8 +585,9 @@ function completeStructurePhase_(progress, checkedChapters) {
     );
   }
 
-  // 既に取り込み済みの行があれば、話タイトルを遡って設定する
-  applyChapterTitlesToPanels_(chapters, progress.work, progress.volume);
+  // 既に取り込み済みの行があれば、話タイトルを遡って設定する。置き換える巻の古い行は、
+  // 最初の応答の後に消すので書き換えない（応答が失敗したときに、書き換えが残る）
+  if (!isPendingReplace_(progress)) applyChapterTitlesToPanels_(chapters, progress.work, progress.volume);
 
   // 検出対象は本編の範囲（最初の話の開始〜最後の話の終了）
   var startPage = Number(chapters[0].startPage);
@@ -643,6 +663,7 @@ function stepDetect_(progress) {
     include_images: true
   });
   if (!isSameRun(getDetectProgress(), progress)) return 'stopped';
+  if (!replacePendingVolume_(progress)) return 'stopped';
   var summary = writeDetectionResult(
     result, progress.work, progress.volume, progress.volume, false
   );
@@ -651,6 +672,80 @@ function stepDetect_(progress) {
   progress.failureCount = 0;
   progress.lastError = '';
   return 'continue';
+}
+
+/**
+ * 置き換える巻なら、今ある行を消して、巻の PDF の記録を新しい PDF に替える（巻ごとに 1 度だけ）。
+ *
+ * その巻の最初の応答が届いた後、書く前に呼ぶ。消した行は戻せないので、読めることが分かるまで消さない。
+ * 始めてから消すまでの間（自動の再開の待ちを含む）に分析が始まっていれば、分析が panel_id で
+ * コマを指し続けるので、消さずに止める。
+ * 行は、話構成・ページ・コマの順に消す（途中で失敗しても、分析の値を持つコマの行が最後まで残る）。
+ * ページの行を消した後、コマの行を消す途中で失敗したときは、戻せない（シートの書き込みの失敗）。
+ * @param {Object} progress 進捗（更新して保存する）
+ * @return {boolean} 続けてよいか。ロックを待つ間に中止・選び直しがあれば false（何も書かない）
+ * @private
+ */
+function replacePendingVolume_(progress) {
+  if (!isPendingReplace_(progress)) return true;
+  var pending = progress.replaceVolumes;
+  var index = pending.map(String).indexOf(String(progress.volume));
+  var same = withNovelEditLock_(function () {
+    // 中止は同じロックの中で進み具合を消す。待つ間に中止・選び直しがあれば、消さず、記録も書き戻さない
+    if (!isSameRun(getDetectProgress(), progress)) return false;
+    if (getAnnotateProgress()) {
+      throw new Error('AI分析が始まったので、' + progress.volume + ' の今ある行を消せません。' +
+        '分析が終わるか、「実行中の処理を中止」で止めてから、置き換えをやり直してください');
+    }
+    // PDF の記録を先に替える（失敗すれば、何も消していない）。消すのに失敗したら、古い記録に戻す
+    var props = PropertiesService.getScriptProperties();
+    var previous = readVolumeFiles_();
+    var previousPdf = props.getProperty('PDF_FILE_ID');
+    var first = progress.queue && progress.queue[0] && String(progress.queue[0].volume) === String(progress.volume);
+    try {
+      saveVolumeFiles_([{ work: progress.work, volume: progress.volume, fileId: progress.fileId }]);
+      if (first) props.setProperty('PDF_FILE_ID', progress.fileId);
+      removeVolumeRows_(progress.work, progress.volume);
+    } catch (error) {
+      restorePdfRecords_(props, previous, previousPdf, first);
+      throw error;
+    }
+    pending.splice(index, 1);
+    progress.replaceVolumes = pending;
+    saveDetectProgress_(progress);
+    return true;
+  });
+  clearViewerCache();
+  return same;
+}
+
+/**
+ * 巻ごとと共通の PDF の記録を、前の値に戻す。片方の戻しが失敗しても、もう片方は試す。
+ * 戻しの失敗は投げない（元の失敗を隠さない）。
+ * @param {GoogleAppsScript.Properties.Properties} props スクリプトのプロパティ
+ * @param {Object<string, string>} files 前の巻ごとの記録
+ * @param {?string} pdf 前の共通の記録
+ * @param {boolean} withCommon 共通の記録も戻すか
+ * @private
+ */
+function restorePdfRecords_(props, files, pdf, withCommon) {
+  try {
+    props.setProperty(VOLUME_FILES_KEY, JSON.stringify(files));
+  } catch (error) {
+    console.error('巻ごとの PDF の記録を戻せませんでした: ' + error);
+  }
+  if (!withCommon) return;
+  try {
+    if (pdf) props.setProperty('PDF_FILE_ID', pdf);
+    else props.deleteProperty('PDF_FILE_ID');
+  } catch (error) {
+    console.error('共通の PDF の記録を戻せませんでした: ' + error);
+  }
+}
+
+/** 今の巻が、古い行をまだ消していない置き換えの巻か。 @private */
+function isPendingReplace_(progress) {
+  return (progress.replaceVolumes || []).map(String).indexOf(String(progress.volume)) >= 0;
 }
 
 /**
@@ -908,7 +1003,8 @@ function cancelAllProcesses() {
   );
   if (answer !== ui.Button.OK) return;
 
-  clearDetectProgress();
+  // 置き換えの行の削除と同じロックで消す（消している途中に中止を割り込ませない）
+  withNovelEditLock_(function () { clearDetectProgress(); });
   clearAnnotateProgress();
   clearAllNovelResumes_();
   // 画面を開いている間に自動の続きが始まっていることがあるので、印を読み直す

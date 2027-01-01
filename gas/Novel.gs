@@ -134,20 +134,21 @@ function ingestNovel() {
   }
 
   if (!beginNovelRun_('取り込み')) return;
-  // 人が実行する間は、この作品の前の予約を消す（失敗で終わっても、予約が残って送り続けない）
-  clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, work.name);
-  // 画面を開いている間に自動の続きが進んでいれば、本文の JSON の済んだ数から続ける（同じページを送り直さない）。
-  // 自動の続きが終えていれば、済んだ数は全体と同じになり、何も送らずに終わる
-  if (novelNeedsTranscription(progress.kind) && progress.next > 0 &&
-      folder.getFilesByName(progress.volume + NOVEL_JSON_SUFFIX).hasNext()) {
-    var latest = readNovelJson_(folder, progress.volume).ingest;
-    if (latest && latest.done > progress.next) {
-      progress.units = latest.units;
-      progress.next = latest.done;
-    }
-  }
   var message;
+  // 印を付けたら、すぐ try に入る（間で失敗すると、印が期限まで残り、ほかの処理を止める）
   try {
+    // 人が実行する間は、この作品の前の予約を消す（失敗で終わっても、予約が残って送り続けない）
+    clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, work.name);
+    // 画面を開いている間に自動の続きが進んでいれば、本文の JSON の済んだ数から続ける（同じページを送り直さない）。
+    // 自動の続きが終えていれば、済んだ数は全体と同じになり、何も送らずに終わる
+    if (novelNeedsTranscription(progress.kind) && progress.next > 0 &&
+        folder.getFilesByName(progress.volume + NOVEL_JSON_SUFFIX).hasNext()) {
+      var latest = readNovelJson_(folder, progress.volume).ingest;
+      if (latest && latest.done > progress.next) {
+        progress.units = latest.units;
+        progress.next = latest.done;
+      }
+    }
     message = ingestNovelUnits_(folder, work, progress);
   } finally {
     endNovelRun_();
@@ -517,10 +518,11 @@ function annotateNovelFrom_(deadlineFrom) {
   }
 
   if (!beginNovelRun_('分析')) return;
-  // 人が実行する間は、この作品の前の予約を消す（失敗で終わっても、予約が残って送り続けない）
-  clearNovelResume_(work.name);
   var outcome;
+  // 印を付けたら、すぐ try に入る（間で失敗すると、印が期限まで残り、ほかの処理を止める）
   try {
+    // 人が実行する間は、この作品の前の予約を消す（失敗で終わっても、予約が残って送り続けない）
+    clearNovelResume_(work.name);
     outcome = annotateNovelText_(work, volumes, taxonomy, deadlineFrom);
   } finally {
     endNovelRun_();

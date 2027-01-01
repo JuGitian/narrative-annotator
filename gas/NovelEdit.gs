@@ -70,6 +70,12 @@ function saveNovelEdits(workName, request) {
 function restoreNovelVolume(workName, volume, revision) {
   return withNovelEditLock_(function () {
     var work = novelWorkForEdit_(workName);
+    // 元に戻すと段落が替わり、シーン番号も振り直す。本文の直しと同じく、分析の実行中は断る
+    var run = currentNovelRun_();
+    if (run && run.label === '分析') {
+      throw new Error('分析の実行中は、巻を元に戻せません。' +
+        '分析が終わるか、メニューの「実行中の処理を中止」で止めてから、もう一度選んでください');
+    }
     return {
       revision: rewriteNovelVolume_(work.name, volume, revision, function (docs) {
         return restoreNovelDoc(docs.current, docs.original);

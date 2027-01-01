@@ -1982,6 +1982,25 @@ test('小説の取り込み: 漫画の作品では止めて、小説の追加を
   assert.ok(context.__alerts.some((a) => a.includes('小説の作品ではありません')));
 });
 
+test('小説の取り込み: 印を付けた後、始める前に失敗しても、実行中の印を残さない（JUL-659 の B7）', () => {
+  const context = novelContext();
+  vm.runInContext(`clearNovelTrigger_ = function () {
+    if (currentNovelRun_()) throw new Error('予約を消せません');
+  };`, context);
+  assert.throws(() => vm.runInContext('ingestNovel()', context), /予約を消せません/);
+  assert.strictEqual(vm.runInContext('currentNovelRun_()', context), null);
+});
+
+test('小説の分析: 印を付けた後、始める前に失敗しても、実行中の印を残さない（JUL-659 の B7）', () => {
+  const context = novelContext();
+  vm.runInContext('ingestNovel()', context);
+  vm.runInContext(`clearNovelResume_ = function () {
+    if (currentNovelRun_()) throw new Error('予約を消せません');
+  };`, context);
+  assert.throws(() => vm.runInContext('runTextAnnotation()', context), /予約を消せません/);
+  assert.strictEqual(vm.runInContext('currentNovelRun_()', context), null);
+});
+
 test('小説の分析: 章ごとに送り、シーン・分類・感情・話者が段落の行に入る', () => {
   const context = novelContext();
   vm.runInContext('ingestNovel()', context);
@@ -3644,6 +3663,204 @@ function fixChaptersByHand(walk) {
   });
   return { sheet, ccol };
 }
+
+[
+  ['共有の確かめ', 'ensureApiCanReadSources'],
+  ['PDF の共有', 'shareSourcesWithApi']
+].forEach(([label, fn]) => {
+  test('検出のやり直し（置き換え）: ' + label + 'で失敗したら、今ある巻の行を消さない（JUL-659 の B5）', () => {
+    const walk = walkContext();
+    walk.detect('1巻,' + PDF_1);
+    const before = walk.rows('1巻').length;
+    assert.ok(before > 0);
+    walk.run(fn + " = function () { throw new Error('失敗'); };");
+    assert.throws(() => walk.run(`startDetectionFromForm(${JSON.stringify({
+      work: WALK, volumes: '1巻,' + PDF_1, scanStructure: true, replaceExisting: true })})`), /失敗/);
+    assert.strictEqual(walk.rows('1巻').length, before, '行が残る');
+  });
+});
+
+/** 置き換えを始めるだけにして、予約を流さない。 */
+function startReplace(walk, volumes) {
+  walk.run(`startDetectionFromForm(${JSON.stringify({
+    work: WALK, volumes, scanStructure: true, replaceExisting: true })})`);
+}
+
+test('検出のやり直し（置き換え）: 最初の応答が失敗（共有できていないなど）なら、今ある巻の行を消さない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const before = walk.rows('1巻').length;
+  walk.before = () => 'Drive から読めません';
+  walk.detect('1巻,' + PDF_1, { replaceExisting: true });
+  assert.strictEqual(walk.rows('1巻').length, before, '行が残る');
+});
+
+test('検出のやり直し（置き換え）: 始めてから消すまでの間に分析が始まっていれば、消さない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.rows('1巻')[0][walk.col.NOTE - 1] = '目印';  // 消えて検出し直されたら、この値は無くなる
+  const before = JSON.stringify(walk.rows('1巻'));
+  startReplace(walk, '1巻,' + PDF_1);
+  walk.run("saveAnnotateProgress_({ work: '" + WALK + "', volume: '1巻', title: '第1話' })");
+  walk.drain();
+  assert.strictEqual(JSON.stringify(walk.rows('1巻')), before, '行が残る');
+});
+
+test('検出のやり直し（置き換え）: 2 巻目の最初の応答が失敗なら、2 巻目の行は残る（1 巻目だけ置き換わる）', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1 + '\n2巻,' + PDF_2);
+  const before2 = walk.rows('2巻').length;
+  assert.ok(before2 > 0);
+  walk.before = (endpoint, body) => body && body.drive_file_id === PDF_2 ? '読めません' : null;
+  walk.detect('1巻,' + PDF_1 + '\n2巻,' + PDF_2, { replaceExisting: true });
+  assert.strictEqual(walk.rows('2巻').length, before2, '2 巻目の行が残る');
+  assert.ok(walk.rows('1巻').length > 0, '1 巻目は検出し直した');
+});
+
+test('検出のやり直し（置き換え）: 巻の PDF の記録に失敗したら、今ある巻の行を消さない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.rows('1巻')[0][walk.col.NOTE - 1] = '目印';
+  const before = JSON.stringify(walk.rows('1巻'));
+  walk.run("saveVolumeFiles_ = function () { throw new Error('記録できません'); };");
+  walk.detect('1巻,' + PDF_1, { replaceExisting: true });
+  assert.strictEqual(JSON.stringify(walk.rows('1巻')), before, '行が残る');
+});
+
+test('検出のやり直し（置き換え）: 行を消すのに失敗したら、巻の PDF の記録を古い PDF に戻す', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.run("removeVolumeRows_ = function () { throw new Error('消せません'); };");
+  walk.detect('1巻,' + PDF_2, { replaceExisting: true });
+  const files = JSON.parse(walk.run('JSON.stringify(readVolumeFiles_())'));
+  assert.strictEqual(files[walk.run("volumeFileKey_('" + WALK + "', '1巻')")], PDF_1);
+});
+
+test('検出のやり直し（置き換え）: ロックを待つ間に中止されたら、消さず、進み具合も戻さない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.rows('1巻')[0][walk.col.NOTE - 1] = '目印';
+  const before = JSON.stringify(walk.rows('1巻'));
+  startReplace(walk, '1巻,' + PDF_1);
+  walk.run(`(function () {
+    var original = withNovelEditLock_;
+    withNovelEditLock_ = function (callback) { clearDetectProgress(); withNovelEditLock_ = original; return original(callback); };
+  })();`);
+  walk.drain();
+  assert.strictEqual(JSON.stringify(walk.rows('1巻')), before, '行が残る');
+  assert.strictEqual(walk.run('getDetectProgress()'), null, '中止を取り消さない');
+});
+
+test('検出のやり直し（置き換え）: ページの行を消すのに失敗しても、コマの行は残る（コマは最後に消す）', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.rows('1巻')[0][walk.col.NOTE - 1] = '目印';
+  const before = JSON.stringify(walk.rows('1巻'));
+  // 巻の行を消す途中で、ページのシートだけ失敗させる
+  walk.run(`(function () {
+    var removing = false, remove = removeVolumeRows_, sheetOf = existingWorkSheet_;
+    removeVolumeRows_ = function (w, v) { removing = true; try { return remove(w, v); } finally { removing = false; } };
+    existingWorkSheet_ = function (kind, w) {
+      if (removing && kind === 'pages') throw new Error('消せません');
+      return sheetOf(kind, w);
+    };
+  })();`);
+  walk.detect('1巻,' + PDF_1, { replaceExisting: true });
+  assert.strictEqual(JSON.stringify(walk.rows('1巻')), before, 'コマの行が残る');
+});
+
+test('検出のやり直し（置き換え）: 確認済の話構成があっても、最初の応答が届くまで今あるコマの題を書き換えない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  fixChaptersByHand(walk);
+  const before = JSON.stringify(walk.rows('1巻'));
+  walk.before = () => 'Drive から読めません';
+  walk.detect('1巻,' + PDF_1, { replaceExisting: true });
+  assert.strictEqual(JSON.stringify(walk.rows('1巻')), before, 'コマの行は元のまま');
+});
+
+test('検出のやり直し（置き換え）: 共通の PDF の記録も、行を消すまで替えない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  startReplace(walk, '1巻,' + PDF_2);
+  assert.strictEqual(walk.run("PropertiesService.getScriptProperties().getProperty('PDF_FILE_ID')"), PDF_1);
+  walk.drain();
+  assert.strictEqual(walk.run("PropertiesService.getScriptProperties().getProperty('PDF_FILE_ID')"), PDF_2);
+});
+
+test('検出の開始: 進み具合の記録は、置き換えの削除と同じロックの中で書く（削除の途中に別の検出を始めさせない）', () => {
+  const walk = walkContext();
+  walk.run(`(function () {
+    var original = withNovelEditLock_, save = saveDetectProgress_, locked = false;
+    __savedOutside = 0;
+    withNovelEditLock_ = function (callback) { locked = true; try { return original(callback); } finally { locked = false; } };
+    saveDetectProgress_ = function (p) { if (!locked) __savedOutside += 1; return save(p); };
+  })();`);
+  walk.run(`startDetectionFromForm(${JSON.stringify({ work: WALK, volumes: '1巻,' + PDF_1, scanStructure: true })})`);
+  assert.strictEqual(walk.run('__savedOutside'), 0);
+});
+
+test('検出のやり直し（置き換え）: 共通の PDF の記録に失敗したら、巻ごとの記録も戻す', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.run(`(function () {
+    var props = PropertiesService.getScriptProperties(), set = props.setProperty;
+    props.setProperty = function (key, value) {
+      if (key === 'PDF_FILE_ID' && value === '${PDF_2}') throw new Error('記録できません');
+      return set.call(props, key, value);
+    };
+  })();`);
+  walk.detect('1巻,' + PDF_2, { replaceExisting: true });
+  const files = JSON.parse(walk.run('JSON.stringify(readVolumeFiles_())'));
+  assert.strictEqual(files[walk.run("volumeFileKey_('" + WALK + "', '1巻')")], PDF_1);
+});
+
+test('検出の開始（置き換えなし）: ロックを取れなければ、巻の PDF の記録も替えない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.run("withNovelEditLock_ = function () { throw new Error('ほかの人が保存しています'); };");
+  assert.throws(() => walk.run(`startDetectionFromForm(${JSON.stringify({
+    work: WALK, volumes: '1巻,' + PDF_2, scanStructure: true })})`), /保存しています/);
+  const files = JSON.parse(walk.run('JSON.stringify(readVolumeFiles_())'));
+  assert.strictEqual(files[walk.run("volumeFileKey_('" + WALK + "', '1巻')")], PDF_1);
+  assert.strictEqual(walk.run("PropertiesService.getScriptProperties().getProperty('PDF_FILE_ID')"), PDF_1);
+});
+
+test('検出の開始: 巻ごとの PDF の記録が書けない（戻しも書けない）ときも、共通の PDF の記録は戻す', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.run(`(function () {
+    var props = PropertiesService.getScriptProperties(), set = props.setProperty;
+    props.setProperty = function (key, value) {
+      if (key === VOLUME_FILES_KEY) throw new Error('記録できません');
+      return set.call(props, key, value);
+    };
+  })();`);
+  assert.throws(() => walk.run(`startDetectionFromForm(${JSON.stringify({
+    work: WALK, volumes: '1巻,' + PDF_2, scanStructure: true })})`), /記録できません/);
+  assert.strictEqual(walk.run("PropertiesService.getScriptProperties().getProperty('PDF_FILE_ID')"), PDF_1);
+});
+
+test('画像の取り込み: 確認の画面の間に検出が始まっていれば、その進み具合を上書きしない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  walk.run("pagesMissingImages = function () { return [2]; }; volumesMissingImages_ = function () { return ['1巻']; };");
+  const other = { work: WALK, queue: [], startedAt: 12345, phase: 'detect' };
+  walk.context.__alertAnswers.push(() => { walk.run('saveDetectProgress_(' + JSON.stringify(other) + ')'); return 'OK'; });
+  walk.run('importPageImages()');
+  assert.strictEqual(walk.run('getDetectProgress().startedAt'), 12345);
+});
+
+test('検出のやり直し（置き換え）: 行を消すまでは、巻の PDF の記録を新しい PDF に替えない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  startReplace(walk, '1巻,' + PDF_2);
+  const files = JSON.parse(walk.run('JSON.stringify(readVolumeFiles_())'));
+  assert.strictEqual(files[walk.run("volumeFileKey_('" + WALK + "', '1巻')")], PDF_1, 'まだ古い PDF');
+  walk.drain();
+  const after = JSON.parse(walk.run('JSON.stringify(readVolumeFiles_())'));
+  assert.strictEqual(after[walk.run("volumeFileKey_('" + WALK + "', '1巻')")], PDF_2, '置き換えたら新しい PDF');
+});
 
 test('取り込み直し: 確認済の chapters は読み直さず、手で直した区切りと題を使う', () => {
   const walk = walkContext();
@@ -6184,6 +6401,15 @@ test('分析と保存: 分析の実行中は、本文の直しを保存しない
   vm.runInContext("beginNovelRun_('分析')", context);
   assert.throws(() => saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] }), /分析の実行中/);
   assert.strictEqual(novelJson(context, '.edited.json'), null, '本文は書かない');
+});
+
+test('分析と保存: 分析の実行中は、巻を元に戻さない（JUL-659 の B8）', () => {
+  const context = viewerContext();
+  const { revision } = saveEdits(context, { ops: [{ op: 'merge', id: 'tb', into: 'ta' }] });
+  const before = JSON.stringify(novelJson(context, '.edited.json'));
+  vm.runInContext("beginNovelRun_('分析')", context);
+  assert.throws(() => vm.runInContext(`restoreNovelVolume(${JSON.stringify(NOVEL)}, '${NOVEL_VOLUME}', ${revision})`, context), /分析の実行中/);
+  assert.strictEqual(JSON.stringify(novelJson(context, '.edited.json')), before, '本文は書かない');
 });
 
 test('分析と保存: 分析の実行中は、シーン番号の直しを保存しない。主語などの直しは保存できる', () => {

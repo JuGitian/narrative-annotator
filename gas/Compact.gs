@@ -60,18 +60,19 @@ function removeVolumeRows_(work, volume) {
   var removed = { panels: 0, pages: 0, chapters: 0 };
   // 分析者が確認済にした話構成は、コマを検出し直しても残す（取り込み直しでそのまま使う）
   var keepChapters = hasCheckedChapters_(work, volume);
+  // 話構成・ページ・コマの順に消す。途中で失敗しても、分析の値を持つコマの行が最後まで残る
   [
     {
-      key: 'panels', width: PANELS_COLUMN_COUNT,
-      workColumn: PANELS_COL.WORK, volumeColumn: PANELS_COL.VOLUME
+      key: 'chapters', width: CHAPTERS_HEADERS.length,
+      workColumn: CHAPTERS_COL.WORK, volumeColumn: CHAPTERS_COL.VOLUME
     },
     {
       key: 'pages', width: PAGES_COLUMN_COUNT,
       workColumn: PAGES_COL.WORK, volumeColumn: PAGES_COL.VOLUME
     },
     {
-      key: 'chapters', width: CHAPTERS_HEADERS.length,
-      workColumn: CHAPTERS_COL.WORK, volumeColumn: CHAPTERS_COL.VOLUME
+      key: 'panels', width: PANELS_COLUMN_COUNT,
+      workColumn: PANELS_COL.WORK, volumeColumn: PANELS_COL.VOLUME
     }
   ].forEach(function (target) {
     if (target.key === 'chapters' && keepChapters) return;
