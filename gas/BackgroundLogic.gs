@@ -165,3 +165,48 @@ function backgroundOutOfVocabulary(vocab, key, majorsText, minorsText) {
     misplaced: minors.filter(function (minor) { return known[minor] && !allowed[minor]; })
   };
 }
+
+/**
+ * 1 つの要素の大・小の値に付ける語彙の印（書き出しの review と、検査の一覧で使う）。
+ *
+ * 従来データの語は、直すと Java の入力との一致が崩れるので、元の語のまま印を付ける（全体 PMO と BHG と決めた扱い）。
+ * - unknown_major: 大の欄の語が、どの要素の大にも無い（BHG はファイルごと取り込まないので、書き出しを止める）
+ * - other_element: 語彙にある語だが、別の要素の欄に書かれている（大・小のどちらの欄でも）
+ * - unknown_minor: 小の欄の語が、どの要素の小にも無い（大の語や、中カテゴリの名前が小の欄にある場合を含む）
+ * - missing_parent: この要素の小だが、その親の大が大の欄に無い（word は小の語）
+ *
+ * @param {Object} vocab readBackgroundVocabulary の結果
+ * @param {string} key 要素（content など）
+ * @param {*} majorsText 大の値（「,」区切り）
+ * @param {*} minorsText 小の値（「,」区切り）
+ * @return {Array<{element: string, word: string, kind: string}>} 印（大の欄、小の欄の順。欄の中は書かれた順）
+ */
+function backgroundReview(vocab, key, majorsText, minorsText) {
+  var majors = splitBackgroundList(majorsText);
+  var element = vocab.elements[key];
+  var parentOf = {};
+  element.majors.forEach(function (major) {
+    element.minors[major].forEach(function (minor) { parentOf[minor] = major; });
+  });
+  var inOther = function (word, isMinor) {
+    return BACKGROUND_ELEMENTS.some(function (other) {
+      if (other.key === key) return false;
+      var vocabOf = vocab.elements[other.key];
+      if (!isMinor) return Boolean(vocabOf.minors[word]);
+      return vocabOf.majors.some(function (major) { return vocabOf.minors[major].indexOf(word) >= 0; });
+    });
+  };
+  var marks = [];
+  majors.forEach(function (word) {
+    if (element.minors[word]) return;
+    marks.push({ element: key, word: word, kind: inOther(word, false) ? 'other_element' : 'unknown_major' });
+  });
+  splitBackgroundList(minorsText).forEach(function (word) {
+    if (parentOf[word]) {
+      if (majors.indexOf(parentOf[word]) < 0) marks.push({ element: key, word: word, kind: 'missing_parent' });
+      return;
+    }
+    marks.push({ element: key, word: word, kind: inOther(word, true) ? 'other_element' : 'unknown_minor' });
+  });
+  return marks;
+}

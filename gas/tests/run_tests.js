@@ -3312,12 +3312,12 @@ test('背景史の検査: 語彙どおりで番号も合っていれば、何も
   assert.deepStrictEqual(norm(context.backgroundCheck(bgcInput())), []);
 });
 
-test('背景史の検査: 4 要素の語彙外の大・小と、選んだ大の下に無い小を、要素の名前つきで出す', () => {
+test('背景史の検査: 4 要素の語彙外の大・小と、親の大の無い小を、要素の名前つきで、書かれた順に出す', () => {
   const issues = norm(context.backgroundCheck(bgcInput({ links: [bgcLink({ '物語内容大': '甲の出来事,誤字の大', '物語内容小': '乙の一,無い小' })] })));
   assert.deepStrictEqual(issues.map((i) => [i.item, i.value, i.problem]), [
     ['物語内容大', '誤字の大', '語彙に無い大カテゴリ'],
-    ['物語内容小', '無い小', '語彙に無い小カテゴリ'],
-    ['物語内容小', '乙の一', '選んだ大カテゴリの下に無い小カテゴリ']]);
+    ['物語内容小', '乙の一', '親の大カテゴリが大の欄に無い小カテゴリ'],
+    ['物語内容小', '無い小', '語彙に無い小カテゴリ']]);
   assert.strictEqual(issues[0].sheet, '_bg_links');
   assert.strictEqual(issues[0].id, 'L1');
 });
@@ -3548,7 +3548,44 @@ test('背景史の画面: 大・小の説明・典型例・境界例を、その
   const vocab = bgVocabForClient();
   assert.strictEqual(context.bgEditNoteText(vocab, 'content', '甲の出来事', false), '説明: 甲の説明\n典型例: 甲の典型\n境界例: 甲と乙の境');
   assert.strictEqual(context.bgEditNoteText(vocab, 'content', '甲の二', true), '説明: 甲の二の説明');
-  assert.strictEqual(context.bgEditNoteText(vocab, 'content', '乙の出来事', false), '');
+});
+
+// ---- 背景史の語彙の印（review。JUL-650、全体 PMO と BHG と決めた扱い）。語はすべて架空 ----
+
+test('背景史の語彙の印: 別の要素の語・どの小にも無い語・親の大の無い小を見分ける（31 語に無い大は unknown_major）', () => {
+  const vocab = context.readBackgroundVocabulary(BG_HEADERS, BG_ROWS);
+  assert.deepStrictEqual(norm(context.backgroundReview(vocab, 'content', '甲の出来事', '甲の一')), []);
+  assert.deepStrictEqual(norm(context.backgroundReview(vocab, 'content', '甲の出来事,丙の手法,誤字の大', '丙の一,乙の一,知らない小,甲の出来事')), [
+    { element: 'content', word: '丙の手法', kind: 'other_element' },
+    { element: 'content', word: '誤字の大', kind: 'unknown_major' },
+    { element: 'content', word: '丙の一', kind: 'other_element' },
+    { element: 'content', word: '乙の一', kind: 'missing_parent' },
+    { element: 'content', word: '知らない小', kind: 'unknown_minor' },
+    { element: 'content', word: '甲の出来事', kind: 'unknown_minor' }]);
+});
+
+test('背景史の書き出し: 31 語のどれかなら別の要素の欄でも止めず、印を付けて書き出す（印の無い行は review を省く）', () => {
+  const input = bgxInput({ links: [bgxLink('c1', 1, { '物語内容大': '甲の出来事,丙の手法', '物語内容小': '乙の一' }), bgxLink('c1', 2)] });
+  const { doc, errors } = norm(context.backgroundExportDocument(input));
+  assert.deepStrictEqual(errors, []);
+  assert.deepStrictEqual(doc.chains[0].scenes[0].categories.content, ['甲の出来事', '丙の手法'], '元の語のまま');
+  assert.deepStrictEqual(doc.chains[0].scenes[0].review, [
+    { element: 'content', word: '丙の手法', kind: 'other_element' },
+    { element: 'content', word: '乙の一', kind: 'missing_parent' }]);
+  assert.ok(!('review' in doc.chains[0].scenes[1]), '印の無い行は review を省く');
+});
+
+test('背景史の検査: 語彙の問題に重さを付ける（語彙外は要確認、親の大の無い小は注意）', () => {
+  const issues = norm(context.backgroundCheck(bgcInput({ links: [bgcLink({ '物語内容大': '甲の出来事,丙の手法', '物語内容小': '乙の一' })] })));
+  assert.deepStrictEqual(issues.map((i) => [i.item, i.value, i.problem, i.level]), [
+    ['物語内容大', '丙の手法', '別の要素の語', '要確認'],
+    ['物語内容小', '乙の一', '親の大カテゴリが大の欄に無い小カテゴリ', '注意']]);
+});
+
+test('背景史の画面: 説明の無い語は「説明なし」と出す', () => {
+  const vocab = bgVocabForClient();
+  assert.strictEqual(context.bgEditNoteText(vocab, 'content', '乙の出来事', false), '説明なし');
+  assert.strictEqual(context.bgEditNoteText(vocab, 'content', '甲の一', true), '説明なし');
 });
 
 let failed = 0;

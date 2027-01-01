@@ -131,7 +131,7 @@ function checkBackground() {
   deleteDataRows_(sheet);
   if (issues.length > 0) {
     var rows = issues.map(function (issue) {
-      return [issue.sheet, issue.id, issue.item, issue.value, issue.problem, issue.candidates.join('、')];
+      return [issue.sheet, issue.id, issue.item, issue.value, issue.problem, issue.candidates.join('、'), issue.level];
     });
     ensureDataRows_(sheet, rows.length);
     sheet.getRange(2, 1, rows.length, BACKGROUND_CHECK_HEADERS.length).setValues(rows);
@@ -161,7 +161,7 @@ function backgroundIssuesFor_(workName) {
   var objects = readBackgroundObjects_(workName);
   var vocabIssues = vocab.errors.map(function (error) {
     return { sheet: BACKGROUND_CATEGORIES_SHEET_NAME, id: String(error.row) + ' 行目', item: '', value: '',
-      problem: error.reason, candidates: [] };
+      problem: error.reason, candidates: [], level: '要確認' };
   });
   return vocabIssues.concat(backgroundCheck({
     vocab: vocab, story: story, links: objects._bg_links, chains: objects._bg_chains,

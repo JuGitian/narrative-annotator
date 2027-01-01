@@ -87,10 +87,10 @@ function bgEditElementsFromLink(link) {
 function bgEditNoteText(vocab, key, word, isMinor) {
   var element = vocab.elements[key];
   var note = (isMinor ? element.minorNotes : element.notes)[word];
-  if (!note) return '';
-  return [['説明', note.description], ['典型例', note.typical], ['境界例', note.boundary]]
+  // 資料に説明の無い語がある。推測で埋めず、無いことを示す
+  var lines = note ? [['説明', note.description], ['典型例', note.typical], ['境界例', note.boundary]]
     .filter(function (pair) { return pair[1]; })
-    .map(function (pair) { return pair[0] + ': ' + pair[1]; })
-    .join('\n');
+    .map(function (pair) { return pair[0] + ': ' + pair[1]; }) : [];
+  return lines.length > 0 ? lines.join('\n') : '説明なし';
 }
 </script>

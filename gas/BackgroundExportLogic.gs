@@ -78,21 +78,30 @@ function backgroundExportDocument(input) {
     if (!sceneNos[no]) errors.push(where + 'の通し番号が本編シーンに無い: ' + no);
     var categories = {};
     var subcategories = {};
+    var review = [];
     BACKGROUND_ELEMENTS.forEach(function (element) {
       var columns = BACKGROUND_ELEMENT_COLUMNS[element.key];
       categories[element.key] = splitBackgroundList(row[columns.major]);
       subcategories[element.key] = splitBackgroundList(row[columns.minor]);
-      backgroundOutOfVocabulary(input.vocab, element.key, row[columns.major], '').majors.forEach(function (word) {
-        errors.push(where + 'の' + columns.label + 'の大カテゴリが語彙に無い: ' + word);
+      backgroundReview(input.vocab, element.key, row[columns.major], row[columns.minor]).forEach(function (mark) {
+        // どの要素の大にも無い語は、BHG がファイルごと取り込まないので止める。ほかは元の語のまま印を付ける
+        if (mark.kind === 'unknown_major') {
+          errors.push(where + 'の' + columns.label + 'の大カテゴリが語彙に無い: ' + mark.word);
+        } else {
+          review.push(mark);
+        }
       });
     });
-    chains[chainIndex[chainId]].scenes.push({
+    var scene = {
       no: no, categories: categories, subcategories: subcategories,
       // ID は「1-1」「1+1」のような 1 つの識別子。数に直さず、元の文字のまま並べる
       background_ids: splitBackgroundList(row['背景史ID']),
       related_ids: splitBackgroundList(row['関連描写ID']),
       confirmed: confirmed(row)
-    });
+    };
+    // 印の無い行は review を省く（BHG は null を読めない）
+    if (review.length > 0) scene.review = review;
+    chains[chainIndex[chainId]].scenes.push(scene);
   });
 
   var stories = live(input.stories).map(function (row) {

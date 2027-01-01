@@ -5,7 +5,15 @@
  */
 
 // 検査の一覧のシート（_bg_check_<作品>）の見出し。実行のたびに作り直し、頒布では配らない
-var BACKGROUND_CHECK_HEADERS = ['シート', 'ID', '項目', '値', '問題', '候補'];
+var BACKGROUND_CHECK_HEADERS = ['シート', 'ID', '項目', '値', '問題', '候補', '重さ'];
+
+// 語彙の印の種類ごとの、検査の一覧の問題と重さ（語彙外は要確認、親の大の無い小は注意）
+var BACKGROUND_REVIEW_PROBLEMS = {
+  unknown_major: { problem: '語彙に無い大カテゴリ', level: '要確認' },
+  other_element: { problem: '別の要素の語', level: '要確認' },
+  unknown_minor: { problem: '語彙に無い小カテゴリ', level: '要確認' },
+  missing_parent: { problem: '親の大カテゴリが大の欄に無い小カテゴリ', level: '注意' }
+};
 
 // 4 要素の大・小の列の名前（シートの見出し）。key は BACKGROUND_ELEMENTS の key
 var BACKGROUND_ELEMENT_COLUMNS = {
@@ -26,9 +34,9 @@ var BACKGROUND_ELEMENT_COLUMNS = {
  */
 function backgroundCheck(input) {
   var issues = [];
-  var add = function (sheet, id, item, value, problem, candidates) {
+  var add = function (sheet, id, item, value, problem, candidates, level) {
     issues.push({ sheet: sheet, id: String(id || ''), item: item, value: String(value === undefined ? '' : value),
-      problem: problem, candidates: candidates || [] });
+      problem: problem, candidates: candidates || [], level: level || '要確認' });
   };
   var live = function (rows) {
     return (rows || []).filter(function (row) { return String(row.deleted).toUpperCase() !== 'TRUE'; });
@@ -92,11 +100,13 @@ function backgroundCheck(input) {
 
     BACKGROUND_ELEMENTS.forEach(function (element) {
       var columns = BACKGROUND_ELEMENT_COLUMNS[element.key];
-      var found = backgroundOutOfVocabulary(input.vocab, element.key, link[columns.major], link[columns.minor]);
-      found.majors.forEach(function (word) { add('_bg_links', id, columns.major, word, '語彙に無い大カテゴリ'); });
-      found.minors.forEach(function (word) { add('_bg_links', id, columns.minor, word, '語彙に無い小カテゴリ'); });
-      found.misplaced.forEach(function (word) {
-        add('_bg_links', id, columns.minor, word, '選んだ大カテゴリの下に無い小カテゴリ');
+      var majors = splitBackgroundList(link[columns.major]);
+      backgroundReview(input.vocab, element.key, link[columns.major], link[columns.minor]).forEach(function (mark) {
+        var spec = BACKGROUND_REVIEW_PROBLEMS[mark.kind];
+        // 別の要素の語は、大・小のどちらの欄に書かれていたかで項目を分ける
+        var item = mark.kind === 'unknown_major' || (mark.kind === 'other_element' && majors.indexOf(mark.word) >= 0)
+          ? columns.major : columns.minor;
+        add('_bg_links', id, item, mark.word, spec.problem, [], spec.level);
       });
     });
   });
