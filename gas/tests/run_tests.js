@@ -2752,6 +2752,13 @@ test('AI と人の比較: 話（章）をまたぐ所は、区切りに数えな
   assert.deepStrictEqual(result.boundary, { precision: 1, recall: 1, f1: 1 });
 });
 
+test('AI と人の比較: 巻をまたぐ所は、同じ題でも区切りに数えない（JUL-659 の B13）', () => {
+  // AI は通し番号、人は巻ごとに 1 から振る。巻の境目は、どちらの区切りでもない
+  const result = cmpRun([cmpRec('p1', 1), cmpRec('p2', 2)],
+    [cmpRow('p1', 1), cmpRow('p2', 1, { '巻数': '2' })]);
+  assert.deepStrictEqual(result.boundary, { precision: 1, recall: 1, f1: 1 }, '区切りは無い（どちらも 0 件）');
+});
+
 test('AI と人の比較: 直された所の一覧（項目の順、その中はシートの順）を、シートの行にする', () => {
   const result = cmpRun([cmpRec('p2', 1), cmpRec('p1', 1)],
     [cmpRow('p2', 1, { '中カテゴリ': '展開' }), cmpRow('p1', 1, { '主語': '丙', '中カテゴリ': '展開' })]);

@@ -470,7 +470,16 @@ function finishAnnotation_(progress) {
   } catch (error) {
     if (!isSameRun(getAnnotateProgress(), progress)) return;
     progress.lastError = 'シーン番号の振り直し: ' + error.message;
+    // 送る処理の失敗と同じく回数を数え、上限で中断する（上限なしに予約し直し続けない）。記録は残すので、
+    // 「AI分析を実行」で続きから振り直せる
+    progress.failureCount = (progress.failureCount || 0) + 1;
     saveAnnotateProgress_(progress);
+    if (shouldAbortBatch(progress.failureCount)) {
+      removeAnnotateTriggers_();
+      SpreadsheetApp.getActiveSpreadsheet().toast(
+        '連続で失敗したため中断しました。\n' + progress.lastError, 'AI分析（中断）', 60);
+      return;
+    }
     scheduleAnnotateResume_(RETRY_BASE_SECONDS);
     SpreadsheetApp.getActiveSpreadsheet().toast(
       progress.lastError + '\n約1分後にもう一度試します', 'AI分析（仕上げの再試行待ち）', 30);

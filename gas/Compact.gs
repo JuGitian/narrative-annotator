@@ -53,13 +53,14 @@ function rewritePanelRows_(sheet, ordered) {
  *
  * @param {string} work 作品名
  * @param {string} volume 巻数
+ * @param {{keepChapters: boolean}=} options keepChapters なら話構成は消さない（読み直した話構成で置き換えるとき）
  * @return {{panels: number, pages: number, chapters: number}} 消した行数
  * @private
  */
-function removeVolumeRows_(work, volume) {
+function removeVolumeRows_(work, volume, options) {
   var removed = { panels: 0, pages: 0, chapters: 0 };
   // 分析者が確認済にした話構成は、コマを検出し直しても残す（取り込み直しでそのまま使う）
-  var keepChapters = hasCheckedChapters_(work, volume);
+  var keepChapters = Boolean(options && options.keepChapters) || hasCheckedChapters_(work, volume);
   // 話構成・ページ・コマの順に消す。途中で失敗しても、分析の値を持つコマの行が最後まで残る
   [
     {

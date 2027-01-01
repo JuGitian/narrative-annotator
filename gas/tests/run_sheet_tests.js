@@ -3862,6 +3862,27 @@ test('検出のやり直し（置き換え）: 行を消すまでは、巻の PD
   assert.strictEqual(after[walk.run("volumeFileKey_('" + WALK + "', '1巻')")], PDF_2, '置き換えたら新しい PDF');
 });
 
+test('取り込み直し: 話の扉が 1 つも見つからなければ、今ある未確認の話構成を消さずに止める（JUL-659 の B11）', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const sheet = walk.run("existingWorkSheet_('chapters', '" + WALK + "')");
+  const before = JSON.stringify(sheet.rows);
+  assert.ok(sheet.rows.some((row) => row[0] !== '' && row[0] !== undefined));
+  walk.chapters = {};  // 読み直すと扉が無い
+  walk.detect('1巻,' + PDF_1);
+  assert.strictEqual(JSON.stringify(sheet.rows), before, '話構成が残る');
+});
+
+test('取り込み直し（置き換え）: 話の扉が 1 つも見つからなければ、今ある未確認の話構成を消さない', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  const sheet = walk.run("existingWorkSheet_('chapters', '" + WALK + "')");
+  const before = JSON.stringify(sheet.rows);
+  walk.chapters = {};
+  walk.detect('1巻,' + PDF_1, { replaceExisting: true });
+  assert.strictEqual(JSON.stringify(sheet.rows), before, '話構成が残る');
+});
+
 test('取り込み直し: 確認済の chapters は読み直さず、手で直した区切りと題を使う', () => {
   const walk = walkContext();
   walk.detect('1巻,' + PDF_1);
@@ -6669,6 +6690,18 @@ test('シーン番号の振り直し: 分析の完了でロックを取れなく
 
   assert.strictEqual(walk.run('__renumbered'), 2, '振り直しをもう一度試した');
   assert.strictEqual(walk.run('getAnnotateProgress()'), null, '最後は終えた');
+});
+
+test('シーン番号の振り直し: 失敗が続けば、上限の回数で中断する（JUL-659 の B10）', () => {
+  const walk = mangaCostWalk(null, 1);
+  walk.run(`var __renumbered = 0;
+    renumberScenes = function () { __renumbered += 1; throw new Error('振り直せません'); };`);
+  try { walk.analyze('第1話', ['OK']); } catch (error) { /* 前の版は例外で止まる */ }
+  walk.drain();
+  const limit = walk.run('(function () { for (var n = 1; n < 100; n++) if (shouldAbortBatch(n)) return n; return 100; })()');
+  assert.strictEqual(walk.run('__renumbered'), limit, '上限の回数だけ試す');
+  assert.strictEqual(walk.triggers.length, 0, 'それ以上は予約しない');
+  assert.ok(walk.run('getAnnotateProgress()'), '記録は残す（続きから振り直せる）');
 });
 
 test('話の付け替え: 題の書き込みと番号の振り直しを、同じロックの中で行う（振り直しだけ失敗して、付け替える前の題を失わない）', () => {

@@ -211,12 +211,14 @@ function aiCompareHeader(kind, field) {
 function aiCompareBoundary_(pairs) {
   if (pairs.length === 0) return { precision: 0, recall: 0, f1: 0 };
   pairs = aiCompareInReadingOrder_(pairs);
-  // 直前の行と同じ話（章）で、シーンが変わった行を区切りとする。話の先頭は数えない
+  // 直前の行と同じ巻・同じ話（章）で、シーンが変わった行を区切りとする。話の先頭と巻の先頭は数えない
+  // （巻が変わっても題が同じことがあり、シーン番号は巻ごとに振り直す）
   var starts = function (side) {
     return pairs.map(function (pair, i) {
       if (i === 0) return false;
       var previous = pairs[i - 1];
-      return aiCompareText_(pair.human.title) === aiCompareText_(previous.human.title) &&
+      return aiCompareText_(pair.human.volume) === aiCompareText_(previous.human.volume) &&
+        aiCompareText_(pair.human.title) === aiCompareText_(previous.human.title) &&
         aiCompareText_(pair[side].scene) !== aiCompareText_(previous[side].scene);
     });
   };

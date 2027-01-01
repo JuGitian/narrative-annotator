@@ -575,7 +575,8 @@ function completeStructurePhase_(progress, checkedChapters) {
   if (!chapters) {
     var pageInfos = readPageStructure_(progress.work, progress.volume);
     chapters = crossCheckWithToc(buildChapters(pageInfos), progress.tocTitles);
-    writeChapters(chapters, progress.work, progress.volume);
+    // 0 件なら、今ある話構成を消さずに止める（下の確かめより前に書くと、未確認の行が消えてから止まる）
+    if (chapters.length > 0) writeChapters(chapters, progress.work, progress.volume);
   }
 
   if (chapters.length === 0) {
@@ -705,7 +706,9 @@ function replacePendingVolume_(progress) {
     try {
       saveVolumeFiles_([{ work: progress.work, volume: progress.volume, fileId: progress.fileId }]);
       if (first) props.setProperty('PDF_FILE_ID', progress.fileId);
-      removeVolumeRows_(progress.work, progress.volume);
+      // 作品構造を読む途中なら、話構成は消さない。読み終えて扉が 1 つ以上あれば、writeChapters が置き換える
+      // （ここで消すと、扉が 0 件で止まったときに、今ある未確認の話構成が失われる）
+      removeVolumeRows_(progress.work, progress.volume, { keepChapters: progress.phase === 'structure' });
     } catch (error) {
       restorePdfRecords_(props, previous, previousPdf, first);
       throw error;
