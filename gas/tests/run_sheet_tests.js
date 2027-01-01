@@ -6499,6 +6499,47 @@ test('AI と人の比較: 作品の登録日より前の AI の記録だけな�
   assert.match(lastOf(context.__alerts), /登録日より前/);
 });
 
+test('小説の自動の続き: 別の作品の続きの予約が後から入っても、先の作品の続きを消さず、順に進める', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(novelResumes(context).length, 1, '前提: 時間切れで予約がある');
+  // 別の作品も時間切れで予約した（登録から外した作品なので、その番では何もせずに並びから外れる）
+  vm.runInContext("scheduleNovelResume_('別の作品')", context);
+  context.SpreadsheetApp.getUi = () => { throw new Error('トリガーからは画面を出せない'); };
+
+  for (let i = 0; i < 80 && novelResumes(context).length > 0; i++) vm.runInContext('resumeTextAnnotation()', context);
+
+  assert.deepStrictEqual(sentParagraphs(context), paragraphIds(context), '先の作品の続きが最後まで進んだ');
+  assert.strictEqual(vm.runInContext('hasNovelResume_()', context), false, '終わったら予約は無い');
+});
+
+test('小説の自動の続き: 別の作品を手で始めて予約を消しても、待っている作品の続きは残す', () => {
+  const context = longNovelContext();
+  useFakeClock(context, 25);
+  vm.runInContext('runTextAnnotation()', context);
+  assert.strictEqual(novelResumes(context).length, 1, '前提: 時間切れで予約がある');
+
+  vm.runInContext("clearNovelResume_('別の作品')", context);
+  vm.runInContext("clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, '別の作品')", context);
+
+  assert.strictEqual(novelResumes(context).length, 1, '予約が残る');
+  assert.deepStrictEqual(Array.from(vm.runInContext('novelResumeQueue_(NOVEL_RESUME_KEY)', context)), [NOVEL]);
+});
+
+test('小説の自動の続き: 取り込みの続きも作品ごとに覚え、1 つを消しても、ほかの作品の予約は残す', () => {
+  const context = longNovelContext();
+  vm.runInContext(`scheduleNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, '甲');
+    scheduleNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, '乙');
+    clearNovelTrigger_(NOVEL_INGEST_RESUME_FUNCTION, NOVEL_INGEST_RESUME_KEY, '甲');`, context);
+
+  assert.deepStrictEqual(Array.from(vm.runInContext('novelResumeQueue_(NOVEL_INGEST_RESUME_KEY)', context)), ['乙']);
+  assert.strictEqual(context.__triggers.filter((t) => t.getHandlerFunction() === 'resumeNovelIngest').length, 1);
+  // 前の版が残した、作品名だけの記録も読める
+  vm.runInContext("PropertiesService.getDocumentProperties().setProperty(NOVEL_RESUME_KEY, '丙')", context);
+  assert.deepStrictEqual(Array.from(vm.runInContext('novelResumeQueue_(NOVEL_RESUME_KEY)', context)), ['丙']);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {
