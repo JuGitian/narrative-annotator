@@ -51,14 +51,26 @@ function runDetectionBatch() {
       '「はい」で続きから再開、「いいえ」で設定を入力し直して新規に開始します。',
       ui.ButtonSet.YES_NO_CANCEL
     );
-    if (resume === ui.Button.CANCEL) return;
+    // 人が始めないと答えたら、待っている自動の再開も止める（進捗は残すので、後で続けられる）
+    if (resume === ui.Button.CANCEL) { removeResumeTriggers_(); return; }
     if (resume === ui.Button.YES) {
-      progress.failureCount = 0;
-      progress.aborted = false;
-      saveDetectProgress_(progress);
-      processDetectionBatch_();
+      runDetectionExclusively_(function () {
+        // 画面を開いている間に自動の再開が進んでいれば、その記録から続ける（同じページを送り直さない）
+        var latest = getDetectProgress();
+        if (!latest || !isSameRun(latest, progress)) {
+          ui.alert('コマ検出は、自動の再開で進んでいます',
+            '画面を開いている間に、自動の再開が検出を進めて終えたか、中止されました。\n' +
+            '結果は「処理の状況を確認」で見られます。', ui.ButtonSet.OK);
+          return;
+        }
+        latest.failureCount = 0;
+        latest.aborted = false;
+        saveDetectProgress_(latest);
+        processDetectionBatch_();
+      });
       return;
     }
+    removeResumeTriggers_();  // 「いいえ」: 前の続きの自動の再開は止める
   }
 
   var html = HtmlService.createHtmlOutputFromFile('detectform')
@@ -376,7 +388,34 @@ function stopIfSamePdfInOtherVolume_(work, queue) {
 function resumeDetection() {
   removeResumeTriggers_();
   if (!getDetectProgress()) return;
-  processDetectionBatch_();
+  // 人の実行（分析・小説の処理を含む）が走っている間は、終わってからもう一度
+  if (currentNovelRun_() || !beginNovelRunQuietly_(DETECT_RUN_LABEL)) {
+    scheduleResume_(RETRY_BASE_SECONDS);
+    return;
+  }
+  try {
+    processDetectionBatch_();
+  } finally {
+    endNovelRun_();
+  }
+}
+
+/** コマ検出の、実行中の印の名前（NovelRun.gs の印と共通）。 */
+var DETECT_RUN_LABEL = '漫画のコマ検出';
+
+/**
+ * 実行中の印を付けてからコマ検出を進める（人のメニューからの実行）。自動の再開と 2 本同時に送らないため。
+ * @param {function()} body 印を付けた後にする処理
+ * @private
+ */
+function runDetectionExclusively_(body) {
+  if (!beginNovelRun_(DETECT_RUN_LABEL)) return;
+  try {
+    removeResumeTriggers_();  // 人が進めるので、待っている自動の再開は要らない
+    body();
+  } finally {
+    endNovelRun_();
+  }
 }
 
 /**
@@ -396,6 +435,8 @@ function processDetectionBatch_() {
   warmUpDetector_();
 
   while (Date.now() - startedAt < BATCH_DEADLINE_MS) {
+    // 中止（記録の消去）や選び直しの後は、次を送らない
+    if (!isSameRun(getDetectProgress(), progress)) return;
     var stepped;
     try {
       if (progress.phase === 'structure') {
@@ -414,6 +455,8 @@ function processDetectionBatch_() {
 
     if (stepped === 'stopped') return;
     if (stepped === 'done') {
+      // 次の巻に進める前に確かめる（進めた後は巻が変わり、保存した記録と見分けられない）
+      if (!isSameRun(getDetectProgress(), progress)) return;
       if (!advanceToNextVolume(progress)) {
         finishBatch_(progress);
         return;
@@ -427,10 +470,13 @@ function processDetectionBatch_() {
       );
       continue;
     }
+    // 書いている間（数秒）に中止されていれば、記録を書き戻さない（書き戻すと中止が取り消される）
+    if (!isSameRun(getDetectProgress(), progress)) return;
     saveDetectProgress_(progress);
     showProgressToast_(spreadsheet, progressMessage_(progress), 'コマ検出 実行中');
   }
 
+  if (!isSameRun(getDetectProgress(), progress)) return;  // 中止の後に予約し直さない
   scheduleResume_(RETRY_BASE_SECONDS);
   showProgressToast_(
     spreadsheet,
@@ -533,6 +579,7 @@ function completeStructurePhase_(progress, checkedChapters) {
   progress.chapterCount = chapters.length;
   progress.tocCount = progress.tocTitles.length;
   progress.phase = 'detect';
+  if (!isSameRun(getDetectProgress(), progress)) return 'stopped';
   saveDetectProgress_(progress);
 
   SpreadsheetApp.getActiveSpreadsheet().toast(
@@ -842,7 +889,7 @@ function cancelAllProcesses() {
   var answer = ui.alert(
     '実行中の処理を中止',
     [detect ? 'コマ検出' : '', annotate ? 'AI分析' : '',
-      novel ? '小説の' + novel.label : (novelResume ? '小説の自動の続き' : '')]
+      novel ? novelRunName_(novel) : (novelResume ? '小説の自動の続き' : '')]
       .filter(Boolean).join(' と ') +
     ' を中止します。\n取り込み済みの結果は残ります。\n\n続けますか？',
     ui.ButtonSet.OK_CANCEL
@@ -855,7 +902,7 @@ function cancelAllProcesses() {
   // 画面を開いている間に自動の続きが始まっていることがあるので、印を読み直す
   if (novel || currentNovelRun_()) requestNovelCancel_();
   ui.alert('中止しました', '取り込み済みの結果はそのまま残っています。' +
-    (novel ? '\n小説の' + novel.label + 'は、送信中の 1 回が終わったところで止まります。' : ''), ui.ButtonSet.OK);
+    (novel ? '\n' + novelRunName_(novel) + 'は、送信中の 1 回が終わったところで止まります。' : ''), ui.ButtonSet.OK);
 }
 
 /** 保存された進捗を返す。 */

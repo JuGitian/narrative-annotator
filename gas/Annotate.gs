@@ -40,15 +40,30 @@ function runAnnotation() {
       '「はい」で続きから再開、「いいえ」で破棄して選び直します。',
       ui.ButtonSet.YES_NO_CANCEL
     );
-    if (resume === ui.Button.CANCEL) return;
+    // 人が始めないと答えたら、待っている自動の再開も止める（進捗は残すので、後で続けられる）
+    if (resume === ui.Button.CANCEL) { removeAnnotateTriggers_(); return; }
     if (resume === ui.Button.YES) {
-      if (!confirmAnnotateCost_(ui, progress, listAnnotateChapters_(progress.work))) return;
-      progress.failureCount = 0;
-      progress.lastError = '';
-      saveAnnotateProgress_(progress);
-      processAnnotationBatch_();
+      if (!confirmAnnotateCost_(ui, progress, listAnnotateChapters_(progress.work))) {
+        removeAnnotateTriggers_();
+        return;
+      }
+      runAnnotationExclusively_(function () {
+        // 画面を開いている間に自動の再開が進んでいれば、その記録から続ける（済んだページを送り直さない）
+        var latest = getAnnotateProgress();
+        if (!latest || !isSameRun(latest, progress)) {
+          ui.alert('分析は、自動の再開で進んでいます',
+            '画面を開いている間に、自動の再開が「' + progress.title + '」を進めて終えたか、中止されました。\n' +
+            '結果は「処理の状況を確認」とコマのシートで見られます。', ui.ButtonSet.OK);
+          return;
+        }
+        latest.failureCount = 0;
+        latest.lastError = '';
+        saveAnnotateProgress_(latest);
+        processAnnotationBatch_();
+      });
       return;
     }
+    removeAnnotateTriggers_();  // 「いいえ」: 前の続きの自動の再開は止める（破棄は新しい分析を始めるとき）
     // 前の続きは、新しい分析を始めるときに破棄する。選び直しを途中で
     // やめたときに、続きから再開できるようにするため
   }
@@ -107,23 +122,44 @@ function runAnnotation() {
     work: work, title: target.title, volume: target.volume, pageIndex: 0
   }, chapters)) return;
 
-  clearAnnotateProgress();
-  saveAnnotateProgress_({
-    title: target.title,
-    volume: target.volume,
-    work: work,
-    fileId: fileId,
-    pageIndex: 0,
-    lastPage: 0,
-    nextScene: 1,
-    context: '',
-    sceneCount: 0,
-    startedAt: Date.now(),
-    failureCount: 0,
-    lastError: ''
+  runAnnotationExclusively_(function () {
+    clearAnnotateProgress();
+    saveAnnotateProgress_({
+      title: target.title,
+      volume: target.volume,
+      work: work,
+      fileId: fileId,
+      pageIndex: 0,
+      lastPage: 0,
+      nextScene: 1,
+      context: '',
+      sceneCount: 0,
+      startedAt: Date.now(),
+      failureCount: 0,
+      lastError: ''
+    });
+    processAnnotationBatch_();
   });
-  processAnnotationBatch_();
 }
+
+/**
+ * 実行中の印を付けてから分析を進める（人のメニューからの実行）。自動の再開と 2 本同時に送らないため。
+ * 印は小説と共通（beginNovelRun_）。付けられなければ、案内して何もしない。
+ * @param {function()} body 印を付けた後にする処理
+ * @private
+ */
+function runAnnotationExclusively_(body) {
+  if (!beginNovelRun_(ANNOTATE_RUN_LABEL)) return;
+  try {
+    removeAnnotateTriggers_();  // 人が進めるので、待っている自動の再開は要らない
+    body();
+  } finally {
+    endNovelRun_();
+  }
+}
+
+/** 漫画の分析の、実行中の印の名前（NovelRun.gs の印と共通）。 */
+var ANNOTATE_RUN_LABEL = '漫画の分析';
 
 /**
  * シーン番号か値が既に入っている話なら、最初から分析してよいか確かめる。
@@ -182,7 +218,16 @@ function annotateFileIdFor_(work, volume) {
 function resumeAnnotation() {
   removeAnnotateTriggers_();
   if (!getAnnotateProgress()) return;
-  processAnnotationBatch_();
+  // 人の実行（小説の処理を含む）が走っている間は、終わってからもう一度
+  if (currentNovelRun_() || !beginNovelRunQuietly_(ANNOTATE_RUN_LABEL)) {
+    scheduleAnnotateResume_(RETRY_BASE_SECONDS);
+    return;
+  }
+  try {
+    processAnnotationBatch_();
+  } finally {
+    endNovelRun_();
+  }
 }
 
 /**
@@ -232,6 +277,8 @@ function annotateRemainingPages_(progress, cost) {
     }
 
     var chunk = pages.slice(0, ANNOTATE_PAGES_PER_CALL);
+    // 中止（記録の消去）や選び直しの後は、次を送らない
+    if (!isSameRun(getAnnotateProgress(), progress)) return;
 
     try {
       if (!pendingChecked) {
@@ -241,6 +288,7 @@ function annotateRemainingPages_(progress, cost) {
         if (pending) {
           characters = storeAnnotateResult_(progress, characters, pending.result);
           advanceAnnotateProgress_(progress, pending);
+          if (!isSameRun(getAnnotateProgress(), progress)) return;  // 書いている間に中止された
           saveAnnotateProgress_(progress);
           clearPendingResult_(progress.work);
           pages = remainingAnnotatePages(pages, progress);
@@ -302,6 +350,8 @@ function annotateRemainingPages_(progress, cost) {
       advanceAnnotateProgress_(progress, received);
       // 自動の再開の直後の1回も、実績に合わせて見積もる
       progress.costRatio = cost.meter.ratio();
+      // 書いている間（数秒）に中止されていれば、記録を書き戻さない（書き戻すと中止が取り消される）
+      if (!isSameRun(getAnnotateProgress(), progress)) return;
       saveAnnotateProgress_(progress);
       showProgressToast_(spreadsheet, annotateProgressMessage_(progress), 'AI分析 実行中');
     } catch (error) {
@@ -327,6 +377,7 @@ function annotateRemainingPages_(progress, cost) {
     }
   }
 
+  if (!isSameRun(getAnnotateProgress(), progress)) return;  // 中止の後に予約し直さない
   scheduleAnnotateResume_(RETRY_BASE_SECONDS);
   showProgressToast_(
     spreadsheet,
@@ -459,6 +510,13 @@ function callAnnotateApi_(payload) {
  * @return {{updated: number}} 更新した行数
  */
 function writeAnnotations(rows, work) {
+  // 読んでから列まるごと書くまでの間に、ほかの書き込み（分析・シーンの保存・小説の保存）が割り込まないよう、
+  // 同じロックの中で読んで書く（NovelEdit.gs の withNovelEditLock_）
+  return withNovelEditLock_(function () { return writeAnnotationsUnlocked_(rows, work); });
+}
+
+/** writeAnnotations の本体（ロックの中で呼ぶ）。 @private */
+function writeAnnotationsUnlocked_(rows, work) {
   var sheet = panelsSheetFor_(work);
   if (!sheet || sheet.getLastRow() < 2) {
     throw new Error('コマのシートに行がありません');
@@ -528,6 +586,13 @@ function writeAnnotations(rows, work) {
  *     題（行順）。別の話から移ったシーンを、同じ番号のシーンと混ぜないために使う
  */
 function renumberScenes(work, previousTitles) {
+  // 読んでから列まるごと書くまでの間に、ほかの書き込み（分析・シーンの保存・小説の保存）が割り込まないよう、
+  // 同じロックの中で読んで書く（NovelEdit.gs の withNovelEditLock_）
+  return withNovelEditLock_(function () { return renumberScenesUnlocked_(work, previousTitles); });
+}
+
+/** renumberScenes の本体（ロックの中で呼ぶ）。 @private */
+function renumberScenesUnlocked_(work, previousTitles) {
   var sheet = panelsSheetFor_(work);
   if (!sheet || sheet.getLastRow() < 2) return;
 

@@ -58,6 +58,11 @@ function beginNovelRun_(label) {
   return started;
 }
 
+/** 実行中の処理の名前（漫画の分析は印を共用するので、「小説の」を付けない）。 @private */
+function novelRunName_(run) {
+  return /^漫画/.test(run.label) ? run.label : '小説の' + run.label;
+}
+
 /** 実行中の印を消す。 @private */
 function endNovelRun_() {
   var props = PropertiesService.getDocumentProperties();
@@ -69,7 +74,7 @@ function endNovelRun_() {
 function stopIfNovelRunning_() {
   var run = currentNovelRun_();
   if (!run) return false;
-  SpreadsheetApp.getUi().alert('小説の' + run.label + 'が実行中です',
+  SpreadsheetApp.getUi().alert(novelRunName_(run) + 'が実行中です',
     '同じ所を 2 度送って費用がかかるのを防ぐため、始めませんでした。\n' +
     '終わるのを待つか、「実行中の処理を中止」を選んでください。\n' +
     '（途中で打ち切られたときは、始めてから 7 分たつと、もう一度選べます）',

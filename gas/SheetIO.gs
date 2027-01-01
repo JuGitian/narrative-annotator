@@ -673,6 +673,13 @@ function saveOrder(work, volume, page, orderByPanelId) {
  * @return {{updated: number}} 更新したコマ数
  */
 function saveScenes(work, volume, page, sceneByPanelId) {
+  // 読んでから列まるごと書くまでの間に、ほかの書き込み（分析・シーンの保存・小説の保存）が割り込まないよう、
+  // 同じロックの中で読んで書く（NovelEdit.gs の withNovelEditLock_）
+  return withNovelEditLock_(function () { return saveScenesUnlocked_(work, volume, page, sceneByPanelId); });
+}
+
+/** saveScenes の本体（ロックの中で呼ぶ）。 @private */
+function saveScenesUnlocked_(work, volume, page, sceneByPanelId) {
   var sheet = existingWorkSheet_('panels', work);
   if (!sheet || sheet.getLastRow() < 2) throw new Error('panels シートに行がありません');
 

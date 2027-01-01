@@ -505,7 +505,10 @@
       })
       .saveNovelEdits(state.work, {
         volume: state.volume, title: state.title, revision: state.revision,
-        ops: state.ops, changes: changes, chapterOps: chapterOps(), dismissStale: state.dismissStale
+        ops: state.ops, changes: changes, chapterOps: chapterOps(), dismissStale: state.dismissStale,
+        // 画面で「要再分析」と見ていた段落だけを外す（開いた後に別の人が付けた印は残す）
+        dismissStaleIds: state.original.filter(function (row) { return /要再分析/.test(row.mark || ''); })
+          .map(function (row) { return row.paragraph_id; })
       });
   };
 

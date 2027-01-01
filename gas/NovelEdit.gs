@@ -18,7 +18,8 @@ var NOVEL_EDIT_LOCK_MS = 10 * 1000;
  *
  * @param {string} workName 画面を開いたときの作品名（違えば保存しない）
  * @param {{volume: string, title: string, revision: number, ops: Array<Object>,
- *     changes: Array<Object>, chapterOps: Array<Object>, dismissStale: boolean}} request 巻と章、画面を開いたときの
+ *     changes: Array<Object>, chapterOps: Array<Object>, dismissStale: boolean,
+ *     dismissStaleIds: (Array<string>|undefined)}} request 巻と章、画面を開いたときの
  *     本文の版、本文の操作（applyNovelEditOps）、シーンの差分（saveNovelViewerChanges）、
  *     章の操作（applyNovelChapterOps）、その章の「要再分析」を外すか
  * @return {{updated: number, revision: number}} シーンの差分を書いた段落の数と、本文の版
@@ -48,7 +49,9 @@ function saveNovelEdits(workName, request) {
     }
     var updated = (request.changes || []).length > 0
       ? saveNovelViewerChanges(work.name, request.changes).updated : 0;
-    if (request.dismissStale) dismissNovelStale_(work.name, request.volume, request.title);
+    if (request.dismissStale) {
+      dismissNovelStale_(work.name, request.volume, request.title, request.dismissStaleIds, ops);
+    }
     if (chapterOps.length > 0) {
       revision = rewriteNovelVolume_(work.name, request.volume, revision, applyChapterOps, true);
     }
@@ -213,11 +216,24 @@ function writeNovelTitles_(sheet, before, after) {
   }
 }
 
-/** 「分析はこのままでよい」: その章の「要再分析」を外す。 @private */
-function dismissNovelStale_(workName, volume, title) {
+/**
+ * 「分析はこのままでよい」: その章の「要再分析」を外す。
+ * 画面が見ていた段落の ID（ids）があれば、それと、この保存で直した段落だけを外す。
+ * 画面を開いた後に別の人が直して付いた印まで外さないため。ids が無い（前の版の画面）なら、章の全部を外す。
+ * @private
+ */
+function dismissNovelStale_(workName, volume, title, ids, ops) {
   var C = PARAGRAPHS_COL;
+  var allowed = null;
+  if (Array.isArray(ids)) {
+    allowed = {};
+    ids.concat((ops || []).map(function (op) { return op.id; })).forEach(function (id) {
+      allowed[String(id)] = true;
+    });
+  }
   clearNovelStaleRows_(paragraphsSheetFor_(workName), function (row) {
-    return String(row[C.VOLUME - 1]) === String(volume) && String(row[C.TITLE - 1]) === String(title);
+    if (String(row[C.VOLUME - 1]) !== String(volume) || String(row[C.TITLE - 1]) !== String(title)) return false;
+    return !allowed || allowed[String(row[C.PARAGRAPH_ID - 1])] === true;
   });
 }
 

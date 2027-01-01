@@ -6129,6 +6129,220 @@ test('費用の記録: 一部の呼び出しで使用量が取れなければ、
   assert.ok(Math.abs(record.total - 0.30) < 1e-6, JSON.stringify(record));
 });
 
+test('本文の直し: 「分析はこのままでよい」は、画面で見ていた段落の印だけを外す（開いた後に別の人が付けた印は残す）', () => {
+  const context = viewerContext();
+  saveEdits(context, { ops: [{ op: 'text', id: 'ta', text: '直した。' }] });
+  // 画面を開いた後に、別の人が同じ章の tc を直した
+  saveEdits(context, { ops: [{ op: 'text', id: 'tc', text: '別の人の直し。' }] });
+  saveEdits(context, { title: '試しの話', dismissStale: true, dismissStaleIds: ['ta'] });
+  const marks = editMarks(context);
+  assert.ok(!/要再分析/.test(marks.ta), '画面で見ていた ta は外す: ' + marks.ta);
+  assert.ok(/要再分析/.test(marks.tc), '開いた後に付いた tc は残す: ' + marks.tc);
+});
+
+test('本文の直し: 画面は「分析はこのままでよい」のとき、見ていた段落の ID を送る', () => {
+  const html = require('fs').readFileSync(require('path').join(__dirname, '..', 'novelviewer.html'), 'utf8');
+  assert.ok(/dismissStaleIds/.test(html), '保存の要求に dismissStaleIds がある');
+});
+
+// ---- 4 回目のレビューの指摘: 漫画の分析の自動の再開（1/1） ----
+
+/** 第1話（9 ページ、1 ページずつ送る）を、1 回 100 秒の時計で始め、時間切れの予約を残して止める。 */
+function mangaTimedOutWalk() {
+  const walk = mangaCostWalk(null, 1);
+  useFakeClock(walk.context, 100);
+  walk.context.__promptAnswers.push('第1話');
+  walk.context.__alertAnswers.push('OK');
+  walk.run('runAnnotation()');
+  walk.context.__alertAnswers.length = 0;
+  assert.ok(walk.sent().length >= 1 && walk.sent().length < 9, '前提: 時間切れで途中まで送って止まった');
+  walk.firstRun = walk.sent().length;
+  assert.strictEqual(walk.triggers.length, 1, '前提: 自動の再開を予約した');
+  return walk;
+}
+
+const annotatedPageSets = (walk) => walk.sent().map((call) => call.body.pages.map((p) => p.page).join(','));
+
+test('漫画の自動の再開の直し 1: 続きの確認の画面を開いている間に自動の再開が進んでも、済んだページを送り直さない', () => {
+  const walk = mangaTimedOutWalk();
+  walk.context.__alertAnswers.push(() => { walk.drain(); return 'YES'; }, 'OK', 'OK');
+
+  walk.run('runAnnotation()');
+  walk.drain();
+
+  const pages = annotatedPageSets(walk);
+  assert.strictEqual(new Set(pages).size, pages.length, '同じページを 2 回送った: ' + pages.join(' / '));
+  assert.strictEqual(pages.length, 9);
+});
+
+test('漫画の自動の再開の直し 2: 人の実行の間に予約の時刻が来ても、同じページを 2 本で送らない', () => {
+  const walk = mangaTimedOutWalk();
+  let resumed = false;
+  walk.before = (endpoint) => {
+    if (endpoint === '/annotate' && !resumed) { resumed = true; walk.run('resumeAnnotation()'); }
+    return null;
+  };
+  walk.context.__alertAnswers.push('YES', 'OK');
+
+  walk.run('runAnnotation()');
+  walk.before = null;
+  walk.drain();
+
+  const pages = annotatedPageSets(walk);
+  assert.strictEqual(new Set(pages).size, pages.length, '同じページを 2 回送った: ' + pages.join(' / '));
+});
+
+test('漫画の自動の再開の直し 3: 結果を書いている間に中止されたら、記録を書き戻さず、次を送らない', () => {
+  const walk = mangaCostWalk(null, 1);
+  walk.run(`var __write = writeAnnotations;
+    writeAnnotations = function (panels, work) {
+      clearAnnotateProgress(); removeAnnotateTriggers_();  // 書いている間に「実行中の処理を中止」
+      writeAnnotations = __write;
+      return __write(panels, work);
+    };`);
+  walk.analyze('第1話', ['OK']);
+
+  assert.strictEqual(walk.sent().length, 1, '中止の後に送った');
+  assert.strictEqual(walk.run('getAnnotateProgress()'), null, '中止した記録が生き返った');
+  assert.strictEqual(walk.triggers.length, 0);
+});
+
+test('漫画の自動の再開の直し 4: 続きの確認・費用の確認で始めないと答えたら、自動の再開の予約を消す', () => {
+  [['CANCEL'], ['YES', 'CANCEL']].forEach((answers) => {
+    const walk = mangaTimedOutWalk();
+    walk.context.__alertAnswers.push(...answers);
+    walk.run('runAnnotation()');
+    assert.strictEqual(walk.triggers.length, 0, answers.join('→') + ' の後に予約が残った');
+    assert.strictEqual(walk.run('getAnnotateProgress()').pageIndex, walk.firstRun, '進捗は残す');
+  });
+});
+
+// ---- 4 回目のレビューの指摘: コマ検出の自動の再開（1/1） ----
+
+/** 1 巻の検出を、1 回 60 秒の時計で始めて時間切れまで進め、予約を残して止める。 */
+function detectTimedOutWalk() {
+  const walk = walkContext();
+  useFakeClock(walk.context, 60);
+  walk.run('STRUCTURE_PAGES_PER_REQUEST = 1;');
+  walk.run(`startDetectionFromForm(${JSON.stringify({ work: WALK, volumes: '1巻,' + PDF_1, scanStructure: true })})`);
+  walk.run(walk.triggers.shift().getHandlerFunction() + '()');
+  assert.strictEqual(walk.triggers.length, 1, '前提: 時間切れで自動の再開を予約した');
+  assert.ok(walk.run('getDetectProgress()'), '前提: 途中の記録がある');
+  walk.context.__alerts.length = 0;
+  return walk;
+}
+
+const detectRequests = (walk) => walk.calls.filter((c) => c.endpoint === '/detect' || c.endpoint === '/extract-structure')
+  .map((c) => c.endpoint + ':' + JSON.stringify(c.body.page_range));
+
+test('コマ検出の自動の再開の直し 1: 続きの確認の画面を開いている間に自動の再開が進んでも、同じページを送り直さない', () => {
+  const walk = detectTimedOutWalk();
+  walk.context.__alertAnswers.push(() => { walk.drain(); return 'YES'; });
+
+  walk.run('runDetectionBatch()');
+  walk.drain();
+
+  const sent = detectRequests(walk);
+  assert.strictEqual(new Set(sent).size, sent.length, '同じページを 2 回送った: ' + sent.join(' / '));
+});
+
+test('コマ検出の自動の再開の直し 2: 人の実行の間に予約の時刻が来ても、同じページを 2 本で送らない', () => {
+  const walk = detectTimedOutWalk();
+  let resumed = false;
+  walk.before = (endpoint) => {
+    if ((endpoint === '/detect' || endpoint === '/extract-structure') && !resumed) {
+      resumed = true;
+      walk.run('resumeDetection()');
+    }
+    return null;
+  };
+  walk.context.__alertAnswers.push('YES');
+
+  walk.run('runDetectionBatch()');
+  walk.before = null;
+  walk.drain();
+
+  const sent = detectRequests(walk);
+  assert.strictEqual(new Set(sent).size, sent.length, '同じページを 2 回送った: ' + sent.join(' / '));
+});
+
+test('コマ検出の自動の再開の直し 3: 続きの確認でキャンセルと答えたら、自動の再開の予約を消す', () => {
+  const walk = detectTimedOutWalk();
+  walk.context.__alertAnswers.push('CANCEL');
+  walk.run('runDetectionBatch()');
+  assert.strictEqual(walk.triggers.length, 0);
+  assert.ok(walk.run('getDetectProgress()'), '進捗は残す');
+});
+
+// ---- 4 回目のレビューの指摘: 「データを整える」と分析がぶつかる（1/1） ----
+
+test('整える: 確認の画面を開いている間に分析が書いた値を、古い値で戻さない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'),
+    makePanelRow(context, 5, 2, 'p005-a'),
+    makePanelRow(context, 4, 3, 'p004-dup')
+  ]);
+  context.__alertAnswers.push(() => {
+    // 画面の間に、自動の再開の分析が p005-a に主語とシーンを書いた
+    const row = context.__sheet('panels').rows.find((r) => r[col.PANEL_ID - 1] === 'p005-a');
+    row[col.SUBJECT - 1] = '太郎';
+    row[col.SCENE - 1] = 3;
+    return 'OK';
+  });
+
+  vm.runInContext('tidyData()', context);
+
+  const row = context.__sheet('panels').rows.find((r) => r[col.PANEL_ID - 1] === 'p005-a');
+  assert.strictEqual(row[col.SUBJECT - 1], '太郎');
+  assert.strictEqual(row[col.SCENE - 1], 3);
+  assert.deepStrictEqual(context.__sheet('panels').rows.map((r) => r[col.PANEL_ID - 1]), ['p004-a', 'p005-a']);
+});
+
+test('整える: コマ検出・分析の途中（自動の再開の待ちを含む）は、整えずに案内する', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'),
+    makePanelRow(context, 4, 3, 'p004-dup')
+  ]);
+  vm.runInContext(`saveAnnotateProgress_({ work: '${WORK}', title: '第1話', volume: '', pageIndex: 1, startedAt: 1 })`, context);
+
+  vm.runInContext('tidyData()', context);
+
+  assert.strictEqual(context.__sheet('panels').rows.length, 2, '整えていない');
+  assert.match(lastAlert(context), /途中/);
+});
+
+test('漫画の書き込み: 分析の結果・シーンの割り当ての保存・番号の振り直しは、同じロックの中で読んで書く', () => {
+  const walk = walkContext();
+  walk.detect('1巻,' + PDF_1);
+  let held = 0;
+  let writesWithoutLock = 0;
+  walk.context.LockService = { getDocumentLock: () => ({
+    tryLock: () => { held += 1; return true; },
+    releaseLock: () => { held -= 1; }
+  }) };
+  const sheet = walk.context.__sheets['panels_' + WALK];
+  const original = sheet.getRange.bind(sheet);
+  sheet.getRange = (...args) => {
+    const range = original(...args);
+    const setValues = range.setValues && range.setValues.bind(range);
+    if (setValues) range.setValues = (values) => { if (held === 0) writesWithoutLock += 1; return setValues(values); };
+    return range;
+  };
+
+  walk.analyze('第1話', ['OK']);
+  const id = walk.rows('1巻', '第1話')[0][walk.col.PANEL_ID - 1];
+  const page = walk.rows('1巻', '第1話')[0][walk.col.PAGE - 1];
+  walk.run(`saveScenes('${WALK}', '1巻', ${page}, ${JSON.stringify({ [id]: 7 })})`);
+  walk.run(`renumberScenes('${WALK}')`);
+
+  assert.ok(walk.sent().length > 0, '前提: 分析した');
+  assert.strictEqual(writesWithoutLock, 0, 'コマのシートに、ロックなしで書いた回数');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

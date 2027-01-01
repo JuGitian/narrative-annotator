@@ -28,6 +28,13 @@ function tidyData() {
       '漫画を整えるときは「分析対象」→「切り替える」で選んでください。');
     return;
   }
+  // 途中の処理は、行の位置で書く（コマ検出は末尾に足す）。整えると、その値が戻ったり行が消えたりする
+  if (getDetectProgress() || getAnnotateProgress() || currentNovelRun_()) {
+    ui.alert('処理の途中なので、整えません',
+      'コマ検出か AI分析が途中です（自動の再開の待ちを含む）。終わってから選ぶか、' +
+      '「実行中の処理を中止」で止めてから選んでください。', ui.ButtonSet.OK);
+    return;
+  }
   var plan = surveyTidy_();
   if (!plan) {
     ui.alert('シートがありません。先に「初期セットアップ」を実行してください');
@@ -52,7 +59,15 @@ function tidyData() {
   );
   if (answer !== ui.Button.OK) return;
 
-  var done = applyTidy_(plan);
+  // 画面を開いている間に書かれた値を戻さないよう、読み直した行で整える
+  var fresh = surveyTidy_();
+  if (!fresh || describeTidyPlan(fresh).join('\n') !== lines.join('\n')) {
+    ui.alert('シートが変わりました',
+      '画面を開いている間に、コマのシートが変わりました。もう一度「データを整える」を選んでください。',
+      ui.ButtonSet.OK);
+    return;
+  }
+  var done = applyTidy_(fresh);
   clearViewerCache();
   SpreadsheetApp.getActiveSpreadsheet().toast(
     'panels ' + done.panels + '行に整理 / pages ' + done.pagesRemoved + '行を削除' +
