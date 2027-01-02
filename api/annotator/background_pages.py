@@ -47,6 +47,8 @@ PAGES_SYSTEM_PROMPT = """\
   - chain_name は、その人物の過去の出来事の短い名前。同じ人物の同じ過去には、どのシーンでも同じ subject と chain_name を使います（名前が分かる人物は名前で）
   - 4 要素の大・小カテゴリは「大 > 小」の組で、選択肢のとおり一字一句そのまま選びます。
     小のある大を選ぶときは、必ずその下の小を 1 つ以上、組にして選びます。当てはまる語が無い要素は空の配列にします
+  - depicted_in_story は、その過去の出来事そのものが本編の場面として描かれていれば true（この話の前のページや、
+    前の話で描かれた出来事を思い出す場合）、本編より前の出来事なら false
   - evidence は根拠のページ番号とコマ番号（1〜3 個）
   - reason は判断の理由を 80 字以内で。confidence は確信度 0〜1（迷ったら低く。後で人が確かめます）
 - 当たらないなら has_background を false にし、links は空にします
@@ -70,11 +72,12 @@ def build_pages_schema(vocab: dict) -> dict:
             "subject": {"type": "string"},
             "chain_name": {"type": "string"},
             **elements,
+            "depicted_in_story": {"type": "boolean"},
             "evidence": {"type": "array", "items": evidence},
             "reason": {"type": "string"},
             "confidence": {"type": "number"},
         },
-        "required": ["subject", "chain_name", *BACKGROUND_ELEMENT_KEYS, "evidence", "reason", "confidence"],
+        "required": ["subject", "chain_name", *BACKGROUND_ELEMENT_KEYS, "depicted_in_story", "evidence", "reason", "confidence"],
     }
     scene = {
         "type": "object",
@@ -114,7 +117,8 @@ def build_pages_prompt(work: str, vocab: dict, examples: Sequence[dict], pages: 
     if previous:
         lines += ["", "【これまでの話】（画像は見せません。要約と、すでに見つかった背景史の連鎖です）"]
         lines += [f"{p['episode']}: " + "／".join(p["summaries"]) for p in previous]
-        chains = list(dict.fromkeys(f"{c['subject']}: {c['chain_name']}" for p in previous for c in p["chains"]))
+        chains = list(dict.fromkeys(f"{c['subject']}: {c['chain_name']}" + ("（本編で描かれた出来事）" if c.get("in_story") else "")
+                                    for p in previous for c in p["chains"]))
         if chains:
             lines += ["これまでの連鎖（同じ過去の出来事なら、同じ連鎖名を使ってください）:"] + chains
     if scenes:
@@ -187,14 +191,19 @@ def carry_over(episode: str, scenes: Sequence[dict]) -> dict:
         scenes: parse_pages_response の戻り値。
 
     Returns:
-        {episode, summaries: 空でない要約の並び, chains: 重なりを除いた {subject, chain_name} の並び}
+        {episode, summaries: 空でない要約の並び, chains: 重なりを除いた {subject, chain_name, in_story} の並び}
+        in_story は、その連鎖のどこかで、本編で描かれた出来事とされたか。
     """
     chains: list[dict] = []
     for scene in scenes:
         for link in scene["links"]:
-            chain = {"subject": link["subject"], "chain_name": link["chain_name"]}
-            if chain not in chains:
-                chains.append(chain)
+            found = next((c for c in chains
+                          if (c["subject"], c["chain_name"]) == (link["subject"], link["chain_name"])), None)
+            if found is None:
+                chains.append({"subject": link["subject"], "chain_name": link["chain_name"],
+                               "in_story": bool(link.get("depicted_in_story"))})
+            elif link.get("depicted_in_story"):
+                found["in_story"] = True
     return {"episode": episode, "summaries": [s["summary"] for s in scenes if s["summary"]], "chains": chains}
 
 
@@ -243,6 +252,7 @@ def parse_pages_response(data: dict, vocab: dict, pages: Sequence[dict],
                 for e in raw_link.get("evidence", [])
                 if int(e["page"]) in panels and 1 <= int(e["panel"]) <= panels[int(e["page"])]
             ]
+            link["depicted_in_story"] = raw_link.get("depicted_in_story") is True
             link["reason"] = str(raw_link.get("reason", "")).strip()
             link["confidence"] = min(1.0, max(0.0, float(raw_link.get("confidence", 0))))
             link["review"] = review
@@ -264,6 +274,8 @@ REVIEW_HEADERS = [
     "シーン", "開始ページ", "終了ページ", "要約", "背景史", "主体", "連鎖名",
     "物語内容大", "物語内容小", "描写手法大", "描写手法小", "機能大", "機能小", "受容過程大", "受容過程小",
     "根拠", "確信度", "理由", "語彙外", "小カテゴリ未決", "人の判定", "人の備考", "確認済", "作品",
+    # 承認者の返事（含める・含めない）で数え方を切り替えるための印。人の列の位置を変えないよう末尾に置く
+    "作中の出来事",
 ]
 _ELEMENT_COLUMNS = {"content": "物語内容", "method": "描写手法", "function": "機能", "acceptance": "受容過程"}
 
@@ -422,6 +434,7 @@ def review_rows(work: str, scenes: Sequence[dict], panel_ids: dict[tuple[int, in
                                                          if (e["page"], e["panel"]) in panel_ids else "")
                           for e in link["evidence"]),
                       "確信度": link["confidence"], "理由": link["reason"],
+                      "作中の出来事": "作中" if link.get("depicted_in_story") else "",
                       "語彙外": ", ".join(_mark_text(m) for m in link["review"] if m["kind"] not in _UNDECIDED_KINDS),
                       "小カテゴリ未決": ", ".join(f"{_ELEMENT_COLUMNS[m['element']]}: {m['word']}"
                                            for m in link["review"] if m["kind"] in _UNDECIDED_KINDS)}

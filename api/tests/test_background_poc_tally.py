@@ -1,5 +1,5 @@
 """PoC の人の判定を数える処理の試験（語は架空）。"""
-from api.eval.background_poc_tally import tally_review
+from api.eval.background_poc_tally import rows_for_export, tally_review
 
 HEAD = ["シーン", "背景史", "主体", "人の判定", "人の備考", "作品"]
 
@@ -42,3 +42,34 @@ def test_tally_counts_rows_whose_subject_was_wrong_separately() -> None:
     assert result["has"]["correct"] == 1, "有無の判定はそのまま"
     assert result["has_wrong_subject"] == [23]
     assert tally_review(values, blank_none_is_correct=True)["has_wrong_subject"] == []
+
+
+# ---- 作中で描かれた出来事の想起（承認者の返事で、含めるか含めないかを切り替える） ----
+
+IN_STORY_HEAD = HEAD + ["作中の出来事"]
+IN_STORY_ROWS = [IN_STORY_HEAD,
+                 _row(1, "有り", "正しい") + [""], _row(2, "有り", "正しい") + ["作中"],
+                 _row(3, "有り") + ["作中"], _row(4, "無し") + [""]]
+
+
+def test_in_story_rows_are_counted_as_usual_when_included_and_listed() -> None:
+    t = tally_review(IN_STORY_ROWS, blank_none_is_correct=False, include_in_story=True)
+    assert t["has"]["rows"] == 3 and t["has"]["correct"] == 2
+    assert t["in_story_scenes"] == [2, 3], "含めるときも、どの行が作中の出来事かは分かる"
+    assert t["excluded_in_story"] == []
+
+
+def test_in_story_rows_are_left_out_of_the_counts_when_excluded() -> None:
+    t = tally_review(IN_STORY_ROWS, blank_none_is_correct=False, include_in_story=False)
+    assert t["has"] == {"rows": 1, "correct": 1, "wrong": 0, "missed": 0, "unjudged": 0}
+    assert t["excluded_in_story"] == [2, 3]
+
+
+def test_tables_without_the_in_story_column_are_read_as_before() -> None:
+    assert tally_review(ROWS, blank_none_is_correct=False, include_in_story=False)["has"]["rows"] == 3
+
+
+def test_rows_for_export_drops_in_story_rows_only_when_excluded() -> None:
+    assert rows_for_export(IN_STORY_ROWS, include_in_story=True) == IN_STORY_ROWS
+    kept = rows_for_export(IN_STORY_ROWS, include_in_story=False)
+    assert [r[0] for r in kept[1:]] == [1, 4] and kept[0] == IN_STORY_HEAD, "見出しは残し、作中の行だけを外す"

@@ -163,7 +163,7 @@ PREV_SCENES = [
 def test_carry_over_keeps_summaries_and_unique_chains_of_the_previous_episode() -> None:
     carried = carry_over("第 1 話", PREV_SCENES)
     assert carried == {"episode": "第 1 話", "summaries": ["甲が旅に出る。", "甲が昔を思い出す。"],
-                       "chains": [{"subject": "甲", "chain_name": "故郷の火事"}]}
+                       "chains": [{"subject": "甲", "chain_name": "故郷の火事", "in_story": False}]}
 
 
 def test_prompt_lists_previous_episodes_and_asks_to_reuse_chain_names() -> None:
@@ -303,3 +303,34 @@ def test_merge_content_retry_fills_content_or_marks_it_undecided() -> None:
     assert rows[0]["小カテゴリ未決"] == ""
     assert rows[1]["物語内容大"] == "" and rows[1]["小カテゴリ未決"] == "物語内容: 未決", "決まらなければ未決と出す"
     assert rows[1]["語彙外"] == ""
+
+
+# ---- 作中で描かれた出来事の印 ----
+
+def test_schema_and_prompt_ask_whether_the_event_was_depicted_in_the_story() -> None:
+    link = build_pages_schema(VOCAB)["properties"]["scenes"]["items"]["properties"]["links"]["items"]
+    assert link["properties"]["depicted_in_story"] == {"type": "boolean"}
+    assert "depicted_in_story" in link["required"]
+    from api.annotator.background_pages import PAGES_SYSTEM_PROMPT
+    assert "depicted_in_story" in PAGES_SYSTEM_PROMPT
+
+
+def test_in_story_mark_is_parsed_shown_in_the_last_column_and_carried_over() -> None:
+    data = _scene_with(["回想 > 夢"])
+    data["scenes"][0]["links"][0]["depicted_in_story"] = True
+    scenes = parse_pages_response(data, VOCAB, PAGES)
+    assert scenes[0]["links"][0]["depicted_in_story"] is True
+    assert REVIEW_HEADERS[-1] == "作中の出来事", "人の判定などの列の位置を変えないよう、末尾に足す"
+    row = dict(zip(REVIEW_HEADERS, review_rows("作品A", scenes, {})[0]))
+    assert row["作中の出来事"] == "作中"
+    carry = carry_over("第 1 話", scenes)
+    assert carry["chains"] == [{"subject": "甲", "chain_name": "甲の過去", "in_story": True}]
+    prompt = build_pages_prompt("作品A", VOCAB, [], PAGES, previous=[carry])
+    assert "甲: 甲の過去（本編で描かれた出来事）" in prompt
+
+
+def test_missing_in_story_answer_is_read_as_false() -> None:
+    scenes = parse_pages_response(_scene_with(["回想 > 夢"]), VOCAB, PAGES)
+    assert scenes[0]["links"][0]["depicted_in_story"] is False
+    assert dict(zip(REVIEW_HEADERS, review_rows("作品A", scenes, {})[0]))["作中の出来事"] == ""
+    assert carry_over("第 1 話", scenes)["chains"] == [{"subject": "甲", "chain_name": "甲の過去", "in_story": False}]
