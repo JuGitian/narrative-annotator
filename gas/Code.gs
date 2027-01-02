@@ -38,8 +38,11 @@ function onOpen() {
     .addItem('検査する（語彙外・通し番号・主体）', 'checkBackground')
     .addItem('AI で下書きする（費用の見込みを確かめてから）', 'draftBackgroundWithAi')
     .addItem('AI の精度を測る（開発と確認の枠を使う）', 'measureBackgroundAiAccuracy')
-    .addItem('AI の下書きを確かめる（控えのシート）', 'openBgReview')
     .addItem('BHG へ書き出す（作業対象の作品）', 'exportBackgroundToBhg');
+  // AI の下書きを確かめる画面は、書いてよい控えのスプレッドシートでだけ出す（頒布用・元のシートでは使わない）
+  if (isReviewCopyName(SpreadsheetApp.getActiveSpreadsheet().getName())) {
+    background.addItem('AI の下書きを確かめる（控えのシート）', 'openBgReview');
+  }
 
   var admin = ui.createMenu('管理')
     .addItem('初期セットアップ', 'setupSheets')

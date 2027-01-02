@@ -818,6 +818,12 @@ test('確認の画面: メニューの「背景史」にあり、開くと画面
   assert.ok(context.__dialogs.some((d) => /AI の下書きを確かめる/.test(d.title)));
 });
 
+test('確認の画面: 控えでないスプレッドシート（頒布用など）では、メニューに出さない', () => {
+  const { context } = bgReviewContext('NarrativeAnnotator');
+  topMenuItems(context);
+  assert.ok(!context.__allMenus.find((m) => m.title === '背景史').items.some((i) => i.handler === 'openBgReview'));
+});
+
 test('確認の画面: 画面に埋め込む関数は、それだけで動く', () => {
   const { context } = bgReviewContext('【控え】分析');
   const screen = vm.createContext({});
