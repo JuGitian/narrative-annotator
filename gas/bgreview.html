@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; font-size: 13px; margin: 0; display: flex; flex-direction: column; height: 100vh; }
+  #bar { padding: 6px 8px; border-bottom: 1px solid #ccc; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #status { color: #555; white-space: pre-wrap; }
+  #body { flex: 1; display: flex; min-height: 0; }
+  #list { width: 280px; border-right: 1px solid #ccc; overflow-y: auto; }
+  .item { padding: 4px 8px; cursor: pointer; border-bottom: 1px solid #eee; }
+  .item.active { background: #e3f0ff; }
+  .item .state { float: right; color: #1565c0; }
+  .item .state.none { color: #999; }
+  .item.locked { color: #999; }
+  #main { flex: 1; display: flex; min-width: 0; }
+  #pages { flex: 3; overflow-y: auto; padding: 8px; background: #fafafa; }
+  .page { position: relative; margin: 0 auto 10px; max-width: 100%; }
+  .page img { width: 100%; display: block; }
+  .page .label { position: absolute; left: 4px; top: 4px; background: rgba(255,255,255,.8); padding: 0 4px; }
+  .box { position: absolute; border: 3px solid #e53935; box-sizing: border-box; pointer-events: none; }
+  #answer { flex: 2; overflow-y: auto; padding: 8px 12px; border-left: 1px solid #ddd; }
+  #answer dt { color: #777; margin-top: 6px; }
+  #answer dd { margin: 0 0 0 8px; white-space: pre-wrap; }
+  #buttons button { margin: 4px 4px 0 0; padding: 6px 10px; }
+  #fix { display: none; margin-top: 8px; border: 1px solid #ddd; padding: 6px; }
+  #fix label { display: block; margin: 3px 0; }
+  #fix input { width: 100%; box-sizing: border-box; }
+  #lockNote { color: #c62828; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <label>タブ <select id="tab"></select></label>
+  <label>表示 <select id="filter">
+    <option value="has">有りだけ</option>
+    <option value="all">無しも含める</option>
+    <option value="in_story">作中の出来事だけ</option>
+  </select></label>
+  <button id="save" disabled>保存</button>
+  <span id="status">読み込んでいます…</span>
+</div>
+<div id="body">
+  <div id="list"></div>
+  <div id="main">
+    <div id="pages"></div>
+    <div id="answer">
+      <div id="lockNote"></div>
+      <div id="buttons">
+        <button data-button="正しい">1 正しい</button>
+        <button data-button="違う">2 違う</button>
+        <button data-button="直す">3 直す</button>
+        <button data-button="取り消し">0 取り消し</button>
+      </div>
+      <div id="fix"></div>
+      <dl id="fields"></dl>
+    </div>
+  </div>
+</div>
+<script><?!= bgReviewClientSource_() ?></script>
+<?!= include('bgreviewui'); ?>
+<script>
+// 編集中は google.script.run で書かない。画像とタブは読むだけで、書くのは「保存」の 1 度だけ
+var SHOWN_FIELDS = ['話', 'シーン', '開始ページ', '終了ページ', '要約', '背景史', '主体', '連鎖名',
+  '物語内容大', '物語内容小', '描写手法大', '描写手法小', '機能大', '機能小', '受容過程大', '受容過程小',
+  '理由', '確信度', '根拠', '作中の出来事', '人の判定', '人の備考'];
+var data = null;
+var drafts = {};
+var visible = [];
+var position = 0;
+var saving = false;
+var imageCache = {};
+
+function status(text) { document.getElementById('status').textContent = text; }
+function current() { return data && visible.length ? data.rows[visible[position]] : null; }
+function editable(row) { return data.writable && row.owned && !saving; }
+
+function refreshSave() {
+  document.getElementById('save').disabled = saving || !data || !data.writable || Object.keys(drafts).length === 0;
+}
+
+function renderList() {
+  var list = document.getElementById('list');
+  list.textContent = '';
+  visible.forEach(function (index, i) {
+    var row = data.rows[index];
+    var item = document.createElement('div');
+    item.className = 'item' + (i === position ? ' active' : '') + (row.owned ? '' : ' locked');
+    var state = document.createElement('span');
+    var label = bgReviewStateLabel(row, drafts[row.key]);
+    state.className = 'state' + (label === '未判定' ? ' none' : '');
+    state.textContent = label + (drafts[row.key] ? ' *' : '');
+    item.appendChild(state);
+    item.appendChild(document.createTextNode(
+      String(row.fields['話'] || '') + ' S' + row.fields['シーン'] + ' ' + (row.fields['主体'] || '（無し）') +
+      (row.fields['確信度'] !== '' && row.fields['確信度'] !== undefined ? ' ' + row.fields['確信度'] : '')));
+    item.onclick = function () { position = i; render(); };
+    list.appendChild(item);
+  });
+}
+
+function renderPages(row) {
+  var pages = document.getElementById('pages');
+  pages.textContent = '';
+  for (var page = row.startPage; page <= row.endPage; page++) {
+    var holder = document.createElement('div');
+    holder.className = 'page';
+    var label = document.createElement('span');
+    label.className = 'label';
+    label.textContent = page + ' ページ';
+    var img = document.createElement('img');
+    img.alt = page + ' ページ';
+    holder.appendChild(img);
+    holder.appendChild(label);
+    row.evidence.filter(function (e) { return e.page === page; }).forEach(function (e) {
+      var style = bgReviewBoxStyle(e.bbox);
+      if (!style) return;
+      var box = document.createElement('div');
+      box.className = 'box';
+      Object.keys(style).forEach(function (k) { box.style[k] = style[k]; });
+      holder.appendChild(box);
+    });
+    pages.appendChild(holder);
+    loadImage(row, page, img);
+  }
+}
+
+function loadImage(row, page, img) {
+  var cacheKey = row.work + '\u0000' + row.volume + '\u0000' + page;
+  if (imageCache[cacheKey]) { img.src = imageCache[cacheKey]; return; }
+  google.script.run
+    .withSuccessHandler(function (uri) {
+      if (!uri) { img.alt = page + ' ページの画像がありません'; return; }
+      imageCache[cacheKey] = uri;
+      img.src = uri;
+    })
+    .withFailureHandler(function () { img.alt = page + ' ページの画像を読めませんでした'; })
+    .getPageImage(row.work, row.volume, page);
+}
+
+function renderAnswer(row) {
+  var list = document.getElementById('fields');
+  list.textContent = '';
+  var draft = drafts[row.key];
+  SHOWN_FIELDS.forEach(function (name) {
+    if (!(name in row.fields)) return;
+    var value = row.fields[name];
+    if (draft && name === '人の判定') value = draft.judge + '（保存前）';
+    if (draft && name === '人の備考') value = draft.note + '（保存前）';
+    var dt = document.createElement('dt');
+    dt.textContent = name;
+    var dd = document.createElement('dd');
+    dd.textContent = value === undefined || value === null ? '' : String(value);
+    list.appendChild(dt);
+    list.appendChild(dd);
+  });
+  var lock = document.getElementById('lockNote');
+  lock.textContent = !data.writable
+    ? 'このスプレッドシートは控えではないので、見るだけです（書くのは、名前が「【控え」で始まるものだけ）。'
+    : row.owned ? '' : 'シートに直接書いた値か、備考に承認者の文があるので、この画面では変えません。';
+  Array.prototype.forEach.call(document.querySelectorAll('#buttons button'), function (button) {
+    button.disabled = !editable(row);
+  });
+  document.getElementById('fix').style.display = 'none';
+}
+
+function render() {
+  if (!data) return;
+  visible = bgReviewVisible(data.rows, data.order, document.getElementById('filter').value);
+  if (position >= visible.length) position = Math.max(0, visible.length - 1);
+  renderList();
+  var row = current();
+  if (!row) {
+    document.getElementById('pages').textContent = '表示する行がありません。';
+    document.getElementById('fields').textContent = '';
+    return;
+  }
+  renderPages(row);
+  renderAnswer(row);
+  refreshSave();
+}
+
+function press(button) {
+  var row = current();
+  if (!row || !editable(row)) return;
+  if (button === '直す') { openFix(row); return; }
+  drafts = bgReviewApplyButton(drafts, row, button, '');
+  next();
+}
+
+function openFix(row) {
+  var fix = document.getElementById('fix');
+  fix.textContent = '';
+  var inputs = {};
+  BG_REVIEW_FIX_FIELDS.forEach(function (field) {
+    if (!(field in row.fields)) return;
+    var label = document.createElement('label');
+    label.textContent = field;
+    var input = document.createElement('input');
+    input.value = row.fields[field] === undefined ? '' : String(row.fields[field]);
+    label.appendChild(input);
+    fix.appendChild(label);
+    inputs[field] = input;
+  });
+  var ok = document.createElement('button');
+  ok.textContent = '直した値で決める';
+  ok.onclick = function () {
+    var edited = {};
+    Object.keys(inputs).forEach(function (field) { edited[field] = inputs[field].value; });
+    var changes = bgReviewFixChanges(row.fields, edited);
+    if (changes.length === 0) { status('値が変わっていません。合っているなら「正しい」を押してください。'); return; }
+    drafts = bgReviewApplyButton(drafts, row, '直す', formatBgFixNote(changes));
+    next();
+  };
+  fix.appendChild(ok);
+  fix.style.display = 'block';
+}
+
+function next() {
+  if (position < visible.length - 1) position += 1;
+  render();
+}
+
+document.querySelectorAll('#buttons button').forEach(function (button) {
+  button.onclick = function () { press(button.getAttribute('data-button')); };
+});
+document.getElementById('filter').onchange = function () { position = 0; render(); };
+document.addEventListener('keydown', function (event) {
+  if (event.target.tagName === 'INPUT' || event.target.tagName === 'SELECT') return;
+  var keys = { '1': '正しい', '2': '違う', '3': '直す', '0': '取り消し' };
+  if (keys[event.key]) { press(keys[event.key]); return; }
+  if (event.key === 'ArrowDown' || event.key === 'j') { next(); }
+  if (event.key === 'ArrowUp' || event.key === 'k') { if (position > 0) position -= 1; render(); }
+});
+
+document.getElementById('save').onclick = function () {
+  saving = true;
+  refreshSave();
+  status('保存しています…');
+  var edits = Object.keys(drafts).map(function (key) { return drafts[key]; });
+  google.script.run
+    .withSuccessHandler(function (result) {
+      drafts = {};
+      saving = false;
+      status('保存しました（書いた ' + result.written + ' 行' +
+        (result.skipped.length ? '。書かなかった ' + result.skipped.length + ' 行: ' +
+          result.skipped.map(function (s) { return s.reason; }).join('、') : '') + '）');
+      load(data.tab);
+    })
+    .withFailureHandler(function (error) {
+      saving = false;
+      refreshSave();
+      status(error.message);
+    })
+    .saveBgReview(data.tab, edits);
+};
+
+function load(tab) {
+  google.script.run
+    .withSuccessHandler(function (result) {
+      data = result;
+      position = Math.min(position, Math.max(0, result.rows.length - 1));
+      if (document.getElementById('status').textContent.indexOf('保存しました') !== 0) {
+        status('行 ' + result.rows.length + (result.writable ? '' : '（見るだけ）'));
+      }
+      render();
+    })
+    .withFailureHandler(function (error) { status(error.message); })
+    .getBgReviewData(tab);
+}
+
+document.getElementById('tab').onchange = function () {
+  if (Object.keys(drafts).length && !confirm('保存していない判定があります。捨ててタブを変えますか？')) {
+    this.value = data.tab;
+    return;
+  }
+  drafts = {};
+  position = 0;
+  load(this.value);
+};
+
+google.script.run
+  .withSuccessHandler(function (tabs) {
+    var select = document.getElementById('tab');
+    tabs.forEach(function (name) {
+      var option = document.createElement('option');
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    });
+    if (tabs.length === 0) { status('確かめるタブ（_bg_poc_〜・_bg_ai_〜）がありません。'); return; }
+    // PoC のタブを先に選ぶ
+    var poc = tabs.filter(function (name) { return bgReviewTabKind(name) === 'poc'; });
+    select.value = poc.length ? poc[poc.length - 1] : tabs[0];
+    load(select.value);
+  })
+  .withFailureHandler(function (error) { status(error.message); })
+  .listBgReviewTabs();
+</script>
+</body>
+</html>

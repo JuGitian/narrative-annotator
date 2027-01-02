@@ -32,7 +32,7 @@ const GS_FILES = [
   'Annotate.gs', 'Compact.gs', 'Reset.gs', 'Images.gs', 'Tidy.gs',
   'Quality.gs', 'WorkSheets.gs', 'MigrateWorkSheets.gs', 'Diagnose.gs', 'About.gs',
   'GoldSheetLogic.gs', 'GoldSheet.gs', 'BatchLogic.gs', 'EditLogic.gs', 'Batch.gs', 'Distribute.gs',
-  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'BackgroundAiLogic.gs', 'BackgroundEvalLogic.gs', 'BackgroundCostLogic.gs', 'Background.gs', 'BackgroundAi.gs',
+  'ApiErrorLogic.gs', 'ApiClient.gs', 'NovelLogic.gs', 'Novel.gs', 'NovelRun.gs', 'NovelCostLogic.gs', 'NovelCost.gs', 'AnnotateCostLogic.gs', 'AnnotateCost.gs', 'AiLogLogic.gs', 'AiLog.gs', 'AiCompareLogic.gs', 'AiCompare.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'BackgroundAiLogic.gs', 'BackgroundEvalLogic.gs', 'BackgroundCostLogic.gs', 'Background.gs', 'BackgroundAi.gs', 'BgReviewLogic.gs', 'BgReview.gs',
   'PropagationDamageLogic.gs', 'PropagationDamage.gs', 'PropagationRestoreLogic.gs',
   'PropagationRestore.gs', 'ApproverCheckLogic.gs', 'ApproverCheck.gs', 'NovelViewer.gs', 'NovelEditLogic.gs', 'NovelEdit.gs',
   'Code.gs'
@@ -726,6 +726,106 @@ function makePanelRow(context, page, koma, panelId) {
   row[col.WORK - 1] = WORK;
   return row;
 }
+
+// ---- 背景史の AI の下書きを確かめる画面（BgReview.gs） ----
+
+const BG_REVIEW_HEADERS = ['話', 'シーン', '開始ページ', '終了ページ', '要約', '背景史', '主体', '連鎖名',
+  '根拠', '確信度', '理由', '人の判定', '人の備考', '確認済', '作品', '作中の出来事'];
+
+/** 確認の画面の対象のタブを足した文脈。name はスプレッドシートの名前。 */
+function bgReviewContext(name) {
+  const context = defaultContext();
+  const rows = [
+    ['第1話', 1, 4, 4, '要約一', '有り', '甲', '甲の過去', '4-1（p004-aaa1）', 0.9, '理由一', '', '', false, WORK, ''],
+    ['第1話', 2, 5, 5, '要約二', '有り', '乙', '乙の過去', '5-2', 0.3, '理由二', '', '', false, WORK, ''],
+    ['第1話', 3, 6, 6, '要約三', '無し', '', '', '', '', '', '違う', '', true, WORK, ''],
+    ['第1話', 4, 7, 7, '要約四', '有り', '丙', '丙の過去', '', 0.5, '理由四', '', '人のメモ', false, WORK, '']
+  ];
+  rows[-1] = BG_REVIEW_HEADERS.slice();
+  const tab = context.__makeSheet('_bg_poc_claude_' + WORK, BG_REVIEW_HEADERS.length, rows);
+  context.__sheets[tab.getName()] = tab;
+  const original = context.SpreadsheetApp.getActiveSpreadsheet;
+  context.SpreadsheetApp.getActiveSpreadsheet = () => Object.assign(original(), { getName: () => name });
+  return { context, tab };
+}
+
+const bgCol = (name) => BG_REVIEW_HEADERS.indexOf(name);
+const bgKey = (context, row) => vm.runInContext(`bgReviewRowKey(${JSON.stringify(
+  { 話: row[0], シーン: row[1], 主体: row[6], 連鎖名: row[7] })})`, context);
+
+test('確認の画面: 行を確信度の低い順に返し、根拠のコマの枠と画面が書いた印を添える', () => {
+  const { context } = bgReviewContext('【控え】分析');
+  const data = vm.runInContext(`getBgReviewData('_bg_poc_claude_${WORK}')`, context);
+  assert.strictEqual(data.writable, true);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(data.order)), [1, 3, 0, 2]);
+  assert.strictEqual(data.rows[0].fields['要約'], '要約一');
+  assert.strictEqual(data.rows[0].evidence[0].panelId, 'p004-aaa1');
+  assert.strictEqual(data.rows[0].evidence[0].bbox, '0.1,0.1,0.3,0.3', 'コマのシートの枠（bbox_final が空なら bbox_ai）');
+  assert.strictEqual(data.rows[0].volume, VOLUME, '画像を読むための巻を、根拠のコマから決める');
+  assert.strictEqual(data.rows[2].owned, false, 'シートに直接書いた判定は画面のものではない');
+});
+
+test('確認の画面: 空の行には書き、直接書いた値と承認者の備考のある行は止めて知らせる', () => {
+  const { context, tab } = bgReviewContext('【控え】分析');
+  const edits = tab.rows.map((row) => ({ key: bgKey(context, row), judge: '正しい', note: '', checked: true }));
+  const result = vm.runInContext(`saveBgReview('_bg_poc_claude_${WORK}', ${JSON.stringify(edits)})`, context);
+  assert.strictEqual(result.written, 2);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(result.skipped.map((s) => s.reason))),
+    ['シートに直接書いた値がある', '備考に承認者の文がある']);
+  assert.strictEqual(tab.rows[0][bgCol('人の判定')], '正しい');
+  assert.strictEqual(tab.rows[0][bgCol('確認済')], true);
+  assert.strictEqual(tab.rows[2][bgCol('人の判定')], '違う', '直接書いた値は上書きしない');
+  assert.strictEqual(tab.rows[3][bgCol('人の備考')], '人のメモ');
+  assert.strictEqual(tab.rows[0][bgCol('理由')], '理由一', 'AI の答えの列は変えない');
+});
+
+test('確認の画面: 画面で書いた値は、後で変更も取り消しもできる', () => {
+  const { context, tab } = bgReviewContext('【控え】分析');
+  const key = bgKey(context, tab.rows[1]);
+  const save = (edit) => vm.runInContext(`saveBgReview('_bg_poc_claude_${WORK}', ${JSON.stringify([edit])})`, context);
+  save({ key, judge: '正しい', note: '直す: 物語内容大 = 甲', checked: true });
+  assert.strictEqual(tab.rows[1][bgCol('人の備考')], '直す: 物語内容大 = 甲');
+  assert.strictEqual(save({ key, judge: '違う', note: '', checked: true }).written, 1, '押し間違いを直せる');
+  assert.strictEqual(tab.rows[1][bgCol('人の判定')], '違う');
+  assert.strictEqual(save({ key, judge: '', note: '', checked: false }).written, 1, '取り消せる');
+  assert.deepStrictEqual([tab.rows[1][bgCol('人の判定')], tab.rows[1][bgCol('確認済')]], ['', false]);
+  tab.rows[1][bgCol('人の判定')] = '見落とし';   // 承認者がシートに直接書いた
+  assert.strictEqual(save({ key, judge: '正しい', note: '', checked: true }).written, 0);
+  assert.strictEqual(tab.rows[1][bgCol('人の判定')], '見落とし');
+});
+
+test('確認の画面: 控えでないスプレッドシートには書かない', () => {
+  const { context, tab } = bgReviewContext('NarrativeAnnotator');
+  const edits = [{ key: bgKey(context, tab.rows[0]), judge: '正しい', note: '', checked: true }];
+  assert.strictEqual(vm.runInContext(`getBgReviewData('_bg_poc_claude_${WORK}')`, context).writable, false);
+  assert.throws(() => vm.runInContext(`saveBgReview('_bg_poc_claude_${WORK}', ${JSON.stringify(edits)})`, context),
+    /控え/);
+  assert.strictEqual(tab.rows[0][bgCol('人の判定')], '');
+});
+
+test('確認の画面: 対象でないタブは読まない', () => {
+  const { context } = bgReviewContext('【控え】分析');
+  assert.throws(() => vm.runInContext(`getBgReviewData('panels_${WORK}')`, context), /確かめるタブ/);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(vm.runInContext('listBgReviewTabs()', context))),
+    ['_bg_poc_claude_' + WORK]);
+});
+
+test('確認の画面: メニューの「背景史」にあり、開くと画面を出す', () => {
+  const { context } = bgReviewContext('【控え】分析');
+  topMenuItems(context);
+  assert.ok(context.__allMenus.find((m) => m.title === '背景史').items.some((i) => i.handler === 'openBgReview'));
+  vm.runInContext('openBgReview()', context);
+  assert.ok(context.__dialogs.some((d) => /AI の下書きを確かめる/.test(d.title)));
+});
+
+test('確認の画面: 画面に埋め込む関数は、それだけで動く', () => {
+  const { context } = bgReviewContext('【控え】分析');
+  const screen = vm.createContext({});
+  vm.runInContext(vm.runInContext('bgReviewClientSource_()', context), screen);
+  assert.strictEqual(vm.runInContext("bgJudgeForButton('違う', false)", screen), '見落とし');
+  assert.strictEqual(vm.runInContext("bgReviewTabKind('_bg_poc_作品A')", screen), 'poc');
+  assert.strictEqual(vm.runInContext("isBgFixNote(formatBgFixNote([{ field: '機能大', value: '丙' }]))", screen), true);
+});
 
 // ---- JUL-659 の B3: 確認の間の作品の切り替え・処理の開始・ロック ----
 

@@ -1,0 +1,98 @@
+<script>
+/**
+ * 背景史の AI の下書きを確かめる画面（bgreview.html）の操作の純粋関数（JUL-667）。
+ *
+ * 下書き（drafts）は、行のキーごとの {key, judge, note, checked}。関数は新しい下書きを返し、元は変えない
+ * （保存の前に閉じれば、シートは元のまま）。書いてよいかの判定は、保存の側（planBgReviewWrite）で行う。
+ * テスト: node gas/tests/run_tests.js（<script> を剥がして読み込む）
+ */
+
+/** 「直す」で直せる項目（AI の答えの列）。 */
+var BG_REVIEW_FIX_FIELDS = ['物語内容大', '物語内容小', '描写手法大', '描写手法小', '機能大', '機能小',
+  '受容過程大', '受容過程小'];
+
+/** 「a, b」「a、b」を同じ値として比べるため、語の並びにそろえる。 */
+function bgReviewWords_(value) {
+  return String(value === undefined || value === null ? '' : value).split(/[,、，]/)
+    .map(function (word) { return word.trim(); })
+    .filter(function (word) { return word !== ''; })
+    .join(',');
+}
+
+/**
+ * 直した項目だけを返す（値は語を「,」でつないだ形）。
+ * @param {Object} fields 行の今の値（見出しの名前がキー）
+ * @param {Object} edited 画面で直した値（直した項目だけでよい）
+ * @return {Array<{field: string, value: string}>}
+ */
+function bgReviewFixChanges(fields, edited) {
+  return BG_REVIEW_FIX_FIELDS.filter(function (field) {
+    return Object.prototype.hasOwnProperty.call(edited, field) &&
+      bgReviewWords_(edited[field]) !== bgReviewWords_(fields[field]);
+  }).map(function (field) {
+    return { field: field, value: bgReviewWords_(edited[field]) };
+  });
+}
+
+/**
+ * ボタンを押したあとの下書きを返す。
+ * @param {Object} drafts 今の下書き
+ * @param {{key: string, fields: Object}} row 行
+ * @param {string} button 「正しい」「違う」「直す」「取り消し」
+ * @param {string} note 「直す」のときの備考（formatBgFixNote の形）。ほかのボタンでは空
+ * @return {Object} 新しい下書き
+ */
+function bgReviewApplyButton(drafts, row, button, note) {
+  var next = {};
+  Object.keys(drafts).forEach(function (key) { next[key] = drafts[key]; });
+  var judge = bgJudgeForButton(button, String(row.fields['背景史']).trim() === '有り');
+  next[row.key] = {
+    key: row.key,
+    judge: judge,
+    note: button === '直す' ? String(note || '') : '',
+    checked: judge !== ''
+  };
+  return next;
+}
+
+/**
+ * 絞り込んだ行の位置（並べた順を保つ）。
+ * @param {Array<{fields: Object}>} rows 行
+ * @param {number[]} order 並べた順（orderBgReviewRows の結果）
+ * @param {string} filter 'has'（有りだけ）・'all'（無しも）・'in_story'（作中の印の行だけ）
+ * @return {number[]}
+ */
+function bgReviewVisible(rows, order, filter) {
+  return order.filter(function (index) {
+    var fields = rows[index].fields;
+    if (filter === 'all') return true;
+    if (filter === 'in_story') return String(fields['作中の出来事'] || '').trim() === '作中';
+    return String(fields['背景史']).trim() === '有り';
+  });
+}
+
+/**
+ * 一覧に出す状態。下書きがあれば下書きを、無ければシートの値を見る。
+ * @param {{judge: string, note: string}} row 行のシートの値
+ * @param {?{judge: string, note: string}} draft 下書き
+ * @return {string}
+ */
+function bgReviewStateLabel(row, draft) {
+  var value = draft || row;
+  if (!value.judge) return '未判定';
+  if (value.judge === '正しい' && String(value.note || '').indexOf('直す: ') === 0) return '直す';
+  return value.judge;
+}
+
+/**
+ * 正規化した枠（「x,y,幅,高さ」）を、画像の上に重ねる位置（%）にする。
+ * @param {string} bbox 枠の文字
+ * @return {?{left: string, top: string, width: string, height: string}} 読めなければ null
+ */
+function bgReviewBoxStyle(bbox) {
+  var parts = String(bbox || '').split(',').map(Number);
+  if (parts.length !== 4 || parts.some(function (v) { return isNaN(v); })) return null;
+  var pct = function (v) { return Math.round(v * 10000) / 100 + '%'; };
+  return { left: pct(parts[0]), top: pct(parts[1]), width: pct(parts[2]), height: pct(parts[3]) };
+}
+</script>

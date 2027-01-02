@@ -15,9 +15,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 // テスト対象の .gs ファイル（純粋関数を含むもののみ）
-const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'BackgroundAiLogic.gs', 'BackgroundEvalLogic.gs', 'BackgroundCostLogic.gs'];
+const GS_FILES = ['PanelId.gs', 'Scene.gs', 'EditLogic.gs', 'BatchLogic.gs', 'Structure.gs', 'StructureLogic.gs', 'DedupeLogic.gs', 'CharacterLogic.gs', 'VolumeListLogic.gs', 'ViewerLogic.gs', 'CompactLogic.gs', 'ImageLogic.gs', 'MigrateLogic.gs', 'TidyLogic.gs', 'WorkSheetLogic.gs', 'GoldSheetLogic.gs', 'NovelLogic.gs', 'NovelCostLogic.gs', 'AnnotateCostLogic.gs', 'NovelEditLogic.gs', 'PropagationDamageLogic.gs', 'PropagationRestoreLogic.gs', 'AiLogLogic.gs', 'AiCompareLogic.gs', 'ApproverCheckLogic.gs', 'ApiErrorLogic.gs', 'BackgroundLogic.gs', 'BackgroundImportLogic.gs', 'BackgroundCheckLogic.gs', 'BackgroundExportLogic.gs', 'BackgroundEditLogic.gs', 'BackgroundAiLogic.gs', 'BackgroundEvalLogic.gs', 'BackgroundCostLogic.gs', 'BgReviewLogic.gs'];
 // クライアント共有ロジック（<script> タグを剥がして読み込む）
-const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html', 'bgedit.html'];
+const HTML_LOGIC_FILES = ['editgeom.html', 'quality.html', 'noveledit.html', 'bgedit.html', 'bgreviewui.html'];
 
 const context = vm.createContext({ console });
 
@@ -4118,6 +4118,106 @@ test('背景史の AI の精度: 報告は A を件数つきで出し、基準�
   assert.match(text, /見本: 甲 ／ 答え合わせ: 乙/);
   assert.match(text, /3.2 円/);
   assert.ok(!/描写手法 大/.test(text), '比べた件数の無い要素は出さない');
+});
+
+// ---- 背景史の AI の下書きを確かめる画面（BgReviewLogic.gs） ----
+
+test('確認の画面: 対象のタブの種類を名前で見分ける', () => {
+  assert.strictEqual(context.bgReviewTabKind('_bg_poc_claude_作品A'), 'poc');
+  assert.strictEqual(context.bgReviewTabKind('_bg_ai_作品A'), 'ai');
+  assert.strictEqual(context.bgReviewTabKind('_bg_links_作品A'), null);
+});
+
+test('確認の画面: 書いてよいのは控えのスプレッドシートだけ', () => {
+  assert.strictEqual(context.isReviewCopyName('【控え・試し用】作品の分析'), true);
+  assert.strictEqual(context.isReviewCopyName('作品の分析（控えではない）'), false);
+});
+
+test('確認の画面: 有りの行を確信度の低い順に先に、無しの行を元の順で後に並べる', () => {
+  const rows = [{ 背景史: '無し' }, { 背景史: '有り', 確信度: 0.9 }, { 背景史: '有り', 確信度: 0.3 },
+    { 背景史: '無し' }, { 背景史: '有り', 確信度: '' }];
+  assert.deepStrictEqual(norm(context.orderBgReviewRows(rows)), [2, 1, 4, 0, 3], '確信度の無い行は有りの最後');
+});
+
+test('確認の画面: 根拠の文からページ・コマ・panel_id を読む', () => {
+  assert.deepStrictEqual(norm(context.parseBgEvidence('12-3（p012-abcd）, 13-1')),
+    [{ page: 12, panel: 3, panelId: 'p012-abcd' }, { page: 13, panel: 1, panelId: '' }]);
+  assert.deepStrictEqual(norm(context.parseBgEvidence('')), []);
+});
+
+test('確認の画面: 直した値は機械が読める決まった形で書き、その形かどうかを見分ける', () => {
+  const note = context.formatBgFixNote([{ field: '物語内容大', value: '甲,乙' }, { field: '機能小', value: '' }]);
+  assert.strictEqual(note, '直す: 物語内容大 = 甲,乙\n直す: 機能小 = ');
+  assert.strictEqual(context.isBgFixNote(note), true);
+  assert.strictEqual(context.isBgFixNote('ここは違うと思う'), false);
+  assert.strictEqual(context.isBgFixNote(''), true, '空の備考は画面が書いてよい');
+});
+
+test('確認の画面: 押したボタンから人の判定の値を決める', () => {
+  assert.strictEqual(context.bgJudgeForButton('正しい', true), '正しい');
+  assert.strictEqual(context.bgJudgeForButton('違う', true), '違う');
+  assert.strictEqual(context.bgJudgeForButton('違う', false), '見落とし', 'AI が無しとした行で違うなら見落とし');
+  assert.strictEqual(context.bgJudgeForButton('直す', true), '正しい', '有無は合っていて、要素だけが違う');
+  assert.strictEqual(context.bgJudgeForButton('取り消し', true), '');
+});
+
+test('確認の画面: 空か、画面が書いたままの値だけを書き換える', () => {
+  const blank = { judge: '', note: '', checked: false };
+  const edit = { judge: '正しい', note: '', checked: true };
+  assert.strictEqual(context.planBgReviewWrite(blank, null, edit).action, 'write');
+  const mine = { judge: '正しい', note: '', checked: true };
+  assert.strictEqual(context.planBgReviewWrite(mine, mine, blank).action, 'write', '画面で書いた値は取り消せる');
+  assert.deepStrictEqual(norm(context.planBgReviewWrite({ judge: '違う', note: '', checked: true }, null, edit)),
+    { action: 'skip', reason: 'シートに直接書いた値がある' });
+  assert.deepStrictEqual(norm(context.planBgReviewWrite({ judge: '', note: 'ここは違う', checked: false }, null, edit)),
+    { action: 'skip', reason: '備考に承認者の文がある' });
+  assert.strictEqual(context.planBgReviewWrite({ judge: '違う', note: '', checked: true }, mine, edit).action, 'skip',
+    '画面で書いた後にシートで直された値は上書きしない');
+});
+
+// ---- 背景史の AI の下書きを確かめる画面の操作（bgreviewui.html） ----
+
+test('確認の画面の操作: 直した項目だけを、決まった形の備考にする', () => {
+  const fields = { 物語内容大: '甲,乙', 物語内容小: '一', 機能大: '' };
+  const edited = { 物語内容大: '甲', 物語内容小: '一', 機能大: '丙' };
+  assert.deepStrictEqual(norm(context.bgReviewFixChanges(fields, edited)),
+    [{ field: '物語内容大', value: '甲' }, { field: '機能大', value: '丙' }]);
+  assert.deepStrictEqual(norm(context.bgReviewFixChanges(fields, { 物語内容大: ' 甲 , 乙 ' })), [],
+    '区切りの前後の空白や「、」は、同じ値として扱う');
+});
+
+test('確認の画面の操作: ボタンで下書きを作り、取り消しで空に戻す', () => {
+  const row = { key: 'k1', fields: { 背景史: '有り' } };
+  let drafts = context.bgReviewApplyButton({}, row, '違う', '');
+  assert.deepStrictEqual(norm(drafts), { k1: { key: 'k1', judge: '違う', note: '', checked: true } });
+  drafts = context.bgReviewApplyButton(drafts, row, '直す', '直す: 機能大 = 丙');
+  assert.deepStrictEqual(norm(drafts.k1), { key: 'k1', judge: '正しい', note: '直す: 機能大 = 丙', checked: true });
+  drafts = context.bgReviewApplyButton(drafts, row, '取り消し', '');
+  assert.deepStrictEqual(norm(drafts.k1), { key: 'k1', judge: '', note: '', checked: false });
+  const none = { key: 'k2', fields: { 背景史: '無し' } };
+  assert.strictEqual(context.bgReviewApplyButton({}, none, '違う', '').k2.judge, '見落とし');
+});
+
+test('確認の画面の操作: 絞り込みは並べた順を保つ', () => {
+  const rows = [{ fields: { 背景史: '無し', 作中の出来事: '' } }, { fields: { 背景史: '有り', 作中の出来事: '作中' } },
+    { fields: { 背景史: '有り', 作中の出来事: '' } }];
+  const order = [2, 1, 0];
+  assert.deepStrictEqual(norm(context.bgReviewVisible(rows, order, 'has')), [2, 1]);
+  assert.deepStrictEqual(norm(context.bgReviewVisible(rows, order, 'all')), [2, 1, 0]);
+  assert.deepStrictEqual(norm(context.bgReviewVisible(rows, order, 'in_story')), [1]);
+});
+
+test('確認の画面の操作: 一覧に出す状態', () => {
+  const row = { judge: '', note: '', checked: false };
+  assert.strictEqual(context.bgReviewStateLabel(row, undefined), '未判定');
+  assert.strictEqual(context.bgReviewStateLabel(row, { judge: '正しい', note: '直す: 機能大 = 丙' }), '直す');
+  assert.strictEqual(context.bgReviewStateLabel({ judge: '違う', note: '' }, undefined), '違う');
+});
+
+test('確認の画面の操作: 正規化した枠（x,y,幅,高さ）を、画像の上の位置（%）にする', () => {
+  assert.deepStrictEqual(norm(context.bgReviewBoxStyle('0.1,0.2,0.3,0.4')),
+    { left: '10%', top: '20%', width: '30%', height: '40%' });
+  assert.strictEqual(context.bgReviewBoxStyle(''), null);
 });
 
 let failed = 0;
