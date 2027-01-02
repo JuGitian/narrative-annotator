@@ -1,5 +1,5 @@
 """PoC の人の判定を数える処理の試験（語は架空）。"""
-from api.eval.background_poc_tally import rows_for_export, tally_review
+from api.eval.background_poc_tally import rows_for_export, tally_elements, tally_review
 
 HEAD = ["シーン", "背景史", "主体", "人の判定", "人の備考", "作品"]
 
@@ -92,3 +92,51 @@ def test_scenes_of_different_episodes_are_told_apart() -> None:
     rows = [head, ["第1話"] + _row(1, "有り") + [""], ["第2話"] + _row(1, "有り") + ["作中"]]
     kept = rows_for_export(rows, include_in_story=False)
     assert [(r[0], r[2]) for r in kept[1:]] == [("第1話", "有り"), ("第2話", "無し")], "話が違えば別のシーン"
+
+
+# ---- 確信度の区分ごと・4 要素ごとの集計（JUL-667） ----
+
+ELEMENT_HEAD = ["シーン", "背景史", "確信度", "物語内容大", "機能小", "人の判定", "人の備考", "作中の出来事"]
+
+
+def _el(scene: int, conf: str, judge: str = "", note: str = "", in_story: str = "", has: str = "有り") -> list:
+    return [scene, has, conf, "甲", "乙", judge, note, in_story]
+
+
+ELEMENT_ROWS = [ELEMENT_HEAD,
+                _el(1, "0.35", "正しい"),
+                _el(2, "0.4", "違う"),
+                _el(3, "0.6", "正しい", "直す: 物語内容大 = 丙"),
+                _el(4, "0.85", "正しい", "直す: 物語内容大 = 丙\n直す: 機能小 = 丁"),
+                _el(5, "0.9"),
+                _el(6, "0.5", "正しい", "", "作中"),
+                _el(7, "", "", "", "", "無し")]
+
+
+def test_tally_elements_counts_background_rows_by_confidence_band() -> None:
+    t = tally_elements(ELEMENT_ROWS, include_in_story=True)
+    assert t["bands"] == {
+        "0.5未満": {"rows": 2, "correct": 1, "wrong": 1, "unjudged": 0},
+        "0.5〜0.8": {"rows": 2, "correct": 2, "wrong": 0, "unjudged": 0},
+        "0.8以上": {"rows": 2, "correct": 1, "wrong": 0, "unjudged": 1},
+    }, "無しの行は数えない。区分の境目は 0.5 と 0.8 を上の区分に入れる"
+
+
+def test_tally_elements_counts_fixed_fields_among_rows_judged_correct() -> None:
+    t = tally_elements(ELEMENT_ROWS, include_in_story=True)
+    assert t["judged_correct"] == 4
+    assert t["fixed"]["物語内容大"] == 2
+    assert t["fixed"]["機能小"] == 1
+    assert t["fixed"]["描写手法大"] == 0, "表に無い項目も 0 として並べる"
+
+
+def test_tally_elements_leaves_out_in_story_rows_when_not_included() -> None:
+    t = tally_elements(ELEMENT_ROWS, include_in_story=False)
+    assert t["bands"]["0.5〜0.8"]["rows"] == 1
+    assert t["judged_correct"] == 3
+
+
+def test_tally_elements_reads_only_fix_lines_and_keeps_other_note_text() -> None:
+    rows = [ELEMENT_HEAD, _el(1, "0.7", "正しい", "承認者のメモ: 直す: 物語内容大 = 丙 とは書かない")]
+    t = tally_elements(rows, include_in_story=True)
+    assert t["fixed"]["物語内容大"] == 0, "行の頭が「直す: 」でない文は、直した値として読まない"

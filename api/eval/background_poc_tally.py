@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Collection, Sequence
 
 JUDGEMENTS = {"正しい": "correct", "違う": "wrong", "見落とし": "missed"}
@@ -133,3 +134,74 @@ def tally_review(values: Sequence[Sequence], blank_none_is_correct: bool,
         if kind == "has" and str(cells[col["人の備考"]]).strip():
             result["has_with_element_notes"] += 1
     return result
+
+
+# 「直す」で直せる項目（確認の画面の BG_REVIEW_FIX_FIELDS と同じ並び）
+FIX_FIELDS = ("物語内容大", "物語内容小", "描写手法大", "描写手法小", "機能大", "機能小", "受容過程大", "受容過程小")
+# 確認の画面が人の備考に書く行の形（BgReviewLogic.gs の BG_FIX_NOTE_LINE と同じ）
+_FIX_LINE = re.compile(r"^直す: ([^=]+?) = .*$")
+# 確信度の区分。境目の値は上の区分に入れる
+CONFIDENCE_BANDS = (("0.5未満", 0.0, 0.5), ("0.5〜0.8", 0.5, 0.8), ("0.8以上", 0.8, float("inf")))
+
+
+def _band_of(confidence: str) -> str | None:
+    """確信度の文字を区分の名前にする。空や数でなければ None。"""
+    try:
+        value = float(confidence)
+    except ValueError:
+        return None
+    for name, low, high in CONFIDENCE_BANDS:
+        if low <= value < high:
+            return name
+    return None
+
+
+def _fixed_fields(note: str) -> set[str]:
+    """人の備考から「直す: 項目 = 値」の行だけを読み、直された項目の名前を返す。"""
+    fields = set()
+    for line in str(note).splitlines():
+        match = _FIX_LINE.match(line.strip())
+        if match and match.group(1).strip() in FIX_FIELDS:
+            fields.add(match.group(1).strip())
+    return fields
+
+
+def tally_elements(values: Sequence[Sequence], include_in_story: bool) -> dict:
+    """「有り」の行を、確信度の区分ごとと、4 要素の項目ごとに数える（JUL-667）。
+
+    Args:
+        values: シートの値。1 行目は見出し（背景史・確信度・人の判定・人の備考を含む）。
+        include_in_story: 作中で描かれた出来事の想起を数えるか。False なら印の付いた行を外す。
+
+    Returns:
+        bands: 区分ごとの {rows, correct, wrong, unjudged}。
+        judged_correct: 有無が「正しい」と判定された行の数（要素の割合の分母）。
+        fixed: 項目ごとに、「正しい」の行のうち「直す」で直された行の数。
+
+    Raises:
+        ValueError: 判定の列に、選択肢にない値があるとき。
+    """
+    head = [str(h) for h in values[0]]
+    col = {name: head.index(name) for name in ("背景史", "確信度", "人の判定", "人の備考")}
+    bands = {name: {"rows": 0, "correct": 0, "wrong": 0, "unjudged": 0} for name, _, _ in CONFIDENCE_BANDS}
+    fixed = {field: 0 for field in FIX_FIELDS}
+    judged_correct = 0
+    for row in values[1:]:
+        cells = list(row) + [""] * (len(head) - len(row))
+        if str(cells[col["背景史"]]).strip() != "有り":
+            continue
+        if not include_in_story and _is_in_story(head, cells):
+            continue
+        judge = str(cells[col["人の判定"]]).strip()
+        if judge and judge not in JUDGEMENTS:
+            raise ValueError(f"判定の値が選択肢にない: {judge}")
+        band = _band_of(str(cells[col["確信度"]]).strip())
+        if band is not None:
+            counts = bands[band]
+            counts["rows"] += 1
+            counts[{"正しい": "correct", "違う": "wrong"}.get(judge, "unjudged")] += 1
+        if judge == "正しい":
+            judged_correct += 1
+            for field in _fixed_fields(cells[col["人の備考"]]):
+                fixed[field] += 1
+    return {"bands": bands, "judged_correct": judged_correct, "fixed": fixed}
