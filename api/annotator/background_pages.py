@@ -14,7 +14,7 @@ from api.annotator.background_llm import (
     BACKGROUND_ELEMENT_KEYS,
     _element_schema,
     _example_text,
-    _review,
+    review_element,
     _vocabulary_text,
 )
 
@@ -44,8 +44,8 @@ PAGES_SYSTEM_PROMPT = """\
 - 背景史に当たるなら has_background を true にし、links に人物ごとに 1 つずつ書きます
   - subject は背景史の主体の人物（作中の呼び名。分からなければ「男性1」のように）
   - chain_name は、その人物の過去の出来事の短い名前
-  - 4 要素の大・小カテゴリは、語彙の語を一字一句そのまま使い、小は選んだ大の下の語から選びます。
-    当てはまる語が無い要素は空の配列にします
+  - 4 要素の大・小カテゴリは「大 > 小」の組で、選択肢のとおり一字一句そのまま選びます。
+    小のある大を選ぶときは、必ずその下の小を 1 つ以上、組にして選びます。当てはまる語が無い要素は空の配列にします
   - evidence は根拠のページ番号とコマ番号（1〜3 個）
   - reason は判断の理由を 80 字以内で。confidence は確信度 0〜1（迷ったら低く。後で人が確かめます）
 - 当たらないなら has_background を false にし、links は空にします
@@ -182,9 +182,7 @@ def parse_pages_response(data: dict, vocab: dict, pages: Sequence[dict],
                           "chain_name": str(raw_link.get("chain_name", "")).strip()}
             review: list[dict] = []
             for key in BACKGROUND_ELEMENT_KEYS:
-                chosen = raw_link.get(key) or {}
-                majors, minors, marks = _review(vocab, key, list(chosen.get("majors", [])),
-                                                list(chosen.get("minors", [])))
+                majors, minors, marks = review_element(vocab, key, raw_link.get(key) or {})
                 link[key] = {"majors": majors, "minors": minors}
                 review += marks
             link["evidence"] = [
@@ -212,9 +210,58 @@ def parse_pages_response(data: dict, vocab: dict, pages: Sequence[dict],
 REVIEW_HEADERS = [
     "シーン", "開始ページ", "終了ページ", "要約", "背景史", "主体", "連鎖名",
     "物語内容大", "物語内容小", "描写手法大", "描写手法小", "機能大", "機能小", "受容過程大", "受容過程小",
-    "根拠", "確信度", "理由", "語彙外", "人の判定", "人の備考", "確認済", "作品",
+    "根拠", "確信度", "理由", "語彙外", "小カテゴリ未決", "人の判定", "人の備考", "確認済", "作品",
 ]
 _ELEMENT_COLUMNS = {"content": "物語内容", "method": "描写手法", "function": "機能", "acceptance": "受容過程"}
+
+
+_MARK_LABELS = {"unknown_major": "語彙に無い大", "unknown_minor": "語彙に無い小", "other_element": "別の要素の語",
+                "missing_parent": "親の大が無い小", "wrong_parent": "親の大が違う"}
+
+
+def _mark_text(mark: dict) -> str:
+    """印を、種類の分かる文にする（語彙に無い語と、親の大が違う語を見分けるため）。"""
+    text = f"{_MARK_LABELS.get(mark['kind'], mark['kind'])}: {mark['word']}"
+    return text + (f"（正しい大: {mark['expected']}）" if mark.get("expected") else "")
+
+
+def minor_undecided(scenes: Sequence[dict]) -> list[dict]:
+    """小カテゴリが決まらなかったシーンと、その（要素, 大）の並び。選び直させる対象。"""
+    found = []
+    for scene in scenes:
+        items = list(dict.fromkeys((m["element"], m["word"]) for link in scene["links"] for m in link["review"]
+                                   if m["kind"] == "minor_undecided"))
+        if items:
+            found.append({"scene_no": scene["scene_no"], "start_page": scene["start_page"],
+                          "end_page": scene["end_page"], "items": items})
+    return found
+
+
+def build_minor_retry_prompt(work: str, vocab: dict, pages: Sequence[dict], undecided: Sequence[dict]) -> str:
+    """小の決まらなかったシーンだけを選び直させる文。そのシーンのページだけを見せる前提。"""
+    lines = [
+        f"作品: {work}",
+        "前の答えで、小カテゴリのある大カテゴリを選んだのに、その下の小カテゴリが選ばれていないシーンがあります。",
+        "これから次のページの画像を、この順に見せます:",
+        "、".join(f"{p['page']} ページ（コマ {p['panels']}）" for p in pages),
+        "",
+        "【選び直すシーン】次のシーンだけを、前と同じ形で答え直してください。"
+        "挙げた大を残すなら、その下の小を「大 > 小」の組で必ず選んでください。当てはまる小が無ければ、その大を外してください:",
+    ]
+    for scene in undecided:
+        lines.append(f"S{scene['scene_no']}: {scene['start_page']}〜{scene['end_page']} ページ")
+        for key, major in scene["items"]:
+            minors = ((vocab["elements"].get(key) or {}).get("minors") or {}).get(major, [])
+            lines.append(f"  - {_ELEMENT_COLUMNS[key]}の大「{major}」の下の小: {'、'.join(minors)}")
+    lines += ["", "【背景史の語彙】", _vocabulary_text(vocab)]
+    return "\n".join(lines)
+
+
+def merge_minor_retry(scenes: Sequence[dict], retried: Sequence[dict]) -> list[dict]:
+    """選び直しの答えで、小が決まったシーンの候補だけを入れ替える。要約と区切りは元のまま。"""
+    decided = {s["scene_no"]: s for s in retried if s["links"] and not minor_undecided([s])}
+    return [{**scene, "links": decided[scene["scene_no"]]["links"], "has_background": True}
+            if scene["scene_no"] in decided else scene for scene in scenes]
 
 
 def review_rows(work: str, scenes: Sequence[dict], panel_ids: dict[tuple[int, int], str]) -> list[list]:
@@ -241,7 +288,9 @@ def review_rows(work: str, scenes: Sequence[dict], panel_ids: dict[tuple[int, in
                                                          if (e["page"], e["panel"]) in panel_ids else "")
                           for e in link["evidence"]),
                       "確信度": link["confidence"], "理由": link["reason"],
-                      "語彙外": ", ".join(m["word"] for m in link["review"])}
+                      "語彙外": ", ".join(_mark_text(m) for m in link["review"] if m["kind"] != "minor_undecided"),
+                      "小カテゴリ未決": ", ".join(f"{_ELEMENT_COLUMNS[m['element']]}: {m['word']}"
+                                           for m in link["review"] if m["kind"] == "minor_undecided")}
             for key, label in _ELEMENT_COLUMNS.items():
                 values[label + "大"] = ",".join(link[key]["majors"])
                 values[label + "小"] = ",".join(link[key]["minors"])

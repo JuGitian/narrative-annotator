@@ -180,6 +180,30 @@ function bgAiPairKey_(no, chain, subject, name) {
   return String(no) + '\u0000' + (chain !== '' ? chain : 'new:' + subject + '/' + name);
 }
 
+// AI の印の種類ごとの、記録での見出し（知らない種類は語だけを出す）
+var BACKGROUND_AI_MARK_LABELS = {
+  unknown_major: '語彙に無い大',
+  unknown_minor: '語彙に無い小',
+  other_element: '別の要素の語',
+  missing_parent: '親の大が無い小',
+  wrong_parent: '親の大が違う'
+};
+
+/**
+ * AI の印を、種類の分かる文にする（語彙に無い語と、親の大が違う語と、小カテゴリ未決を見分けるため）。
+ * @param {{element: string, word: string, kind: string, expected: (string|undefined)}} mark 印
+ * @return {string} 文
+ */
+function backgroundAiMarkText(mark) {
+  if (mark.kind === 'minor_undecided') {
+    var column = BACKGROUND_ELEMENT_COLUMNS[mark.element];
+    return '小カテゴリ未決: ' + (column ? column.label : mark.element) + '「' + mark.word + '」';
+  }
+  var label = BACKGROUND_AI_MARK_LABELS[mark.kind];
+  if (!label) return String(mark.word);
+  return label + ': ' + mark.word + (mark.expected ? '（正しい大: ' + mark.expected + '）' : '');
+}
+
 /**
  * AI の答えを、シートに書く計画にする（シートは読まない・書かない）。
  *
@@ -249,7 +273,8 @@ function backgroundAiDraftPlan(existing, results, options) {
     var unknown = [];
     written.forEach(function (link) {
       (link.review || []).forEach(function (mark) {
-        if (unknown.indexOf(mark.word) < 0) unknown.push(mark.word);
+        var text = backgroundAiMarkText(mark);
+        if (unknown.indexOf(text) < 0) unknown.push(text);
       });
     });
     plan.log.push({

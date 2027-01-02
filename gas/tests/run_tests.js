@@ -4042,6 +4042,16 @@ test('背景史の AI の書き込み: 記録は、無しも含めてシーン�
     { 'シーン': 6, '判定': '無し', '候補': '', '理由': '', '確信度': '', '語彙外': '', 'モデル': 'm', '実行': '2027-01-01 19:30', '作品': 'W' }]);
 });
 
+test('背景史の AI の書き込み: 記録の語彙外は、語彙に無い語・親の大が違う語・小カテゴリ未決を見分けられる', () => {
+  const review = [
+    { element: 'content', word: '謎', kind: 'unknown_minor' },
+    { element: 'content', word: '乙の一', kind: 'wrong_parent', expected: '乙の出来事' },
+    { element: 'method', word: '回想', kind: 'minor_undecided' }];
+  const plan = norm(context.backgroundAiDraftPlan([], [{ no: 5, none: false, links: [dfLink('C1', { review: review })] }], dfOptions));
+  assert.strictEqual(plan.log[0]['語彙外'],
+    '語彙に無い小: 謎,親の大が違う: 乙の一（正しい大: 乙の出来事）,小カテゴリ未決: 描写手法「回想」');
+});
+
 test('背景史の AI の書き込み: 当たると言いながら候補が無いシーンは、無しとして記録する', () => {
   const plan = norm(context.backgroundAiDraftPlan([], [{ no: 5, none: false, links: [] }], dfOptions));
   assert.strictEqual(plan.log[0]['判定'], '無し');

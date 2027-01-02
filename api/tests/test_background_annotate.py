@@ -68,12 +68,12 @@ class TestBuildBackgroundRequest:
         link = schema["properties"]["scenes"]["items"]["properties"]["links"]["items"]
         for key in BACKGROUND_ELEMENT_KEYS:
             assert key in link["required"]
+        # 大と小は 1 組の選択肢で答えさせる（組が食い違わないように）。小のある大は、大だけでは選べない
         content = link["properties"]["content"]["properties"]
-        assert content["majors"]["items"]["enum"] == ["甲の出来事", "乙の出来事"]
-        assert content["minors"]["items"]["enum"] == ["甲の一", "甲の二", "乙の一"]
-        # 小の無い要素は、空の enum を作らない（型の誤りになる）
+        assert content["pairs"]["items"]["enum"] == ["甲の出来事 > 甲の一", "甲の出来事 > 甲の二", "乙の出来事 > 乙の一"]
+        # 小の無い大は、大だけを選択肢にする
         function = link["properties"]["function"]["properties"]
-        assert "enum" not in function["minors"]["items"]
+        assert function["pairs"]["items"]["enum"] == ["丁の働き"]
         scene = schema["properties"]["scenes"]["items"]
         assert "none" in scene["required"]
 
@@ -81,7 +81,7 @@ class TestBuildBackgroundRequest:
         many = {"majors": ["多"], "minors": {"多": [f"語{i}" for i in range(300)]}, "notes": {}, "minorNotes": {}}
         vocab = {"elements": dict(VOCAB["elements"], method=many)}
         link = _request(vocab=vocab).schema["properties"]["scenes"]["items"]["properties"]["links"]["items"]
-        assert "enum" not in link["properties"]["method"]["properties"]["minors"]["items"]
+        assert "enum" not in link["properties"]["method"]["properties"]["pairs"]["items"]
 
     def test_examples_are_shown_as_worked_answers(self) -> None:
         example = {"scene": {"no": 9, "volume": "2巻", "title": "第5話", "subject": "三郎", "mid": "結末", "sub": "別れ", "object": "", "summary": ""},
@@ -124,6 +124,19 @@ class TestParseBackground:
             {"element": "content", "word": "作った語", "kind": "unknown_major"},
             {"element": "content", "word": "乙の一", "kind": "missing_parent"},
             {"element": "content", "word": "知らない小", "kind": "unknown_minor"},
+            {"element": "content", "word": "甲の出来事", "kind": "minor_undecided"},
+        ]
+
+    def test_pairs_keep_matching_minors_and_mark_a_minor_under_another_major(self) -> None:
+        link = _link(content={"pairs": ["甲の出来事 > 甲の一", "乙の出来事 > 甲の二", "丁の働き > 丁の一"]},
+                     function={"pairs": ["丁の働き"]})
+        out = parse_background(_answer([{"no": 2, "none": False, "links": [link]}]), VOCAB, ["c1"], [2])[0]["links"][0]
+        assert out["content"] == {"majors": ["甲の出来事", "乙の出来事"], "minors": ["甲の一"]}
+        assert out["function"] == {"majors": ["丁の働き"], "minors": []}, "小の無い大は、小が無くても未決にしない"
+        assert out["review"] == [
+            {"element": "content", "word": "甲の二", "kind": "wrong_parent", "expected": "甲の出来事"},
+            {"element": "content", "word": "丁の働き", "kind": "other_element"},
+            {"element": "content", "word": "乙の出来事", "kind": "minor_undecided"},
         ]
 
     def test_none_scene_drops_links_and_unknown_scene_numbers_are_dropped(self) -> None:

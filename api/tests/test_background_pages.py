@@ -6,8 +6,11 @@ from api.annotator.background_pages import (
     REVIEW_HEADERS,
     build_pages_prompt,
     build_pages_schema,
+    build_minor_retry_prompt,
     carry_over,
     estimate_pages_input_tokens,
+    merge_minor_retry,
+    minor_undecided,
     parse_pages_response,
     review_rows,
 )
@@ -33,7 +36,8 @@ def test_schema_requires_scene_range_background_flag_and_evidence() -> None:
     link = scene["properties"]["links"]["items"]
     assert {"subject", "chain_name", "content", "method", "function", "acceptance", "evidence", "reason",
             "confidence"} <= set(link["required"])
-    assert link["properties"]["content"]["properties"]["majors"]["items"]["enum"] == ["甲の出来事"]
+    assert link["properties"]["content"]["properties"]["pairs"]["items"]["enum"] == ["甲の出来事 > 甲の一"], \
+        "大と小を 1 組で選ばせる"
     evidence = link["properties"]["evidence"]["items"]
     assert set(evidence["required"]) == {"page", "panel"}
 
@@ -67,7 +71,7 @@ def test_parse_keeps_vocab_words_marks_others_and_drops_evidence_outside_pages()
     link = scenes[1]["links"][0]
     assert link["content"] == {"majors": ["甲の出来事"], "minors": ["甲の一"]}
     assert link["method"]["majors"] == ["回想"]
-    assert [m["word"] for m in link["review"]] == ["知らない語"]
+    assert [(m["word"], m["kind"]) for m in link["review"]] == [("知らない語", "unknown_major"), ("回想", "minor_undecided")]
     assert link["evidence"] == [{"page": 5, "panel": 2}], "範囲の外のページ・無いコマは捨てる"
     assert link["confidence"] == 1.0, "0〜1 に収める"
 
@@ -166,3 +170,50 @@ def test_prompt_lists_previous_episodes_and_asks_to_reuse_chain_names() -> None:
 
 def test_prompt_without_previous_has_no_previous_section() -> None:
     assert "【これまでの話】" not in build_pages_prompt("作品A", VOCAB, [], PAGES)
+
+
+def _scene_with(method_pairs, content_pairs=("甲の出来事 > 甲の一",)) -> dict:
+    return {"scenes": [{"scene_no": 2, "start_page": 5, "end_page": 5, "summary": "要約", "has_background": True,
+                        "links": [{"subject": "甲", "chain_name": "甲の過去", "reason": "", "confidence": 0.5,
+                                   "evidence": [], "content": {"pairs": list(content_pairs)},
+                                   "method": {"pairs": list(method_pairs)}, "function": {"pairs": []},
+                                   "acceptance": {"pairs": []}}]}]}
+
+
+def test_review_rows_show_the_kind_of_each_mark_and_undecided_minors_separately() -> None:
+    scenes = parse_pages_response(_scene_with(["回想 > 知らない小"], ["甲の出来事 > 夢"]), VOCAB, PAGES)
+    row = dict(zip(REVIEW_HEADERS, review_rows("作品A", scenes, {})[0]))
+    assert row["語彙外"] == "別の要素の語: 夢, 語彙に無い小: 知らない小", "語彙に無い語と、ほかの印を見分けられる"
+    assert row["小カテゴリ未決"] == "物語内容: 甲の出来事, 描写手法: 回想"
+
+
+def test_wrong_parent_is_labelled_with_the_right_major() -> None:
+    vocab = {"elements": {**VOCAB["elements"], "content": {
+        "majors": ["甲の出来事", "乙の出来事"], "minors": {"甲の出来事": ["甲の一"], "乙の出来事": ["乙の一"]}}}}
+    scenes = parse_pages_response(_scene_with(["回想 > 夢"], ["甲の出来事 > 乙の一"]), vocab, PAGES)
+    row = dict(zip(REVIEW_HEADERS, review_rows("作品A", scenes, {})[0]))
+    assert row["語彙外"] == "親の大が違う: 乙の一（正しい大: 乙の出来事）"
+    assert row["小カテゴリ未決"] == "物語内容: 甲の出来事"
+
+
+def test_minor_undecided_lists_scenes_and_the_retry_prompt_names_the_choices() -> None:
+    scenes = parse_pages_response(_scene_with([]), VOCAB, PAGES) + parse_pages_response(
+        {"scenes": [{**_scene_with(["回想"])["scenes"][0], "scene_no": 3}]}, VOCAB, PAGES)
+    undecided = minor_undecided(scenes)
+    assert undecided == [{"scene_no": 3, "start_page": 5, "end_page": 5, "items": [("method", "回想")]}]
+    prompt = build_minor_retry_prompt("作品A", VOCAB, [{"page": 5, "panels": 3}], undecided)
+    assert "S3" in prompt and "回想" in prompt and "夢" in prompt
+    assert "5 ページ（コマ 3）" in prompt
+
+
+def test_merge_minor_retry_replaces_only_scenes_that_became_decided() -> None:
+    first = parse_pages_response({"scenes": [{**_scene_with(["回想"])["scenes"][0], "scene_no": n}
+                                             for n in (2, 3)]}, VOCAB, PAGES)
+    decided = parse_pages_response({"scenes": [{**_scene_with(["回想 > 夢"])["scenes"][0], "scene_no": 2}]},
+                                   VOCAB, PAGES)
+    still = parse_pages_response({"scenes": [{**_scene_with(["回想"])["scenes"][0], "scene_no": 3,
+                                              "summary": "別"}]}, VOCAB, PAGES)
+    merged = merge_minor_retry(first, decided + still)
+    assert merged[0]["links"][0]["method"]["minors"] == ["夢"]
+    assert merged[1] == first[1], "決まらなかったシーンは、元の答え（未決の印つき）のまま"
+    assert merged[0]["summary"] == first[0]["summary"], "要約は元のまま"

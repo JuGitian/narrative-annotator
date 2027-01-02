@@ -39,8 +39,8 @@ BACKGROUND_SYSTEM_PROMPT = """\
 - 1 つのシーンが、複数の人物の連鎖に当たることもあります
 
 【カテゴリの選び方】
-- 大カテゴリ・小カテゴリは、要素ごとの語彙の語を一字一句そのまま使ってください
-- 小カテゴリは、選んだ大カテゴリの下にある語から選んでください
+- 大カテゴリと小カテゴリは、「大 > 小」の組で選んでください（選択肢のとおり、一字一句そのまま）
+- 小のある大を選ぶときは、必ずその下の小を 1 つ以上、組にして選んでください
 - 当てはまる語が無い要素は、空の配列にしてください
 - reason に、なぜそう判断したかを 80 字以内で書いてください
 - confidence は確信度 0〜1。迷ったら低くつけてください。後で人間が確認します
@@ -94,23 +94,31 @@ def _example_text(example: dict) -> str:
     return "\n".join(lines)
 
 
+# 大と小の組の区切り（選択肢の文字列「大 > 小」）
+PAIR_SEPARATOR = " > "
+
+
+def element_pairs(element: dict) -> list[str]:
+    """1 つの要素の、大と小の組の選択肢。小のある大は「大 > 小」だけ、小の無い大は大だけ。"""
+    pairs: list[str] = []
+    for major in element.get("majors", []):
+        minors = (element.get("minors") or {}).get(major, [])
+        pairs += [f"{major}{PAIR_SEPARATOR}{minor}" for minor in minors] if minors else [major]
+    return pairs
+
+
 def _element_schema(element: dict) -> dict:
-    """1 つの要素の大・小の出力の型。選択肢が多すぎる・空なら enum を付けない。"""
-    majors = list(element.get("majors", []))
-    minors = [minor for major in majors for minor in (element.get("minors") or {}).get(major, [])]
+    """1 つの要素の出力の型。大と小を 1 組で選ばせる（組が食い違わないように）。
 
-    def items(choices: list[str]) -> dict:
-        if 0 < len(choices) <= MAX_ENUM_CHOICES:
-            return {"type": "string", "enum": choices}
-        return {"type": "string"}
-
+    選択肢が多すぎる・空なら enum を付けず、答えを検証で絞る。
+    """
+    pairs = element_pairs(element)
+    items: dict = {"type": "string", "enum": pairs} if 0 < len(pairs) <= MAX_ENUM_CHOICES else {"type": "string"}
     return {
         "type": "object",
-        "properties": {
-            "majors": {"type": "array", "items": items(majors)},
-            "minors": {"type": "array", "items": items(minors)},
-        },
-        "required": ["majors", "minors"],
+        "properties": {"pairs": {"type": "array", "items": items,
+                                 "description": "「大 > 小」の組（小の無い大は大だけ）"}},
+        "required": ["pairs"],
     }
 
 
@@ -203,8 +211,16 @@ def build_background_request(
     )
 
 
-def _review(vocab: dict, key: str, majors: list[str], minors: list[str]) -> tuple[list[str], list[str], list[dict]]:
-    """1 つの要素の答えを語彙で絞る。語彙外の語は値に入れず、印にする（GAS の backgroundReview と同じ種類）。
+def _review(vocab: dict, key: str, majors: list[str], minors: list[str],
+            pairs: Sequence[tuple[str, str]] = ()) -> tuple[list[str], list[str], list[dict]]:
+    """1 つの要素の答えを語彙で絞る。語彙外の語は値に入れず、印にする。
+
+    答えは「大と小の組」（pairs）か、別々の大・小の並び（majors・minors。前の形）で受ける。
+    印の種類（kind）:
+    - unknown_major / unknown_minor: 語彙に無い大・小。other_element: 別の要素の語
+    - missing_parent: 小の親の大が、大の欄に無い（別々の並びで答えたとき）
+    - wrong_parent: 組の小が、組の大とは別の大の下の語（expected に正しい大）
+    - minor_undecided: 小のある大を選んだのに、その下の小が 1 つも残らない（word は大）。小は補わない
 
     Returns:
         (残す大, 残す小, 印)。
@@ -231,22 +247,59 @@ def _review(vocab: dict, key: str, majors: list[str], minors: list[str]) -> tupl
     kept_majors: list[str] = []
     kept_minors: list[str] = []
     marks: list[dict] = []
-    for word in dict.fromkeys(majors):
+
+    def keep_major(word: str) -> bool:
+        if word in kept_majors:
+            return True
         if word in own_minors:
             kept_majors.append(word)
-        else:
+            return True
+        if not any(m["word"] == word for m in marks):
             marks.append({"element": key, "word": word,
                           "kind": "other_element" if in_other(word, False) else "unknown_major"})
+        return False
+
+    def unknown_minor(word: str) -> None:
+        marks.append({"element": key, "word": word,
+                      "kind": "other_element" if in_other(word, True) else "unknown_minor"})
+
+    for major, minor in pairs:
+        if not keep_major(major) or not minor:
+            continue
+        if minor in own_minors.get(major, []):
+            if minor not in kept_minors:
+                kept_minors.append(minor)
+        elif minor in parents:
+            marks.append({"element": key, "word": minor, "kind": "wrong_parent", "expected": parents[minor][0]})
+        else:
+            unknown_minor(minor)
+    for word in dict.fromkeys(majors):
+        keep_major(word)
     for word in dict.fromkeys(minors):
         if word in parents:
             if any(parent in kept_majors for parent in parents[word]):
-                kept_minors.append(word)
+                if word not in kept_minors:
+                    kept_minors.append(word)
             else:
                 marks.append({"element": key, "word": word, "kind": "missing_parent"})
         else:
-            marks.append({"element": key, "word": word,
-                          "kind": "other_element" if in_other(word, True) else "unknown_minor"})
+            unknown_minor(word)
+    for major in kept_majors:
+        if own_minors.get(major) and not any(minor in kept_minors for minor in own_minors[major]):
+            marks.append({"element": key, "word": major, "kind": "minor_undecided"})
     return kept_majors, kept_minors, marks
+
+
+def review_element(vocab: dict, key: str, answer: dict) -> tuple[list[str], list[str], list[dict]]:
+    """モデルの答えの 1 つの要素（{pairs} か {majors, minors}）を、_review で絞る。"""
+    def words(name: str) -> list[str]:
+        return [str(word).strip() for word in answer.get(name) or [] if str(word).strip()]
+
+    pairs = []
+    for pair in words("pairs"):
+        major, _, minor = pair.partition(PAIR_SEPARATOR.strip())
+        pairs.append((major.strip(), minor.strip()))
+    return _review(vocab, key, words("majors"), words("minors"), pairs)
 
 
 def parse_background(
@@ -303,12 +356,7 @@ def parse_background(
             out = {"chain_id": chain_id, "new_chain_subject": subject, "new_chain_name": name}
             review: list[dict] = []
             for key in BACKGROUND_ELEMENT_KEYS:
-                values = link.get(key) or {}
-                majors, minors, marks = _review(
-                    vocab, key,
-                    [str(word).strip() for word in values.get("majors") or [] if str(word).strip()],
-                    [str(word).strip() for word in values.get("minors") or [] if str(word).strip()],
-                )
+                majors, minors, marks = review_element(vocab, key, link.get(key) or {})
                 out[key] = {"majors": majors, "minors": minors}
                 review.extend(marks)
             if not any(out[key]["majors"] for key in BACKGROUND_ELEMENT_KEYS):
