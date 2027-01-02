@@ -36,9 +36,10 @@ PAGES_SYSTEM_PROMPT = """\
 - シーンが、ある人物の過去の出来事を描いたり（回想・夢・語り）、思い出させたり、
   その過去が今の言動に響いていることを示したりするとき、そのシーンはその人物の背景史に当たります
 - 多くのシーンは背景史に当たりません。絵やセリフに手がかりが無いときは、無理に付けないでください
+- 経歴・学歴・肩書に触れただけのシーンや、本編の中の少し前の出来事を思い出すだけのシーンは、背景史に当たりません
 
 【出すもの】
-- シーンは、場所・時間・話題が変わる所で区切ります。scene_no は 1 から順に振り、
+- シーンは、場所・時間・話題が変わる所で細かめに区切ります（目安は 1〜2 ページ）。scene_no は 1 から順に振り、
   start_page と end_page はそのシーンの最初と最後のページ番号です。すべてのページをどこかのシーンに入れてください
 - summary は、そのシーンで起きることを 40 字以内で
 - 背景史に当たるなら has_background を true にし、links に人物ごとに 1 つずつ書きます
@@ -124,6 +125,21 @@ def build_pages_prompt(work: str, vocab: dict, examples: Sequence[dict], pages: 
         lines += ["", "【分類の付け方の見本（ほかの作品で人が付けたもの。この作品のページではありません）】"]
         lines += [_example_text(example) for example in examples]
     return "\n".join(lines)
+
+
+def chunk_scenes(scenes: Sequence[dict], max_pages: int) -> list[list[dict]]:
+    """シーンの区切りを、ページの数が max_pages の内に収まるまとまりに分ける（シーンは分けない）。
+
+    1 回に見せるページを減らすため（Claude Opus 5.6 は 58 ページを 1 回で見せると、型どおりに答えられなかった）。
+    上限より長いシーンは、それだけで 1 まとまりにする。
+    """
+    chunks: list[list[dict]] = []
+    for scene in sorted(scenes, key=lambda s: s["scene_no"]):
+        if chunks and scene["end_page"] - chunks[-1][0]["start_page"] + 1 <= max_pages:
+            chunks[-1].append(scene)
+        else:
+            chunks.append([scene])
+    return chunks
 
 
 def carry_over(episode: str, scenes: Sequence[dict]) -> dict:

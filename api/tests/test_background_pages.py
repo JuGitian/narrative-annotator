@@ -217,3 +217,12 @@ def test_merge_minor_retry_replaces_only_scenes_that_became_decided() -> None:
     assert merged[0]["links"][0]["method"]["minors"] == ["夢"]
     assert merged[1] == first[1], "決まらなかったシーンは、元の答え（未決の印つき）のまま"
     assert merged[0]["summary"] == first[0]["summary"], "要約は元のまま"
+
+
+def test_chunk_scenes_groups_whole_scenes_within_the_page_limit() -> None:
+    from api.annotator.background_pages import chunk_scenes
+    scenes = [{"scene_no": 1, "start_page": 4, "end_page": 9}, {"scene_no": 2, "start_page": 10, "end_page": 12},
+              {"scene_no": 3, "start_page": 12, "end_page": 20}, {"scene_no": 4, "start_page": 21, "end_page": 21}]
+    chunks = chunk_scenes(scenes, 10)
+    assert [[s["scene_no"] for s in c] for c in chunks] == [[1, 2], [3, 4]], "シーンは分けず、ページの数が上限の内にまとめる"
+    assert [[s["scene_no"] for s in c] for c in chunk_scenes(scenes[:1], 3)] == [[1]], "上限より長いシーンは 1 つで 1 まとまり"
