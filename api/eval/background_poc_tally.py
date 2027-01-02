@@ -24,11 +24,53 @@ def _is_in_story(head: Sequence[str], cells: Sequence) -> bool:
     return IN_STORY_COLUMN in head and str(cells[head.index(IN_STORY_COLUMN)]).strip() == "作中"
 
 
+# 無しとして扱う行で空にする列（背景史の中身）。要約・人の判定・作品などは残す
+_BACKGROUND_VALUE_COLUMNS = (
+    "主体", "連鎖名", "物語内容大", "物語内容小", "描写手法大", "描写手法小", "機能大", "機能小", "受容過程大", "受容過程小",
+    "根拠", "確信度", "理由", "語彙外", "小カテゴリ未決", IN_STORY_COLUMN,
+)
+
+
+def _scene_key(head: Sequence[str], cells: Sequence) -> tuple:
+    """シーンの識別。話の列があれば話も込みにする（話が変わるとシーン番号が 1 から振り直されるため）。"""
+    episode = str(cells[head.index("話")]) if "話" in head else ""
+    return episode, str(cells[head.index("シーン")])
+
+
+def _scenes_with_other_background(head: Sequence[str], rows: Sequence[Sequence]) -> set[tuple]:
+    """作中の印の無い「有り」の行を持つシーン。"""
+    return {_scene_key(head, cells) for cells in rows
+            if str(cells[head.index("背景史")]).strip() == "有り" and not _is_in_story(head, cells)}
+
+
 def rows_for_export(values: Sequence[Sequence], include_in_story: bool) -> list[list]:
-    """書き出しに渡す行。含めないときは、作中の出来事の印の付いた行だけを外す（見出しは残す）。"""
+    """書き出しに渡す行。含めないときも、シーンの数（割合の分母）は変えない。
+
+    作中の出来事の行しか無いシーンは、行を残して背景史を「無し」にし、背景史の中身の列を空にする。
+    同じシーンにほかの「有り」の行があれば、シーンはその行で残るので、作中の行だけを外す。
+    """
     head = [str(h) for h in values[0]]
-    return [list(values[0])] + [list(row) for row in values[1:]
-                                if include_in_story or not _is_in_story(head, list(row) + [""] * len(head))]
+    rows = [list(row) + [""] * (len(head) - len(row)) for row in values[1:]]
+    if include_in_story:
+        return [list(values[0])] + [list(row) for row in values[1:]]
+    others = _scenes_with_other_background(head, rows)
+    kept: list[list] = [list(values[0])]
+    turned: set[tuple] = set()
+    for cells in rows:
+        if not _is_in_story(head, cells):
+            kept.append(cells)
+            continue
+        key = _scene_key(head, cells)
+        if key in others or key in turned:
+            continue
+        turned.add(key)
+        none_row = list(cells)
+        none_row[head.index("背景史")] = "無し"
+        for name in _BACKGROUND_VALUE_COLUMNS:
+            if name in head:
+                none_row[head.index(name)] = ""
+        kept.append(none_row)
+    return kept
 
 
 def tally_review(values: Sequence[Sequence], blank_none_is_correct: bool,
@@ -40,7 +82,8 @@ def tally_review(values: Sequence[Sequence], blank_none_is_correct: bool,
         blank_none_is_correct: 承認者の「確認した」が届いた後なら True。
         wrong_subject_scenes: 有無は合っているが主体の人物が違うと分かったシーン番号。有無の数とは別に数える。
         include_in_story: 作中で描かれた出来事の想起を背景史に含めるか（承認者の返事）。
-            False なら、印の付いた行を数えず、excluded_in_story に並べる。
+            False なら、印の付いた行は背景史に数えず、シーンは「無し」（未判定）として数える。
+            ほかの「有り」の行のあるシーンでは、印の付いた行を数えない。どちらも excluded_in_story に並べる。
 
     Returns:
         none・has ごとの件数、備考のある「有り」の行数、見落としのシーン番号、主体の違う「有り」のシーン番号、
@@ -53,16 +96,27 @@ def tally_review(values: Sequence[Sequence], blank_none_is_correct: bool,
     col = {name: head.index(name) for name in ("シーン", "背景史", "人の判定", "人の備考")}
     result = {"none": _empty_counts(), "has": _empty_counts(), "has_with_element_notes": 0, "missed_scenes": [],
               "has_wrong_subject": [], "in_story_scenes": [], "excluded_in_story": []}
-    for row in values[1:]:
-        cells = list(row) + [""] * (len(head) - len(row))
+    padded = [list(row) + [""] * (len(head) - len(row)) for row in values[1:]]
+    others = _scenes_with_other_background(head, padded)
+    turned: set[tuple] = set()
+    for cells in padded:
         judge = str(cells[col["人の判定"]]).strip()
         if judge and judge not in JUDGEMENTS:
             raise ValueError(f"判定の値が選択肢にない: {judge}")
-        if _is_in_story(head, cells):
+        in_story = _is_in_story(head, cells)
+        if in_story:
             result["in_story_scenes"].append(int(cells[col["シーン"]]))
-            if not include_in_story:
-                result["excluded_in_story"].append(int(cells[col["シーン"]]))
+        if in_story and not include_in_story:
+            # 背景史に数えないだけで、シーンは残す。ほかの「有り」の行があればシーンはそちらで数える
+            result["excluded_in_story"].append(int(cells[col["シーン"]]))
+            key = _scene_key(head, cells)
+            if key in others or key in turned:
                 continue
+            turned.add(key)
+            # 人の判定は「有り」に対するものなので、無しとしては未判定
+            result["none"]["rows"] += 1
+            result["none"]["unjudged"] += 1
+            continue
         kind = "has" if str(cells[col["背景史"]]).strip() == "有り" else "none"
         counts = result[kind]
         counts["rows"] += 1

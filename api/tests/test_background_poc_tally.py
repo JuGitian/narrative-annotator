@@ -59,9 +59,11 @@ def test_in_story_rows_are_counted_as_usual_when_included_and_listed() -> None:
     assert t["excluded_in_story"] == []
 
 
-def test_in_story_rows_are_left_out_of_the_counts_when_excluded() -> None:
+def test_in_story_rows_count_as_none_when_excluded_so_the_scene_total_stays() -> None:
     t = tally_review(IN_STORY_ROWS, blank_none_is_correct=False, include_in_story=False)
     assert t["has"] == {"rows": 1, "correct": 1, "wrong": 0, "missed": 0, "unjudged": 0}
+    assert t["none"]["rows"] == 3, "背景史に数えないだけで、シーンは無しとして残す（割合の分母を変えない）"
+    assert t["none"]["unjudged"] == 3, "人の判定は有りに対するものなので、無しとしては未判定"
     assert t["excluded_in_story"] == [2, 3]
 
 
@@ -69,7 +71,24 @@ def test_tables_without_the_in_story_column_are_read_as_before() -> None:
     assert tally_review(ROWS, blank_none_is_correct=False, include_in_story=False)["has"]["rows"] == 3
 
 
-def test_rows_for_export_drops_in_story_rows_only_when_excluded() -> None:
+def test_rows_for_export_keeps_every_scene_and_turns_in_story_only_scenes_into_none() -> None:
     assert rows_for_export(IN_STORY_ROWS, include_in_story=True) == IN_STORY_ROWS
     kept = rows_for_export(IN_STORY_ROWS, include_in_story=False)
-    assert [r[0] for r in kept[1:]] == [1, 4] and kept[0] == IN_STORY_HEAD, "見出しは残し、作中の行だけを外す"
+    assert kept[0] == IN_STORY_HEAD
+    assert [(r[0], r[1]) for r in kept[1:]] == [(1, "有り"), (2, "無し"), (3, "無し"), (4, "無し")], \
+        "シーンの行は残し、作中の行しか無いシーンは無しにする"
+    assert kept[2][2] == "" and kept[2][-1] == "", "無しにした行は、主体などの背景史の値と印を空にする"
+    assert kept[2][3] == "正しい" and kept[2][-2] == "作品A", "人の判定・作品などの列はそのまま"
+
+
+def test_rows_for_export_drops_an_in_story_row_when_the_scene_has_another_background() -> None:
+    rows = [IN_STORY_HEAD, _row(1, "有り", "正しい") + [""], _row(1, "有り") + ["作中"], _row(2, "有り") + ["作中"]]
+    kept = rows_for_export(rows, include_in_story=False)
+    assert [(r[0], r[1]) for r in kept[1:]] == [(1, "有り"), (2, "無し")], "シーンはほかの行で残るので、作中の行だけを外す"
+
+
+def test_scenes_of_different_episodes_are_told_apart() -> None:
+    head = ["話"] + IN_STORY_HEAD
+    rows = [head, ["第1話"] + _row(1, "有り") + [""], ["第2話"] + _row(1, "有り") + ["作中"]]
+    kept = rows_for_export(rows, include_in_story=False)
+    assert [(r[0], r[2]) for r in kept[1:]] == [("第1話", "有り"), ("第2話", "無し")], "話が違えば別のシーン"
