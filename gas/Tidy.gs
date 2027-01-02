@@ -130,6 +130,7 @@ function surveyTidy_(workName) {
     return !isDuplicate[index + 2];
   });
 
+  var adjacent = markAdjacentDuplicateRows_(remaining);
   var ordered = compactPanelRows(remaining);
   var komaNumbers = assignKomaNumbers(ordered);
   var images = surveyDuplicateImages_(workName);
@@ -139,6 +140,7 @@ function surveyTidy_(workName) {
     pagesSheet: pagesSheet,
     duplicatePanels: duplicatePanels,
     duplicatePages: duplicatePages,
+    adjacentDuplicates: adjacent,
     blankRows: remaining.length - ordered.length,
     reordered: panelIdSequence_(remaining) !== panelIdSequence_(ordered),
     renumbered: ordered.some(function (row, index) {
@@ -226,12 +228,38 @@ function alertTidyBlockedByRun_(ui) {
 }
 
 /**
- * 同じコマが隣り合って二重に入った行（並べ替えの後の二重取込）の、2 行目以降を論理削除する。
+ * 同じコマが隣り合って二重に入った行（並べ替えの後の二重取込）を論理削除の印にする。
  *
- * 「データを整える」の二重取込の検出は、同じページのまとまりが離れて再び現れることで見分けるため、
- * 並べ替えの後で 1,1,2,2… と隣り合った重複は見分けられない（JUL-667 で 136 組見つかった）。
- * ここでは、直前の行と作品・巻・ページ・読み順・bbox_ai が同じで、分析者の列が空の行だけを対象にする。
- * 行は消さず、deleted の列だけを書く（CLAUDE.md の論理削除）。
+ * 直前の行と作品・巻・ページ・読み順・bbox_ai が同じで、分析者の列（C・F〜O）が空の行が対象。
+ * 行は消さず、deleted だけを TRUE にする（CLAUDE.md の論理削除）。JUL-667 で 136 組見つかった。
+ *
+ * @param {Array<Object>} rows readPanelRows_ の行（元の並び）。対象の行の deleted と values を書き換える
+ * @return {number} 論理削除の印を付けた行の数
+ * @private
+ */
+function markAdjacentDuplicateRows_(rows) {
+  var analystCols = [PANELS_COL.SCENE].concat(range_(PANELS_COL.SUBJECT, PANELS_COL.PANEL_EMOTION));
+  var keys = rows.map(function (row) {
+    var v = row.values;
+    if (row.deleted || row.panelId === '') return null;
+    return [row.work, v[PANELS_COL.VOLUME - 1], v[PANELS_COL.PAGE - 1], v[PANELS_COL.ORDER - 1],
+      v[PANELS_COL.BBOX_AI - 1]].join('\u0000');
+  });
+  var eligible = rows.map(function (row) {
+    var v = row.values;
+    return String(v[PANELS_COL.BBOX_AI - 1] || '') !== '' &&
+      analystCols.every(function (c) { return String(v[c - 1] || '') === ''; });
+  });
+  var found = adjacentDuplicateIndices(keys, eligible);
+  found.forEach(function (index) {
+    rows[index].deleted = true;
+    rows[index].values[PANELS_COL.DELETED - 1] = true;
+  });
+  return found.length;
+}
+
+/**
+ * 作品のコマのシートで、隣り合う二重取込の 2 行目以降の deleted だけを TRUE にする。
  *
  * @param {string} workName 作品名
  * @return {number} 論理削除にした行の数（シートが無ければ 0）
@@ -239,27 +267,13 @@ function alertTidyBlockedByRun_(ui) {
 function markAdjacentDuplicatePanels_(workName) {
   var sheet = panelsSheetFor_(workName);
   if (!sheet || sheet.getLastRow() < 2) return 0;
-  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, PANELS_COLUMN_COUNT).getValues();
-  var analystCols = [PANELS_COL.SCENE].concat(range_(PANELS_COL.SUBJECT, PANELS_COL.PANEL_EMOTION));
-  var keyOf = function (row) {
-    return [row[PANELS_COL.WORK - 1], row[PANELS_COL.VOLUME - 1], row[PANELS_COL.PAGE - 1],
-      row[PANELS_COL.ORDER - 1], row[PANELS_COL.BBOX_AI - 1]].join('\u0000');
-  };
-  var deletedColumn = data.map(function (row) { return [row[PANELS_COL.DELETED - 1]]; });
-  var previousKey = null;
-  var marked = 0;
-  data.forEach(function (row, index) {
-    if (row[PANELS_COL.DELETED - 1] === true) return;
-    var key = keyOf(row);
-    var blank = analystCols.every(function (c) { return String(row[c - 1] || '') === ''; });
-    if (key === previousKey && String(row[PANELS_COL.BBOX_AI - 1] || '') !== '' && blank) {
-      deletedColumn[index][0] = true;
-      marked += 1;
-      return;
-    }
-    previousKey = key;
-  });
-  if (marked > 0) sheet.getRange(2, PANELS_COL.DELETED, data.length, 1).setValues(deletedColumn);
+  var rows = readPanelRows_(sheet);
+  var marked = markAdjacentDuplicateRows_(rows);
+  if (marked > 0) {
+    sheet.getRange(2, PANELS_COL.DELETED, rows.length, 1).setValues(rows.map(function (row) {
+      return [row.values[PANELS_COL.DELETED - 1]];
+    }));
+  }
   return marked;
 }
 

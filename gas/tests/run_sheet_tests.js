@@ -812,6 +812,27 @@ test('整える: 二重に取り込まれたまとまりを消し、最初の分
   assert.deepStrictEqual(ids, ['p004-a', 'p005-a']);
 });
 
+test('整える: 隣り合う二重取込の 2 行目を論理削除し、行は残してコマ番号を振らない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const twin = makePanelRow(context, 4, 2, 'p004-a2');
+  const noted = makePanelRow(context, 5, 4, 'p005-a2');
+  noted[col.NOTE - 1] = '人のメモ';
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'),
+    Object.assign(twin, { [col.ORDER - 1]: 1 }),   // 同じコマがもう一度
+    makePanelRow(context, 5, 3, 'p005-a'),
+    Object.assign(noted, { [col.ORDER - 1]: 3 })   // 人が書いた行は外さない
+  ]);
+
+  vm.runInContext('tidyData()', context);
+
+  const rows = context.__sheet('panels').rows;
+  assert.deepStrictEqual(rows.map((r) => r[col.PANEL_ID - 1]), ['p004-a', 'p004-a2', 'p005-a', 'p005-a2']);
+  assert.deepStrictEqual(rows.map((r) => r[col.DELETED - 1]), [false, true, false, false]);
+  assert.deepStrictEqual(rows.map((r) => r[col.KOMA - 1]), [1, '', 2, 3], '論理削除した行には番号を振らない');
+});
+
 test('整える: 空行を詰める', () => {
   const context = defaultContext();
   const width = vm.runInContext('PANELS_COLUMN_COUNT', context);

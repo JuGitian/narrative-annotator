@@ -31,6 +31,9 @@ function describeTidyPlan(plan) {
     lines.push('二重に取り込まれた行: ' + parts.join(' / '));
   }
 
+  if (plan.adjacentDuplicates > 0) {
+    lines.push('隣り合って二重に入ったコマ: ' + plan.adjacentDuplicates + '行（論理削除。行は残す）');
+  }
   if (plan.blankRows > 0) lines.push('空行: ' + plan.blankRows + '行');
   if (plan.reordered) lines.push('読む順への並べ替え');
   if (plan.renumbered) lines.push('コマ番号の振り直し');

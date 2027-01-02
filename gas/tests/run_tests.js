@@ -771,6 +771,23 @@ test('重複検出: 同じキーの2回目以降のまとまりを重複とす�
   assert.deepStrictEqual(norm(context.duplicateIndices(keys)), [4, 5]);
 });
 
+test('隣り合う重複: 直前の行と同じキーで、対象にできる行だけを返す', () => {
+  // null は論理削除済みの行。比べる相手にも、切れ目にもならない
+  const keys = ['a', 'a', 'b', null, 'b', 'c', 'c', 'c'];
+  const eligible = [true, true, true, true, true, true, false, true];
+  assert.deepStrictEqual(norm(context.adjacentDuplicateIndices(keys, eligible)), [1, 4, 7],
+    '人が書いた行（対象外）は残し、その次の同じキーの行は重複とする');
+});
+
+test('隣り合う重複: 離れて現れた同じキーは重複としない', () => {
+  assert.deepStrictEqual(norm(context.adjacentDuplicateIndices(['a', 'b', 'a'], [true, true, true])), []);
+});
+
+test('整える内容: 隣り合う二重取込は論理削除として示す', () => {
+  assert.deepStrictEqual(norm(context.describeTidyPlan({ adjacentDuplicates: 3 })),
+    ['隣り合って二重に入ったコマ: 3行（論理削除。行は残す）']);
+});
+
 test('重複検出: 重複が無ければ空', () => {
   assert.deepStrictEqual(norm(context.duplicateIndices(['p4', 'p4', 'p5'])), []);
 });

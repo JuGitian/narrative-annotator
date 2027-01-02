@@ -34,6 +34,31 @@ function duplicateIndices(keys) {
 }
 
 /**
+ * 直前の行と同じキーが続いた行の位置を返す（並べ替えの後に隣り合った二重取込）。
+ *
+ * duplicateIndices は、同じキーのまとまりが離れて再び現れたときだけを重複とする。
+ * 並べ替えの後で同じコマが 1,1,2,2… と隣り合うと見分けられないため、こちらで拾う。
+ * キーにはページだけでなく読み順と枠を含める前提（同じページの別のコマを重複にしない）。
+ *
+ * @param {Array<?string>} keys 行順のキー。null の行（論理削除済み）は比べる相手にも切れ目にもしない
+ * @param {boolean[]} eligible 重複として外してよい行か（人が書いた行は false）
+ * @return {number[]} 重複行の位置（0始まり・昇順）
+ */
+function adjacentDuplicateIndices(keys, eligible) {
+  var previous = null;
+  var duplicates = [];
+  keys.forEach(function (key, index) {
+    if (key === null) return;
+    if (key === previous && eligible[index]) {
+      duplicates.push(index);
+      return;
+    }
+    previous = key;
+  });
+  return duplicates;
+}
+
+/**
  * まだ取り込まれていないページだけを返す。
  *
  * 再試行で同じチャンクが再送されても二重に書き込まないための予防。
