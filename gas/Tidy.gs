@@ -224,3 +224,48 @@ function alertTidyBlockedByRun_(ui) {
     'コマ検出か AI分析が途中です（自動の再開の待ちを含む）。終わってから選ぶか、' +
     '「実行中の処理を中止」で止めてから選んでください。', ui.ButtonSet.OK);
 }
+
+/**
+ * 同じコマが隣り合って二重に入った行（並べ替えの後の二重取込）の、2 行目以降を論理削除する。
+ *
+ * 「データを整える」の二重取込の検出は、同じページのまとまりが離れて再び現れることで見分けるため、
+ * 並べ替えの後で 1,1,2,2… と隣り合った重複は見分けられない（JUL-667 で 136 組見つかった）。
+ * ここでは、直前の行と作品・巻・ページ・読み順・bbox_ai が同じで、分析者の列が空の行だけを対象にする。
+ * 行は消さず、deleted の列だけを書く（CLAUDE.md の論理削除）。
+ *
+ * @param {string} workName 作品名
+ * @return {number} 論理削除にした行の数（シートが無ければ 0）
+ */
+function markAdjacentDuplicatePanels_(workName) {
+  var sheet = panelsSheetFor_(workName);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, PANELS_COLUMN_COUNT).getValues();
+  var analystCols = [PANELS_COL.SCENE].concat(range_(PANELS_COL.SUBJECT, PANELS_COL.PANEL_EMOTION));
+  var keyOf = function (row) {
+    return [row[PANELS_COL.WORK - 1], row[PANELS_COL.VOLUME - 1], row[PANELS_COL.PAGE - 1],
+      row[PANELS_COL.ORDER - 1], row[PANELS_COL.BBOX_AI - 1]].join('\u0000');
+  };
+  var deletedColumn = data.map(function (row) { return [row[PANELS_COL.DELETED - 1]]; });
+  var previousKey = null;
+  var marked = 0;
+  data.forEach(function (row, index) {
+    if (row[PANELS_COL.DELETED - 1] === true) return;
+    var key = keyOf(row);
+    var blank = analystCols.every(function (c) { return String(row[c - 1] || '') === ''; });
+    if (key === previousKey && String(row[PANELS_COL.BBOX_AI - 1] || '') !== '' && blank) {
+      deletedColumn[index][0] = true;
+      marked += 1;
+      return;
+    }
+    previousKey = key;
+  });
+  if (marked > 0) sheet.getRange(2, PANELS_COL.DELETED, data.length, 1).setValues(deletedColumn);
+  return marked;
+}
+
+/** from から to までの整数の並び（両端を含む）。 */
+function range_(from, to) {
+  var out = [];
+  for (var i = from; i <= to; i++) out.push(i);
+  return out;
+}

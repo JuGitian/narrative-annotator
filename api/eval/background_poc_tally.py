@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Collection, Sequence
 
 JUDGEMENTS = {"正しい": "correct", "違う": "wrong", "見落とし": "missed"}
 
@@ -16,22 +16,25 @@ def _empty_counts() -> dict[str, int]:
     return {"rows": 0, "correct": 0, "wrong": 0, "missed": 0, "unjudged": 0}
 
 
-def tally_review(values: Sequence[Sequence], blank_none_is_correct: bool) -> dict:
+def tally_review(values: Sequence[Sequence], blank_none_is_correct: bool,
+                 wrong_subject_scenes: Collection[int] = ()) -> dict:
     """表の値（見出しの行つき）から、判定の件数を数える。
 
     Args:
         values: シートの値。1 行目は見出し（シーン・背景史・人の判定・人の備考を含む）。
         blank_none_is_correct: 承認者の「確認した」が届いた後なら True。
+        wrong_subject_scenes: 有無は合っているが主体の人物が違うと分かったシーン番号。有無の数とは別に数える。
 
     Returns:
-        none・has ごとの件数、備考のある「有り」の行数、見落としのシーン番号。
+        none・has ごとの件数、備考のある「有り」の行数、見落としのシーン番号、主体の違う「有り」のシーン番号。
 
     Raises:
         ValueError: 判定の列に、選択肢にない値があるとき。
     """
     head = [str(h) for h in values[0]]
     col = {name: head.index(name) for name in ("シーン", "背景史", "人の判定", "人の備考")}
-    result = {"none": _empty_counts(), "has": _empty_counts(), "has_with_element_notes": 0, "missed_scenes": []}
+    result = {"none": _empty_counts(), "has": _empty_counts(), "has_with_element_notes": 0, "missed_scenes": [],
+              "has_wrong_subject": []}
     for row in values[1:]:
         cells = list(row) + [""] * (len(head) - len(row))
         judge = str(cells[col["人の判定"]]).strip()
@@ -48,6 +51,8 @@ def tally_review(values: Sequence[Sequence], blank_none_is_correct: bool) -> dic
             counts["unjudged"] += 1
         if judge == "見落とし":
             result["missed_scenes"].append(int(cells[col["シーン"]]))
+        if kind == "has" and int(cells[col["シーン"]]) in set(wrong_subject_scenes):
+            result["has_wrong_subject"].append(int(cells[col["シーン"]]))
         if kind == "has" and str(cells[col["人の備考"]]).strip():
             result["has_with_element_notes"] += 1
     return result

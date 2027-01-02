@@ -6,7 +6,11 @@ from api.annotator.background_pages import (
     REVIEW_HEADERS,
     build_pages_prompt,
     build_pages_schema,
+    build_content_retry_prompt,
     build_minor_retry_prompt,
+    chain_content_hints,
+    content_missing,
+    merge_content_retry,
     carry_over,
     estimate_pages_input_tokens,
     merge_minor_retry,
@@ -226,3 +230,76 @@ def test_chunk_scenes_groups_whole_scenes_within_the_page_limit() -> None:
     chunks = chunk_scenes(scenes, 10)
     assert [[s["scene_no"] for s in c] for c in chunks] == [[1, 2], [3, 4]], "シーンは分けず、ページの数が上限の内にまとめる"
     assert [[s["scene_no"] for s in c] for c in chunk_scenes(scenes[:1], 3)] == [[1]], "上限より長いシーンは 1 つで 1 まとまり"
+
+
+def test_unify_chains_merges_near_duplicate_names_into_the_most_used_one() -> None:
+    from api.annotator.background_pages import unify_chains
+
+    def scene(no, subject, name):
+        return {"scene_no": no, "links": [{"subject": subject, "chain_name": name}]}
+
+    scenes = [scene(9, "旅人の男性", "港町を転々とした船旅の日々"),
+              scene(10, "山田一郎", "港町を転々とした日々"),
+              scene(11, "山田一郎", "港町を転々とした日々"),
+              scene(12, "田中花子", "嵐の夜の遭難")]
+    unified, merged = unify_chains(scenes)
+    assert [(l["subject"], l["chain_name"]) for s in unified for l in s["links"]] == [
+        ("山田一郎", "港町を転々とした日々")] * 3 + [("田中花子", "嵐の夜の遭難")]
+    assert merged == [{"from": ("旅人の男性", "港町を転々とした船旅の日々"),
+                       "to": ("山田一郎", "港町を転々とした日々"), "scenes": [9]}]
+    assert scenes[0]["links"][0]["subject"] == "旅人の男性", "元の並びは書き換えない"
+
+
+# ---- 物語内容の選び直し（背景史を明かす描写手法なのに、物語内容が空のとき） ----
+
+DISCLOSE_VOCAB = {"elements": {**VOCAB["elements"], "method": {
+    "majors": ["回想", "明かす"], "minors": {"回想": ["夢"], "明かす": []}}}}
+
+
+def _link(chain, method=(), content=()):
+    return {"subject": "甲", "chain_name": chain, "reason": "", "confidence": 0.5, "evidence": [],
+            "content": {"pairs": list(content)}, "method": {"pairs": list(method)},
+            "function": {"pairs": []}, "acceptance": {"pairs": []}}
+
+
+def _scenes(*specs):
+    """specs: (scene_no, page, [link, ...])。"""
+    data = {"scenes": [{"scene_no": no, "start_page": page, "end_page": page, "summary": "要約",
+                        "has_background": True, "links": links} for no, page, links in specs]}
+    return parse_pages_response(data, DISCLOSE_VOCAB, PAGES)
+
+
+def test_content_missing_picks_only_disclosing_links_with_empty_content() -> None:
+    scenes = _scenes((1, 4, [_link("甲の過去", ["明かす"], ["甲の出来事 > 甲の一"])]),
+                     (2, 5, [_link("甲の過去", ["明かす"]), _link("甲の別の過去", ["回想 > 夢"])]))
+    targets = content_missing(scenes, ["明かす"])
+    assert targets == [{"scene_no": 2, "start_page": 5, "end_page": 5, "subject": "甲", "chain_name": "甲の過去"}], \
+        "物語内容が埋まった行と、明かさない描写手法の行は選び直さない"
+
+
+def test_chain_content_hints_collect_pairs_used_elsewhere_in_the_same_chain() -> None:
+    scenes = _scenes((1, 4, [_link("甲の過去", ["明かす"], ["甲の出来事 > 甲の一"])]),
+                     (2, 5, [_link("甲の過去", ["明かす"])]))
+    assert chain_content_hints(scenes) == {("甲", "甲の過去"): ["甲の出来事 > 甲の一"]}
+
+
+def test_content_retry_prompt_names_the_chain_and_the_hints() -> None:
+    scenes = _scenes((2, 5, [_link("甲の過去", ["明かす"])]))
+    prompt = build_content_retry_prompt("作品A", DISCLOSE_VOCAB, PAGES, content_missing(scenes, ["明かす"]),
+                                        {("甲", "甲の過去"): ["甲の出来事 > 甲の一"]})
+    assert "S2: 5〜5 ページ" in prompt and "甲「甲の過去」" in prompt
+    assert "甲の出来事 > 甲の一" in prompt, "同じ連鎖のほかのシーンで選んだ値を参考に示す"
+
+
+def test_merge_content_retry_fills_content_or_marks_it_undecided() -> None:
+    scenes = _scenes((2, 5, [_link("甲の過去", ["明かす"])]), (3, 5, [_link("甲の過去", ["明かす"])]))
+    targets = content_missing(scenes, ["明かす"])
+    retried = _scenes((2, 5, [_link("甲の過去", ["明かす"], ["甲の出来事 > 甲の一"])]),
+                      (3, 5, [_link("甲の過去", ["明かす"])]))
+    merged = merge_content_retry(scenes, targets, retried)
+    assert merged[0]["links"][0]["content"] == {"majors": ["甲の出来事"], "minors": ["甲の一"]}
+    assert merged[0]["links"][0]["method"] == scenes[0]["links"][0]["method"], "物語内容のほかは元のまま"
+    rows = [dict(zip(REVIEW_HEADERS, r)) for r in review_rows("作品A", merged, {})]
+    assert rows[0]["小カテゴリ未決"] == ""
+    assert rows[1]["物語内容大"] == "" and rows[1]["小カテゴリ未決"] == "物語内容: 未決", "決まらなければ未決と出す"
+    assert rows[1]["語彙外"] == ""

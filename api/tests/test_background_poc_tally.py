@@ -34,3 +34,11 @@ def test_unknown_judgement_is_rejected() -> None:
     import pytest
     with pytest.raises(ValueError):
         tally_review([HEAD, _row(1, "無し", "たぶん")], blank_none_is_correct=False)
+
+
+def test_tally_counts_rows_whose_subject_was_wrong_separately() -> None:
+    values = [["シーン", "背景史", "人の判定", "人の備考"], ["23", "有り", "正しい", ""], ["24", "無し", "", ""]]
+    result = tally_review(values, blank_none_is_correct=True, wrong_subject_scenes={23})
+    assert result["has"]["correct"] == 1, "有無の判定はそのまま"
+    assert result["has_wrong_subject"] == [23]
+    assert tally_review(values, blank_none_is_correct=True)["has_wrong_subject"] == []

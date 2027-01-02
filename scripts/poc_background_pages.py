@@ -28,8 +28,9 @@ from PIL import ImageDraw, ImageFont
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from api.annotator.background_pages import (  # noqa: E402
-    PAGES_SYSTEM_PROMPT, PROMPT_FIXED_TOKENS, REVIEW_HEADERS, build_minor_retry_prompt, build_pages_prompt,
-    build_pages_schema, carry_over, chunk_scenes, estimate_pages_input_tokens, merge_minor_retry, minor_undecided,
+    PAGES_SYSTEM_PROMPT, PROMPT_FIXED_TOKENS, REVIEW_HEADERS, build_content_retry_prompt, build_minor_retry_prompt, build_pages_prompt,
+    build_pages_schema, carry_over, chunk_scenes, estimate_pages_input_tokens, merge_minor_retry, minor_undecided, unify_chains,
+    chain_content_hints, content_missing, merge_content_retry,
     pages_from_panels, parse_pages_response, review_rows,
 )
 from api.annotator.background_pages_claude import (  # noqa: E402
@@ -88,6 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-format", action="store_true",
                         help="Claude の構造化出力を使わず、型は指示の文で示す（語彙はこちらの検査で確かめる）")
     parser.add_argument("--minor-retries", type=int, default=1, help="小が決まらないシーンを選び直させる回数の上限")
+    parser.add_argument("--disclose-major", nargs="*", default=[],
+                        help="背景史を明かす描写手法の大。これを選んだのに物語内容が空なら、1 回だけ選び直させる")
     return parser
 
 
@@ -292,6 +295,31 @@ def _main_claude(args, first, last, vocab, examples, pages, panel_ids, given, pr
             sub_given = [{k: s[k] for k in ("scene_no", "start_page", "end_page")} for s in undecided]
             scenes = merge_minor_retry(scenes, parse_pages_response(json.loads(retry_raw), vocab, sub_pages,
                                                                     given=sub_given))
+    scenes, merged = unify_chains(scenes)
+    for m in merged:
+        print(f"連鎖をそろえた: {m['from']} → {m['to']}（シーン {m['scenes']}）")
+    targets = content_missing(scenes, args.disclose_major)
+    if targets:
+        sub_pages, sub_images = part(targets)
+        retry_prompt = build_content_retry_prompt(args.work, vocab, sub_pages, targets, chain_content_hints(scenes))
+        _, retry_usd = _claude_estimate_usd(args.model, sub_images, [sizes[p] for p, _ in sub_images],
+                                            PAGES_SYSTEM_PROMPT + retry_prompt + json.dumps(schema, ensure_ascii=False),
+                                            args.max_output_tokens)
+        retried: list[dict] = []
+        if ledger.allows(retry_usd):
+            retry_raw, r_in, r_out = _claude_call(args, client, retry_prompt, sub_images, schema)
+            r_usd = claude_cost_usd(args.model, r_in, r_out)
+            ledger.add({"model": args.model, "what": f"{label} 物語内容の選び直し", "input_tokens": r_in,
+                        "output_tokens": r_out, "usd": r_usd})
+            total_usd, calls = total_usd + r_usd, calls + 1
+            print(f"物語内容の選び直し（連鎖 {len(targets)}）: ${r_usd:.3f}")
+            if retry_raw:
+                sub_given = list({t["scene_no"]: {k: t[k] for k in ("scene_no", "start_page", "end_page")}
+                                  for t in targets}.values())
+                retried = parse_pages_response(json.loads(retry_raw), vocab, sub_pages, given=sub_given)
+        else:
+            print("物語内容の選び直しの見込みが上限を超えるので、選び直さず未決にします")
+        scenes = merge_content_retry(scenes, targets, retried)
     print(f"合計: {calls} 回・${total_usd:.3f}（約 {total_usd * YEN_PER_USD:.0f} 円・{time.time() - started:.0f} 秒）")
     _write_results(args, json.dumps(raws, ensure_ascii=False), scenes, panel_ids,
                    {"model": args.model, "effort": args.effort, "calls": calls, "usd": total_usd,

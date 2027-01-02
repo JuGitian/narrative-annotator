@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Collection, Sequence
 
 from api.annotator.background_llm import (
     BACKGROUND_ELEMENT_KEYS,
@@ -44,7 +44,7 @@ PAGES_SYSTEM_PROMPT = """\
 - summary は、そのシーンで起きることを 40 字以内で
 - 背景史に当たるなら has_background を true にし、links に人物ごとに 1 つずつ書きます
   - subject は背景史の主体の人物（作中の呼び名。分からなければ「男性1」のように）
-  - chain_name は、その人物の過去の出来事の短い名前
+  - chain_name は、その人物の過去の出来事の短い名前。同じ人物の同じ過去には、どのシーンでも同じ subject と chain_name を使います（名前が分かる人物は名前で）
   - 4 要素の大・小カテゴリは「大 > 小」の組で、選択肢のとおり一字一句そのまま選びます。
     小のある大を選ぶときは、必ずその下の小を 1 つ以上、組にして選びます。当てはまる語が無い要素は空の配列にします
   - evidence は根拠のページ番号とコマ番号（1〜3 個）
@@ -140,6 +140,43 @@ def chunk_scenes(scenes: Sequence[dict], max_pages: int) -> list[list[dict]]:
         else:
             chunks.append([scene])
     return chunks
+
+
+CHAIN_SIMILARITY = 0.8
+
+
+def unify_chains(scenes: Sequence[dict]) -> tuple[list[dict], list[dict]]:
+    """連鎖名がほぼ同じもの（似た度合いが CHAIN_SIMILARITY 以上）を、いちばん多く使われた主体と連鎖名にそろえる。
+
+    1 回の呼び出しの中でも、同じ過去の出来事に別の呼び名（「男性」と名前など）や言い回しが付くことがあるため
+    （JUL-667 の第 7 話）。元の並びは書き換えない。
+
+    Returns:
+        (そろえたシーンの並び, [{from: (主体, 連鎖名), to: (主体, 連鎖名), scenes: [シーン番号]}])
+    """
+    from collections import Counter
+    from difflib import SequenceMatcher
+
+    counts = Counter((l["subject"], l["chain_name"]) for s in scenes for l in s["links"])
+    target: dict[tuple[str, str], tuple[str, str]] = {}
+    for key, _ in counts.most_common():
+        if key in target:
+            continue
+        target[key] = key
+        for other in counts:
+            if other not in target and SequenceMatcher(None, key[1], other[1]).ratio() >= CHAIN_SIMILARITY:
+                target[other] = key
+    unified, merged = [], {}
+    for scene in scenes:
+        links = []
+        for link in scene["links"]:
+            key = (link["subject"], link["chain_name"])
+            to = target[key]
+            if to != key:
+                merged.setdefault((key, to), []).append(scene["scene_no"])
+            links.append({**link, "subject": to[0], "chain_name": to[1]})
+        unified.append({**scene, "links": links})
+    return unified, [{"from": f, "to": t, "scenes": n} for (f, t), n in merged.items()]
 
 
 def carry_over(episode: str, scenes: Sequence[dict]) -> dict:
@@ -280,6 +317,87 @@ def merge_minor_retry(scenes: Sequence[dict], retried: Sequence[dict]) -> list[d
             if scene["scene_no"] in decided else scene for scene in scenes]
 
 
+# 表の「小カテゴリ未決」の列に出す印。大も決まらなかった物語内容は、語を「未決」にして同じ列に出す
+_UNDECIDED_KINDS = ("minor_undecided", "content_undecided")
+
+
+def _pair_texts(element: dict) -> list[str]:
+    """要素の値を「大 > 小」の並びにする。小の無い大は大だけ。"""
+    minors = list(element["minors"])
+    return [f"{major} > {minors.pop(0)}" if minors else major for major in element["majors"]]
+
+
+def content_missing(scenes: Sequence[dict], disclose_majors: Collection[str]) -> list[dict]:
+    """背景史を明かす描写手法の大を選んだのに、物語内容が空の連鎖の並び。選び直させる対象。
+
+    人の分析では、背景史を明かす行の物語内容はおよそ 8 割が埋まっているため（JUL-667）。
+    明かさない行（暗示だけなど）は人もふつう空にするので、対象にしない。
+    """
+    return [{"scene_no": scene["scene_no"], "start_page": scene["start_page"], "end_page": scene["end_page"],
+             "subject": link["subject"], "chain_name": link["chain_name"]}
+            for scene in scenes for link in scene["links"]
+            if not link["content"]["majors"] and set(link["method"]["majors"]) & set(disclose_majors)]
+
+
+def chain_content_hints(scenes: Sequence[dict]) -> dict[tuple[str, str], list[str]]:
+    """連鎖（主体, 連鎖名）ごとに、ほかのシーンで選んだ物語内容の「大 > 小」を重ねずに集める。"""
+    hints: dict[tuple[str, str], list[str]] = {}
+    for scene in scenes:
+        for link in scene["links"]:
+            pairs = hints.setdefault((link["subject"], link["chain_name"]), [])
+            pairs += [p for p in _pair_texts(link["content"]) if p not in pairs]
+    return {key: pairs for key, pairs in hints.items() if pairs}
+
+
+def build_content_retry_prompt(work: str, vocab: dict, pages: Sequence[dict], targets: Sequence[dict],
+                               hints: dict[tuple[str, str], list[str]]) -> str:
+    """物語内容が空の連鎖だけを選び直させる文。そのシーンのページだけを見せる前提。"""
+    lines = [
+        f"作品: {work}",
+        "前の答えで、背景史を明かす描写手法を選んだのに、物語内容が選ばれていない連鎖があります。",
+        "これから次のページの画像を、この順に見せます:",
+        "、".join(f"{p['page']} ページ（コマ {p['panels']}）" for p in pages),
+        "",
+        "【選び直す連鎖】次のシーンを前と同じ形で答え直し、挙げた連鎖の物語内容を「大 > 小」の組で選んでください。"
+        "主体と連鎖名は変えません。画像から明かされた過去の中身が読み取れなければ、物語内容は空のままにしてください:",
+    ]
+    for target in targets:
+        lines.append(f"S{target['scene_no']}: {target['start_page']}〜{target['end_page']} ページ・"
+                     f"{target['subject']}「{target['chain_name']}」")
+        used = hints.get((target["subject"], target["chain_name"]))
+        if used:
+            lines.append(f"  - 同じ連鎖のほかのシーンで選んだ物語内容（参考）: {'、'.join(used)}")
+    lines += ["", "【背景史の語彙】", _vocabulary_text(vocab)]
+    return "\n".join(lines)
+
+
+def merge_content_retry(scenes: Sequence[dict], targets: Sequence[dict], retried: Sequence[dict]) -> list[dict]:
+    """選び直しで物語内容が決まった連鎖は、物語内容とその印だけを入れ替える。決まらなければ未決の印を付ける。"""
+    wanted = {(t["scene_no"], t["subject"], t["chain_name"]) for t in targets}
+    answers: dict[tuple, dict] = {}
+    for scene in retried:
+        for link in scene["links"]:
+            if link["content"]["majors"]:
+                answers.setdefault((scene["scene_no"], link["chain_name"]), link)
+    merged = []
+    for scene in scenes:
+        links = []
+        for link in scene["links"]:
+            if (scene["scene_no"], link["subject"], link["chain_name"]) not in wanted:
+                links.append(link)
+                continue
+            answer = answers.get((scene["scene_no"], link["chain_name"]))
+            kept = [m for m in link["review"] if m["element"] != "content"]
+            if answer is None:
+                links.append({**link, "review": kept + [{"kind": "content_undecided", "element": "content",
+                                                          "word": "未決"}]})
+                continue
+            links.append({**link, "content": answer["content"],
+                          "review": kept + [m for m in answer["review"] if m["element"] == "content"]})
+        merged.append({**scene, "links": links})
+    return merged
+
+
 def review_rows(work: str, scenes: Sequence[dict], panel_ids: dict[tuple[int, int], str]) -> list[list]:
     """人が確かめる表の行。背景史の無いシーンも 1 行にする（見落としを付けられるように）。
 
@@ -304,9 +422,9 @@ def review_rows(work: str, scenes: Sequence[dict], panel_ids: dict[tuple[int, in
                                                          if (e["page"], e["panel"]) in panel_ids else "")
                           for e in link["evidence"]),
                       "確信度": link["confidence"], "理由": link["reason"],
-                      "語彙外": ", ".join(_mark_text(m) for m in link["review"] if m["kind"] != "minor_undecided"),
+                      "語彙外": ", ".join(_mark_text(m) for m in link["review"] if m["kind"] not in _UNDECIDED_KINDS),
                       "小カテゴリ未決": ", ".join(f"{_ELEMENT_COLUMNS[m['element']]}: {m['word']}"
-                                           for m in link["review"] if m["kind"] == "minor_undecided")}
+                                           for m in link["review"] if m["kind"] in _UNDECIDED_KINDS)}
             for key, label in _ELEMENT_COLUMNS.items():
                 values[label + "大"] = ",".join(link[key]["majors"])
                 values[label + "小"] = ",".join(link[key]["minors"])

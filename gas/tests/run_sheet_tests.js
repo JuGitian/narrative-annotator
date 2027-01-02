@@ -875,6 +875,36 @@ test('整える: アノテーションは行と一緒に動く', () => {
   assert.strictEqual(moved[col.SYNOPSIS - 1], '斉藤が患者を診る');
 });
 
+test('隣り合う二重取込: 2 行目の deleted だけを TRUE にし、行も他の列も動かさない', () => {
+  const context = defaultContext();
+  const col = vm.runInContext('PANELS_COL', context);
+  const withNote = makePanelRow(context, 5, 1, 'p005-dup');
+  withNote[col.NOTE - 1] = '人のメモ';
+  replaceRows(context.__sheet('panels'), [
+    makePanelRow(context, 4, 1, 'p004-a'),
+    makePanelRow(context, 4, 1, 'p004-a2'),   // 同じコマがもう一度（隣り合う）
+    makePanelRow(context, 4, 2, 'p004-b'),
+    makePanelRow(context, 5, 1, 'p005-a'),
+    withNote                                  // 人が書いた行は外さない
+  ]);
+  const before = context.__sheet('panels').rows.map((r) => r.slice());
+
+  const marked = vm.runInContext(`markAdjacentDuplicatePanels_(${JSON.stringify(WORK)})`, context);
+
+  const after = context.__sheet('panels').rows;
+  assert.strictEqual(marked, 1);
+  assert.strictEqual(after.length, before.length, '行は消さない');
+  after.forEach((row, i) => {
+    row.forEach((value, j) => {
+      if (i === 1 && j === col.DELETED - 1) return;
+      assert.deepStrictEqual(value, before[i][j], `行 ${i} 列 ${j} は変えない`);
+    });
+  });
+  assert.strictEqual(after[1][col.DELETED - 1], true);
+  assert.strictEqual(vm.runInContext(`markAdjacentDuplicatePanels_(${JSON.stringify(WORK)})`, context), 0,
+    '2 回目は何も変えない');
+});
+
 test('整える: pages の二重取込も同じ操作で消える', () => {
   const context = defaultContext();
   const col = vm.runInContext('PAGES_COL', context);
